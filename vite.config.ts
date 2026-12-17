@@ -27,7 +27,7 @@ export default defineConfig(() => ({
     watch: {
       // 3. tell Vite to ignore watching `src-tauri`
       ignored: ["**/src-tauri/**"],
-      // 4. the repo lives on a NAS share (Z: -> \\NAS01\Data); SMB doesn't
+      // 4. the repo may live on a network share; SMB doesn't
       //    deliver change notifications, so poll.
       usePolling: true,
       interval: 300,

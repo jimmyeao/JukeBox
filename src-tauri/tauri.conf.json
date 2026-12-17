@@ -50,8 +50,10 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
-      "endpoints": [],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIwNjY2RTM2RkY1QTgwQjYKUldTMmdGci9ObTVtc0lWNGo0SFpUNFUxYmY1bFFxd0J4WFEyT0UzdStLU2VrUllnRnlaVTdBYzEK",
+      "endpoints": [
+        "https://github.com/jimmyeao/JukeBox/releases/latest/download/latest.json"
+      ],
       "requireSignedVersion": true,
       "windows": {
         "installMode": "passive"
