@@ -219,12 +219,26 @@ fn read_track(
     }
     let art = picture.as_deref().and_then(|b| art.ensure(b));
 
+    // Untagged files are often named "Artist - Title" or "01 - Artist - Title".
+    let (stem_artist, stem_title) = split_stem(&stem);
+    if artist.is_none() {
+        // Only trust the file name's artist if it agrees with the title tag (or there is none).
+        let agrees = title.as_deref().is_none_or(|t| simple(t) == simple(&stem_title));
+        if agrees && stem_artist.is_some() {
+            artist = stem_artist;
+            // A folder of untagged files is usually a mix of artists: keep it
+            // together as one album instead of one album per artist.
+            if album.is_none() && album_artist.is_none() {
+                album_artist = Some("Various artists".into());
+            }
+        }
+    }
     let artist = artist.unwrap_or_else(|| "Unknown artist".into());
     Some(TrackRecord {
         path: path.to_string_lossy().to_string(),
         mtime,
         size,
-        title: title.unwrap_or(stem),
+        title: title.unwrap_or(stem_title),
         album_artist: album_artist.unwrap_or_else(|| artist.clone()),
         artist,
         album: album.or(folder).unwrap_or_else(|| "Unknown album".into()),
@@ -245,6 +259,36 @@ pub const UNKNOWN_GENRE: &str = "Unknown genre";
 /// ID3v1 numbers ("(17)") become names, multi-value tags ("house, vocal house")
 /// keep their first value, and casing is unified ("trance" / "TRANCE" become "Trance")
 /// while short acronyms ("UK", "R&B", "EDM") stay as written.
+fn simple(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
+}
+
+/// Split an untagged file name into (artist, title):
+/// "Artist - Title", "01 - Artist - Title", "01. Title", "Artist_-_Title".
+/// A leading number only counts as a track number when followed by ".", ")"
+/// or " - ", so "2 Unlimited - No Limit" and "50 Cent - In Da Club" survive.
+pub fn split_stem(stem: &str) -> (Option<String>, String) {
+    let s = stem.replace('_', " ");
+    let s = s.trim();
+    let digits = s.chars().take_while(char::is_ascii_digit).count();
+    let mut rest = s;
+    if (1..=3).contains(&digits) {
+        let after = &s[digits..];
+        for sep in [" - ", ". ", ".", ") ", " -", "-"] {
+            if let Some(r) = after.strip_prefix(sep) {
+                if !r.trim().is_empty() {
+                    rest = r.trim_start();
+                }
+                break;
+            }
+        }
+    }
+    match rest.split_once(" - ") {
+        Some((a, t)) if !a.trim().is_empty() && !t.trim().is_empty() => (Some(a.trim().to_string()), t.trim().to_string()),
+        _ => (None, rest.to_string()),
+    }
+}
+
 pub fn normalise_genre(g: &str) -> String {
     let g = g.trim().trim_matches('\0');
     let n = g.trim_start_matches('(').split(')').next().unwrap_or("");
@@ -362,5 +406,40 @@ mod tests {
         for g in ["House", "UK Garage", "Dance-Pop", UNKNOWN_GENRE, "00s House", "R&B"] {
             assert_eq!(normalise_genre(g), g);
         }
+    }
+
+    #[test]
+    fn damaged_covers_are_detected() {
+        use image::{DynamicImage, Rgb, RgbImage};
+        let mut cut = RgbImage::from_pixel(100, 100, Rgb([128, 128, 128]));
+        for x in 0..100 {
+            for y in 0..10 {
+                cut.put_pixel(x, y, Rgb([30, 60, 200]));
+            }
+        }
+        assert!(crate::art::looks_truncated(&DynamicImage::ImageRgb8(cut)));
+        let mut fine = RgbImage::from_pixel(100, 100, Rgb([128, 128, 128]));
+        fine.put_pixel(50, 95, Rgb([255, 0, 0]));
+        for x in 0..100 {
+            fine.put_pixel(x, 90, Rgb([20, 20, 20]));
+        }
+        assert!(!crate::art::looks_truncated(&DynamicImage::ImageRgb8(fine)));
+    }
+
+    #[test]
+    fn untagged_file_names_are_split() {
+        let c = |s: &str| split_stem(s);
+        assert_eq!(
+            c("Swedish House Mafia feat Tinie Tempah - Miami 2 Ibiza (Instrumental)"),
+            (Some("Swedish House Mafia feat Tinie Tempah".into()), "Miami 2 Ibiza (Instrumental)".into())
+        );
+        assert_eq!(c("01 - Daft Punk - One More Time"), (Some("Daft Punk".into()), "One More Time".into()));
+        assert_eq!(c("07. Teardrop"), (None, "Teardrop".into()));
+        assert_eq!(c("2 Unlimited - No Limit"), (Some("2 Unlimited".into()), "No Limit".into()));
+        assert_eq!(c("50 Cent - In Da Club"), (Some("50 Cent".into()), "In Da Club".into()));
+        assert_eq!(c("808 State - Pacific"), (Some("808 State".into()), "Pacific".into()));
+        assert_eq!(c("Moby_-_Porcelain"), (Some("Moby".into()), "Porcelain".into()));
+        assert_eq!(c("1999"), (None, "1999".into()));
+        assert_eq!(c("Song-Title"), (None, "Song-Title".into()));
     }
 }

@@ -517,6 +517,34 @@ impl Db {
         Ok(())
     }
 
+    /// Make the next scan re-read songs whose details came from the file name,
+    /// once per change to the file-name rules (`version`).
+    pub fn reread_untagged_once(&self, version: &str) -> Result<()> {
+        if self.setting("filename_rules").as_deref() == Some(version) {
+            return Ok(());
+        }
+        self.c().execute("UPDATE tracks SET mtime = -1 WHERE artist = 'Unknown artist'", [])?;
+        self.set_setting("filename_rules", version);
+        Ok(())
+    }
+
+    /// Forget covers that turned out to be damaged and make the next scan
+    /// re-read their songs (which then fall back to a folder image).
+    pub fn drop_art(&self, hashes: &[String]) -> Result<usize> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let mut n = 0;
+        for h in hashes {
+            tx.execute(
+                "UPDATE tracks SET mtime = -1 WHERE album_id IN (SELECT id FROM albums WHERE art = ?1)",
+                [h],
+            )?;
+            n += tx.execute("UPDATE albums SET art = NULL, color_a = NULL, color_b = NULL WHERE art = ?1", [h])?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     pub fn mark_played(&self, id: i64) -> Result<()> {
         self.c().execute(
             "UPDATE tracks SET play_count = play_count + 1, last_played = ?2 WHERE id = ?1",

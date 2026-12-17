@@ -41,6 +41,10 @@ pub fn run() {
             if let Err(e) = db.normalise_genres(library::normalise_genre) {
                 log::warn!("genre clean-up failed: {e:#}");
             }
+            // File-name rules changed: re-read untagged songs on this start's scan.
+            if let Err(e) = db.reread_untagged_once("2") {
+                log::warn!("couldn't queue untagged songs for re-reading: {e:#}");
+            }
             let art = Arc::new(art::ArtCache::new(dir.join("art")));
             let lib = Arc::new(library::Library::new(db.clone(), art));
             let party = party::Party::new(db.clone(), app.handle().clone());
@@ -54,9 +58,24 @@ pub fn run() {
                     }
                 });
             }
-            let player = player::Player::start(app.handle().clone(), db);
+            let player = player::Player::start(app.handle().clone(), db.clone());
             // Pick up changes made while we were closed.
             lib.scan(app.handle().clone());
+            if db.setting("art_checked").as_deref() != Some("1") {
+                // One-off: find covers cached before damaged images were detected.
+                let (db, lib, handle, dir) = (db.clone(), lib.clone(), app.handle().clone(), dir.join("art"));
+                std::thread::spawn(move || {
+                    let bad = art::sweep_damaged(&dir);
+                    if !bad.is_empty() {
+                        match db.drop_art(&bad) {
+                            Ok(n) => log::info!("{} damaged covers removed from {n} albums", bad.len()),
+                            Err(e) => log::warn!("couldn't clear damaged covers: {e:#}"),
+                        }
+                        lib.scan(handle);
+                    }
+                    db.set_setting("art_checked", "1");
+                });
+            }
             if party.active() {
                 // Restarted mid-party: bring the phone remote back.
                 remote::ensure_started(remote::Ctx { player: player.clone(), lib: lib.clone(), party: party.clone() });

@@ -6,6 +6,7 @@ import { usePlayer } from "../state/player";
 import { Cover } from "./Cover";
 import { useParty } from "../state/party";
 import { PartyQr } from "./Party";
+import { FitText } from "./FitText";
 
 function Transport({ big = false }: { big?: boolean }) {
   const { s, run } = usePlayer();
@@ -298,7 +299,7 @@ export function NowPlaying() {
           <div className="np-art">
             <Cover album={al} radius={24} />
           </div>
-          <h1 className="np-title">{current?.title ?? "Nothing playing"}</h1>
+          <FitText className="np-title" text={current?.title ?? "Nothing playing"} min={22} max={52} lines={2} />
           <p className="np-artist">
             {current?.artist}
             {al && <span className="muted">, {al.title}</span>}

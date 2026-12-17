@@ -49,9 +49,17 @@ impl ArtCache {
     fn build(&self, h: &str, bytes: &[u8]) -> Result<Colors> {
         let out = self.path_for(h);
         let thumb = if out.exists() {
-            image::open(&out)?
+            let t = image::open(&out)?;
+            if looks_truncated(&t) {
+                let _ = std::fs::remove_file(&out);
+                anyhow::bail!("damaged image");
+            }
+            t
         } else {
             let img = image::load_from_memory(bytes)?;
+            if looks_truncated(&img) {
+                anyhow::bail!("damaged image");
+            }
             let t = img.resize(512, 512, FilterType::Triangle);
             let tmp = out.with_extension("tmp");
             t.to_rgb8().save_with_format(&tmp, image::ImageFormat::Jpeg)?;
@@ -60,6 +68,36 @@ impl ArtCache {
         };
         Ok(colors(&thumb))
     }
+}
+
+/// A JPEG that was cut off decodes with the missing part filled in flat
+/// mid-grey (128,128,128). Treat a cover whose bottom quarter is entirely
+/// that grey as damaged.
+pub fn looks_truncated(img: &DynamicImage) -> bool {
+    let (w, h) = img.dimensions();
+    if w < 8 || h < 8 {
+        return false;
+    }
+    (h - h / 4..h).all(|y| (0..w).all(|x| img.get_pixel(x, y).0[..3].iter().all(|&c| c.abs_diff(128) <= 2)))
+}
+
+/// Cached covers that are damaged (see `looks_truncated`). Deletes them and
+/// returns their hashes.
+pub fn sweep_damaged(dir: &std::path::Path) -> Vec<String> {
+    let mut bad = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("jpg") {
+            continue;
+        }
+        if image::open(&p).is_ok_and(|img| looks_truncated(&img)) {
+            if let Some(h) = p.file_stem().and_then(|s| s.to_str()) {
+                bad.push(h.to_string());
+            }
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    bad
 }
 
 /// Pick the two most vivid, distinct hues in the cover.

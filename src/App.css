@@ -443,15 +443,22 @@ input[type="range"]::-webkit-slider-thumb {
 .np-body { flex: 1; display: grid; grid-template-columns: minmax(320px, 0.9fr) 1.1fr; gap: 72px; align-items: center; min-height: 0; }
 .np-body.no-lyrics { grid-template-columns: minmax(320px, 560px); justify-content: center; }
 .np-left { display: flex; flex-direction: column; align-items: center; text-align: center; }
-.np-art { width: min(46vh, 100%); box-shadow: 0 40px 90px -30px rgb(0 0 0 / 0.8); border-radius: 24px; }
+.np-art { width: min(42vh, 100%); box-shadow: 0 40px 90px -30px rgb(0 0 0 / 0.8); border-radius: 24px; }
 .np-title {
   font-family: var(--display);
   font-weight: 800;
-  font-size: clamp(30px, 3.6vw, 52px);
+  font-size: 52px; /* FitText shrinks long titles */
   letter-spacing: -0.04em;
-  line-height: 1;
-  margin: 32px 0 10px;
+  line-height: 1.05;
+  margin: 28px 0 10px;
   text-wrap: balance;
+  width: 100%;
+}
+.fit-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 .np-artist { font-size: 20px; font-weight: 600; margin-bottom: 18px; }
 .np-left .volume { justify-self: auto; width: 280px; }
