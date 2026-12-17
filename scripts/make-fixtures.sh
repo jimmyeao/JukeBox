@@ -24,4 +24,7 @@ line two" tagged.flac
 printf '[00:00.50]first\n[00:01.00]second\n[00:02.00]third\n' > synced.lrc
 cp a.flac synced.flac
 rm whole.wav
+# music video: H.264 picture + AAC sound in MP4, 4 s
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=30 -f lavfi -i sine=frequency=440:sample_rate=44100 \
+  -t 4 -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart video.mp4
 ls -la

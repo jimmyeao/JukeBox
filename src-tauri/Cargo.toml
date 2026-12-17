@@ -44,6 +44,7 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 ureq = { version = "2", features = ["json"] }
 souvlaki = "0.9.3"
 tauri-plugin-process = "2"
+rustfft = "6.4.1"
 
 
 # Decoding/resampling in an unoptimised build can glitch; optimise deps even in dev.

@@ -102,7 +102,16 @@ impl Player {
                 }),
             };
             let engine = match Engine::start(hooks, volume) {
-                Ok(e) => Some(e),
+                Ok(e) => {
+                    if let Some(tap) = e.take_tap() {
+                        let (a, rate) = (app.clone(), e.rate);
+                        std::thread::Builder::new()
+                            .name("visualiser".into())
+                            .spawn(move || crate::viz::run(a, tap, rate))
+                            .ok();
+                    }
+                    Some(e)
+                }
                 Err(e) => {
                     log::error!("audio output unavailable: {e:#}");
                     None
@@ -351,6 +360,13 @@ impl Player {
             st.queue.insert(to, item);
         }
         Ok(())
+    }
+
+    /// Feed the visualiser (only while it's on screen).
+    pub fn set_viz(&self, on: bool) {
+        if let Some(e) = &self.engine {
+            e.set_tap(on);
+        }
     }
 
     pub fn next(&self) -> Result<(), String> {

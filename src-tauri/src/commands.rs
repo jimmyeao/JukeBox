@@ -260,3 +260,8 @@ pub async fn update_install(app: AppHandle, party: Pa<'_>) -> Result<(), String>
     }
     crate::updates::install(&app).await
 }
+
+#[tauri::command]
+pub fn viz_enable(p: Pl, on: bool) {
+    p.set_viz(on);
+}

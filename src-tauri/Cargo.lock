@@ -2274,6 +2274,7 @@ dependencies = [
  "rtrb",
  "rubato",
  "rusqlite",
+ "rustfft",
  "serde",
  "serde_json",
  "souvlaki",
