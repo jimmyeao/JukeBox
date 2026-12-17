@@ -9,6 +9,8 @@ import { PartyView } from "./Party";
 import { albumColors, Cover } from "./Cover";
 import { TrackRow } from "./TrackRow";
 import { FitText } from "./FitText";
+import { useUpdates } from "../state/updates";
+import { useParty } from "../state/party";
 import { useRun, useToast } from "./Toast";
 
 export type Route =
@@ -419,6 +421,72 @@ function MissingDetails() {
   );
 }
 
+/** Version, update checks and installing. Installing restarts JukeBox, so
+ *  it's refused (here and in Rust) while a party is on. */
+function AboutUpdates() {
+  const u = useUpdates();
+  const run = useRun();
+  const { party } = useParty();
+  const [confirm, setConfirm] = useState(false);
+  if (!u) return null;
+  const checked = u.lastChecked ? new Date(u.lastChecked * 1000).toLocaleString() : null;
+  return (
+    <section className="section updates" aria-live="polite">
+      <div className="section-head">
+        <h2>About and updates</h2>
+      </div>
+      <p className="lede">
+        JukeBox {u.current}.{" "}
+        {!u.configured
+          ? "This build doesn't check for updates."
+          : u.installing
+            ? `Downloading JukeBox ${u.available}…`
+            : u.available
+              ? `JukeBox ${u.available} is ready to install.`
+              : u.checking
+                ? "Checking for updates…"
+                : checked
+                  ? `You have the latest version (checked ${checked}).`
+                  : "JukeBox checks for updates in the background."}
+      </p>
+      {u.installing && (
+        <div className="scan-track" role="progressbar" aria-valuenow={Math.round(u.progress * 100)} aria-valuemin={0} aria-valuemax={100}>
+          <div className="scan-fill" style={{ width: `${u.progress * 100}%` }} />
+        </div>
+      )}
+      {u.notes && u.available && !u.installing && <p className="update-notes">{u.notes}</p>}
+      {u.error && <p className="form-error small">{u.error}</p>}
+      {u.configured && !u.installing && (
+        <div className="hero-actions">
+          {u.available ? (
+            party.active ? (
+              <span className="muted small">End the party to update. Installing restarts JukeBox.</span>
+            ) : confirm ? (
+              <>
+                <button className="btn btn-primary" onClick={() => run(api.updateInstall())}>
+                  Restart and update
+                </button>
+                <button className="btn btn-ghost" onClick={() => setConfirm(false)}>
+                  Not now
+                </button>
+                <span className="muted small update-warn">The music stops while JukeBox restarts.</span>
+              </>
+            ) : (
+              <button className="btn btn-primary" onClick={() => setConfirm(true)}>
+                Update to {u.available}
+              </button>
+            )
+          ) : (
+            <button className="btn btn-ghost" disabled={u.checking} onClick={() => run(api.updateCheck())}>
+              <RefreshCw size={18} /> Check for updates
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function Sources() {
   const lib = useLibrary();
   const run = useRun();
@@ -489,6 +557,7 @@ function Sources() {
         )}
       </div>
       {lib.sources.length > 0 && <MissingDetails />}
+      <AboutUpdates />
     </>
   );
 }

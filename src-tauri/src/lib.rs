@@ -3,12 +3,13 @@ mod commands;
 mod db;
 mod engine;
 mod library;
-mod media;
 mod lyrics_online;
+mod media;
 mod metadata;
 mod party;
 mod player;
 mod remote;
+mod updates;
 
 use std::sync::Arc;
 use tauri::http::{Response, StatusCode};
@@ -17,12 +18,18 @@ use tauri::{Listener, Manager};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         // art://localhost/<hash>.jpg (http://art.localhost/... on Windows)
         .register_asynchronous_uri_scheme_protocol("art", |ctx, request, responder| {
             let name = request.uri().path().trim_start_matches('/').to_string();
-            let lib = ctx.app_handle().state::<Arc<library::Library>>().inner().clone();
+            let lib = ctx
+                .app_handle()
+                .state::<Arc<library::Library>>()
+                .inner()
+                .clone();
             std::thread::spawn(move || {
                 let hash = name.trim_end_matches(".jpg");
                 let valid = !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit());
@@ -31,7 +38,9 @@ pub fn run() {
                         .header("Content-Type", "image/jpeg")
                         .header("Cache-Control", "max-age=31536000, immutable")
                         .body(bytes),
-                    _ => Response::builder().status(StatusCode::NOT_FOUND).body(Vec::new()),
+                    _ => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Vec::new()),
                 };
                 responder.respond(resp.unwrap());
             });
@@ -64,21 +73,37 @@ pub fn run() {
             {
                 // Media keys, the Windows media flyout and the lock screen.
                 #[cfg(windows)]
-                let hwnd = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as usize);
+                let hwnd = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.hwnd().ok())
+                    .map(|h| h.0 as usize);
                 #[cfg(not(windows))]
                 let hwnd = None;
-                media::start(player.clone(), party.clone(), db.clone(), dir.join("art"), hwnd);
+                media::start(
+                    player.clone(),
+                    party.clone(),
+                    db.clone(),
+                    dir.join("art"),
+                    hwnd,
+                );
             }
             // Pick up changes made while we were closed.
             lib.scan(app.handle().clone());
             if db.setting("art_checked").as_deref() != Some("1") {
                 // One-off: find covers cached before damaged images were detected.
-                let (db, lib, handle, dir) = (db.clone(), lib.clone(), app.handle().clone(), dir.join("art"));
+                let (db, lib, handle, dir) = (
+                    db.clone(),
+                    lib.clone(),
+                    app.handle().clone(),
+                    dir.join("art"),
+                );
                 std::thread::spawn(move || {
                     let bad = art::sweep_damaged(&dir);
                     if !bad.is_empty() {
                         match db.drop_art(&bad) {
-                            Ok(n) => log::info!("{} damaged covers removed from {n} albums", bad.len()),
+                            Ok(n) => {
+                                log::info!("{} damaged covers removed from {n} albums", bad.len())
+                            }
                             Err(e) => log::warn!("couldn't clear damaged covers: {e:#}"),
                         }
                         lib.scan(handle);
@@ -88,11 +113,17 @@ pub fn run() {
             }
             if party.active() {
                 // Restarted mid-party: bring the phone remote back.
-                remote::ensure_started(remote::Ctx { player: player.clone(), lib: lib.clone(), party: party.clone() });
+                remote::ensure_started(remote::Ctx {
+                    player: player.clone(),
+                    lib: lib.clone(),
+                    party: party.clone(),
+                });
             }
             app.manage(lib);
             app.manage(player);
             app.manage(party);
+            app.manage(updates::Updates::new(app.handle()));
+            updates::Updates::start(app.handle().clone());
             app.manage(lookup);
             Ok(())
         })
@@ -115,6 +146,9 @@ pub fn run() {
             commands::player_seek,
             commands::player_volume,
             commands::player_auto_dj,
+            commands::update_status,
+            commands::update_check,
+            commands::update_install,
             commands::lyrics_online,
             commands::set_lyrics_online,
             commands::lookup_status,

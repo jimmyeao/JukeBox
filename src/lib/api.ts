@@ -46,6 +46,18 @@ export type PlayerState = {
   audioOk: boolean;
 };
 
+export type UpdateStatus = {
+  configured: boolean;
+  current: string;
+  checking: boolean;
+  available: string | null;
+  notes: string | null;
+  installing: boolean;
+  progress: number;
+  error: string | null;
+  lastChecked: number | null;
+};
+
 export type PartyState = {
   active: boolean;
   /** Host controls locked (party on, PIN not recently entered). */
@@ -79,6 +91,9 @@ export const api = {
   scanStatus: () => invoke<ScanStatus>("scan_status"),
   lyrics: (trackId: number) => invoke<string | null>("get_lyrics", { trackId }),
   lyricsOnline: () => invoke<boolean>("lyrics_online"),
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  updateCheck: () => invoke<void>("update_check"),
+  updateInstall: () => invoke<void>("update_install"),
   setLyricsOnline: (on: boolean) => invoke<void>("set_lyrics_online", { on }),
 
   state: () => invoke<PlayerState>("player_state"),
@@ -113,6 +128,7 @@ export const on = {
     listen<{ trackId: number; message: string }>("player://error", (e) => f(e.payload)),
   libraryChanged: (f: () => void) => listen("library://changed", () => f()),
   scan: (f: (s: ScanStatus) => void) => listen<ScanStatus>("library://scan", (e) => f(e.payload)),
+  update: (f: (s: UpdateStatus) => void) => listen<UpdateStatus>("update://status", (e) => f(e.payload)),
   lookup: (f: (s: LookupStatus) => void) => listen<LookupStatus>("lookup://status", (e) => f(e.payload)),
   party: (f: (s: PartyState) => void) => listen<PartyState>("party://state", (e) => f(e.payload)),
 };

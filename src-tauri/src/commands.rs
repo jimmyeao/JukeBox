@@ -240,3 +240,23 @@ pub fn party_options(party: Pa, guest_limit: u32, idle_secs: u32) -> Result<(), 
 pub fn party_change_pin(party: Pa, pin: String) -> Result<(), String> {
     party.change_pin(&pin)
 }
+
+// ---------- updates ----------
+
+#[tauri::command]
+pub fn update_status(u: State<crate::updates::Updates>) -> crate::updates::UpdateStatus {
+    u.status()
+}
+#[tauri::command]
+pub async fn update_check(app: AppHandle, party: Pa<'_>) -> Result<(), String> {
+    party.require_host()?;
+    crate::updates::check(&app).await
+}
+#[tauri::command]
+pub async fn update_install(app: AppHandle, party: Pa<'_>) -> Result<(), String> {
+    party.require_host()?;
+    if party.active() {
+        return Err("End the party before updating: installing restarts JukeBox and stops the music.".into());
+    }
+    crate::updates::install(&app).await
+}

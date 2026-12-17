@@ -6,6 +6,7 @@ import "./App.css";
 import { LibraryProvider, useLibrary } from "./state/library";
 import { PlayerProvider, usePlayer } from "./state/player";
 import { PartyProvider, useParty } from "./state/party";
+import { useUpdates } from "./state/updates";
 import { ToastProvider } from "./components/Toast";
 import { NowPlaying, PlayerBar, QueueRail } from "./components/Player";
 import { View, type Route } from "./components/Views";
@@ -23,6 +24,7 @@ function Shell() {
   const { current } = usePlayer();
   const { album, scan } = useLibrary();
   const { party, locked } = useParty();
+  const updates = useUpdates();
   const [route, setRoute] = useState<Route>({ view: "browse" });
   const [q, setQ] = useState("");
 
@@ -78,6 +80,11 @@ function Shell() {
           </button>
         ))}
         <div className="nav-spacer" />
+        {updates?.available && !locked && (
+          <button className="update-pill" onClick={() => nav({ view: "sources" })}>
+            Update ready: {updates.available}
+          </button>
+        )}
         <button
           className={`nav-item party-nav${top === "party" ? " active" : ""}${party.active ? " live" : ""}`}
           aria-current={top === "party" ? "page" : undefined}

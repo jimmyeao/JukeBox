@@ -36,3 +36,38 @@ cargo test live_device -- --ignored           # silent run on the real output de
 
 The repo can live on an SMB share. Vite polls for changes because SMB doesn't
 deliver file notifications.
+
+## Releasing
+
+Releases are one command, from a clean, up-to-date `master`:
+
+```sh
+node scripts/release.mjs 0.2.0 --dry-run   # check first
+node scripts/release.mjs 0.2.0
+```
+
+The script bumps the version in `package.json`, `src-tauri/Cargo.toml` and
+`src-tauri/tauri.conf.json`, runs the tests, commits, tags `v0.2.0` and pushes.
+`.github/workflows/release.yml` then builds the MSI, signs the update files
+and publishes a GitHub release with the `latest.json` the in-app updater reads.
+
+One-time setup:
+
+1. Make an updater signing key. Keep the private key and its password
+   somewhere safe: losing them means existing installs can't be updated.
+   `npx tauri signer generate -w ~/.tauri/jukebox.key`
+2. Put the public key (`~/.tauri/jukebox.key.pub`) in
+   `src-tauri/tauri.conf.json` under `plugins.updater.pubkey`, and the feed
+   `https://github.com/<owner>/<repo>/releases/latest/download/latest.json`
+   under `plugins.updater.endpoints`.
+3. Add the repository secrets `TAURI_SIGNING_PRIVATE_KEY` (the private key's
+   contents) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+
+Until then the app says "This build doesn't check for updates". To build an
+installer locally without the signing key:
+
+```sh
+npx tauri build --bundles msi --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
+
+The MSI isn't code-signed yet, so Windows SmartScreen warns on first install.

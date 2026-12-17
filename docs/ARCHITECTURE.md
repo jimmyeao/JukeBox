@@ -185,6 +185,22 @@ Original plan:
   resampled join is continuous. `cargo test live_device -- --ignored` runs the
   real device silently.
 
+## 8b. Packaging, updates and media keys (as built)
+
+- **Installer:** WiX MSI (`bundle.targets: ["msi"]`, en-US: WiX has no en-GB). Tauri's WiX upgrade code is derived from the identifier
+  `com.jukebox.app`, which also names the app data folder. **Don't change the identifier after the first release**:
+  upgrades would install side by side and lose the library.
+- **Self-update:** tauri-plugin-updater with `requireSignedVersion` (prevents downgrade replays). The MSI installs in
+  passive mode. Logic is in Rust (`updates.rs`): a quiet check 30 s after start, then every 6 h. Installing is
+  host-only and refused during a party, because it restarts the app. Without a pubkey and endpoint the build reports
+  "doesn't check for updates" instead of failing.
+- **Release:** `node scripts/release.mjs X.Y.Z` bumps, tests, tags and pushes. `release.yml` runs tauri-action on
+  windows-latest: it builds, signs the update files and publishes a release with `latest.json`.
+- **Media keys:** `media.rs` uses souvlaki on the main window's HWND (SMTC), so media keys, the volume flyout and the
+  lock screen control JukeBox. It's subject to the party lock.
+- **Not done:** Authenticode code signing (SmartScreen warns on first install; needs a certificate decision), macOS
+  `.pkg` and notarisation.
+
 ## 9. Open questions
 - Does a "product" include venue use? If so, streaming services are out for
   venues, and only local or properly licensed music can be played there.

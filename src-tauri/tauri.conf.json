@@ -13,7 +13,9 @@
     "windows": [
       {
         "title": "JukeBox",
-        "width": 1440, "minWidth": 1024, "minHeight": 700,
+        "width": 1440,
+        "minWidth": 1024,
+        "minHeight": 700,
         "height": 900
       }
     ],
@@ -23,13 +25,37 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "msi"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
+      "icons/64x64.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "createUpdaterArtifacts": true,
+    "publisher": "JukeBox contributors",
+    "shortDescription": "Party music player",
+    "longDescription": "A party-machine music player: gapless playback, a touch-first kiosk with a host PIN, and a phone remote for guests.",
+    "category": "Music",
+    "copyright": "JukeBox contributors",
+    "windows": {
+      "wix": {
+        "language": "en-US"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": [],
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }
