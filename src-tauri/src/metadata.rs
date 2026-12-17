@@ -264,7 +264,7 @@ struct Client {
 impl Client {
     fn new() -> Self {
         let agent = ureq::AgentBuilder::new().user_agent(&user_agent()).timeout(Duration::from_secs(20)).build();
-        Self { agent, last: Mutex::new(None), interval: Mutex::new(Duration::from_millis(1100)) }
+        Self { agent, last: Mutex::new(None), interval: Mutex::new(Duration::from_millis(1500)) }
     }
 
     fn pace(&self) {
@@ -300,7 +300,20 @@ impl Client {
                     std::thread::sleep(Duration::from_secs(asked.clamp(backoff, 120)));
                 }
                 Err(ureq::Error::Status(code, _)) => anyhow::bail!("MusicBrainz returned error {code}"),
-                Err(e) => return Err(anyhow::anyhow!("Can't reach MusicBrainz ({e}). Check the internet connection.")),
+                Err(ureq::Error::Transport(t)) => {
+                    // When busy, MusicBrainz may drop the connection instead of
+                    // answering 503: treat it the same. A failed name lookup
+                    // means there's no internet.
+                    if t.kind() == ureq::ErrorKind::Dns {
+                        anyhow::bail!("Can't reach MusicBrainz. Check the internet connection.");
+                    }
+                    log::warn!("MusicBrainz connection dropped: {t}");
+                    let mut iv = self.interval.lock().unwrap();
+                    *iv = (*iv * 2).min(Duration::from_secs(4));
+                    drop(iv);
+                    let Some(&backoff) = BACKOFF.get(attempt) else { break };
+                    std::thread::sleep(Duration::from_secs(backoff));
+                }
             }
         }
         Err(Busy.into())

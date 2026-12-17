@@ -362,7 +362,7 @@ function MissingDetails() {
         <span className="toggle-ui" aria-hidden />
         <span>
           <strong>Fill in missing genres and artwork online</strong>
-          <span className="track-sub">Runs now and after every scan. It takes about a second per artist or album.</span>
+          <span className="track-sub">Runs now and after every scan. It takes a second or two per artist or album.</span>
         </span>
       </label>
       <label className="toggle lookup-toggle">
