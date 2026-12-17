@@ -165,6 +165,7 @@ Original plan:
    follow the music's phrasing. *(done; see §8c)*
 6b. **DJ mixing**: transitions placed on phrase boundaries from the song
    analysis (next).
+6b2. **Playlists**: *(done; see §8d)*
 6c. **Visuals settings**: hide or favourite looks, change rate, captions.
 7. **Packaging**: MSI, updater *(done)*, code signing (Azure Trusted Signing;
    later).
@@ -243,8 +244,80 @@ Original plan:
 - **Flashing:** scenes avoid full-screen brightness flashes on kicks (WCAG 2.3.1). Kicks change scale and position,
   not the brightness of the whole screen.
 
+## 8d. Playlists (as built)
+
+- JukeBox's own playlists, for songs from owned sources (local folders now;
+  Plex, Jellyfin and Subsonic later). Spotify songs go in the user's Spotify
+  playlists instead (see §3): its terms forbid keeping Spotify tracks in our
+  database or mixing them with other audio.
+- Stored by file path (`playlists`, `playlist_items` in db.rs), not track id,
+  so a song keeps its place through a rescan or while its NAS is offline; it is
+  hidden and counted as "offline or moved" until it returns.
+- Add from any song, album or hero (plus-circle menu), save the queue from the
+  Up next rail, drag (or arrow keys on the grip) to reorder, rename, delete
+  with a confirm step, export and import M3U. All edits are host-only.
+- Dev: `ui-preview.html` runs the real UI in a browser on a made-up library
+  through Tauri's IPC mock (`src/dev/uiPreview.tsx`); not in the app build.
+
+## 8e. Spotify (as built)
+
+A separate source, kept within Spotify's Developer Policy and Terms (read
+2026-12-17): its audio never enters our engine (no mixing, visuals or mixed
+queues: Policy III.5–7), and its data is fetched live and kept in memory only
+(Terms IV.3: no databases of Spotify Content, which includes playlists).
+
+- Sign-in (scopes include `streaming` for the SDK; older sign-ins are asked
+  to reconnect): OAuth PKCE in the browser with the user's own Client ID (Personal
+  tier: the owner plus 5 users, non-commercial, owner needs Premium). Redirect
+  `http://127.0.0.1:43821/callback`, caught by a one-shot loopback listener.
+  Refresh token in the OS credential store (`keyring`), Client ID in settings.
+- Search: the search page adds "On Spotify" (10 results a request, the tier's
+  limit; "More from Spotify" pages on).
+- Play in the app: Spotify's Web Playback SDK makes JukeBox a Connect device
+  ("JukeBox"), the default. Needs Premium and Widevine (WebView2 on Windows
+  has it; WKWebView on macOS doesn't). The SDK is for non-commercial apps only
+  without Spotify's written approval, so JukeBox must stay free. JukeBox's
+  volume slider drives it; local music and Spotify pause each other.
+- Or play on another Spotify Connect device (phone, speaker);
+  JukeBox's own playback pauses first. Premium needed. A small card above the
+  player bar shows what Spotify plays, with pause, next and a link back.
+- Playlists: browse yours, play from any song, create, and add songs (only to
+  playlists you own: Spotify's rule). Uses `/playlists/{id}/items` (2026 API).
+- Every Spotify song links back to Spotify (Policy II.4.2). Host-only.
+- Now Playing for Spotify songs: large cover, controls, link back.
+- Visuals for Spotify songs: the user's decision (2026-12-17), opt-in and off
+  by default. Spotify's audio is DRM-protected in the web view, so visuals
+  react to WASAPI loopback of the whole PC output (`loopback.rs`), with no
+  beat grid (looks change on a timer, the pulse follows the live kick). The
+  setting says plainly that Policy III.13 forbids analysing Spotify audio and
+  that Spotify could switch off the user's developer app.
+- Not built: Spotify songs in JukeBox playlists or the queue, crossfades on
+  Spotify audio, playing Spotify in a business.
+
 ## 9. Open questions
 - Does a "product" include venue use? If so, streaming services are out for
   venues, and only local or properly licensed music can be played there.
 - Code-signing identity and update hosting (GitHub Releases?).
 - Product name (JukeBox is a placeholder).
+
+## 8f. Plex
+
+Plex is the user's own music on their own server, so Plex songs are full
+JukeBox songs: library, search, genres, playlists, analysis, visuals, gapless.
+
+- Sign-in: Plex PIN flow (`plex.rs`). The browser opens app.plex.tv, the user
+  approves JukeBox, we poll for the token. Token in the OS credential store
+  (`com.jukebox.app.plex`); a random client id in setting `plex_client_id`.
+- Servers and addresses come from plex.tv `/api/v2/resources`; local
+  addresses are tried first, then remote, then relay. The working one is
+  cached in memory and forgotten after a failure.
+- A Plex music library is a source with path `plex://<server id>/<section>`
+  and a display label in setting `label:<path>`. Songs are stored with path
+  `plex://<server id><part key>`, so playlists keep working by path.
+- Sync reads albums (genre, year, artwork) and tracks in pages of 1,000; a
+  song is re-read only when Plex's `updatedAt` or the file size changes. If
+  the server is off, the sync is skipped and the songs stay (offline).
+- Playback: `stream.rs` opens `plex://` paths as an HTTP source read in
+  512 KB Range requests (seekable, known length), so the engine and the
+  analyser decode them like files. Original file, never transcoded.
+- Not yet: Plex videos, lyrics from Plex (online lyrics still work).

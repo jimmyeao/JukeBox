@@ -20,18 +20,20 @@ export const SILENT: AudioFrame = { bass: 0, mid: 0, high: 0, energy: 0, kick: 0
  * Turns the analyser on while mounted. Returns a ref that's updated about
  * 60 times a second, so the render loop can read it without React re-rendering.
  */
-export function useAudioFrames(enabled = true) {
+export function useAudioFrames(enabled = true, system = false) {
   const ref = useRef<AudioFrame>(SILENT);
   useEffect(() => {
     if (!enabled) return;
-    api.vizEnable(true).catch(() => {});
+    // `system`: everything the PC plays (Spotify songs), not JukeBox's engine.
+    const on = (x: boolean) => (system ? api.vizSystemAudio(x) : api.vizEnable(x));
+    on(true).catch(() => {});
     const un = listen<AudioFrame>("viz://frame", (e) => {
       ref.current = e.payload;
     });
     return () => {
-      api.vizEnable(false).catch(() => {});
+      on(false).catch(() => {});
       un.then((f) => f());
     };
-  }, [enabled]);
+  }, [enabled, system]);
   return ref;
 }

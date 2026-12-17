@@ -30,7 +30,46 @@ export type Track = {
   addedAt: number;
 };
 
-export type Source = { id: number; path: string; trackCount: number };
+export type Playlist = {
+  id: number;
+  name: string;
+  updatedAt: number;
+  /** Songs available now, in order. */
+  trackIds: number[];
+  /** Songs whose files can't be found right now (offline share, moved). */
+  missing: number;
+};
+
+// Spotify: a separate source played through the user's own Spotify app
+// (Connect). Its data is fetched live and never stored by JukeBox.
+export type SpotifyStatus = {
+  clientId: string | null;
+  connected: boolean;
+  user: string | null;
+  userId: string | null;
+  redirectUri: string;
+  /** Signed in before in-app playback: sign in again to allow it. */
+  needsReconnect: boolean;
+};
+export type SpTrack = {
+  uri: string;
+  name: string;
+  artists: string;
+  album: string;
+  image: string | null;
+  duration: number;
+  /** Link back to Spotify, shown with its songs. */
+  url: string | null;
+  explicit: boolean;
+};
+export type SpPlaylist = { id: string; uri: string; name: string; image: string | null; total: number; ownerId: string; url: string | null };
+export type SpDevice = { id: string | null; name: string; kind: string; active: boolean };
+export type SpPlayback = { playing: boolean; device: string | null; track: SpTrack | null; position: number };
+export type Page<T> = { items: T[]; total: number; next: number | null };
+
+export type Source = { id: number; path: string; trackCount: number; label: string | null };
+export type PlexStatus = { connected: boolean; user: string | null };
+export type PlexLibrary = { server: string; serverId: string; key: string; title: string; path: string; reachable: boolean };
 export type ScanStatus = { running: boolean; done: number; total: number; phase: string };
 
 export type PlayerState = {
@@ -95,6 +134,8 @@ export const api = {
   lyrics: (trackId: number) => invoke<string | null>("get_lyrics", { trackId }),
   lyricsOnline: () => invoke<boolean>("lyrics_online"),
   vizEnable: (on: boolean) => invoke<void>("viz_enable", { on }),
+  /** Visuals from the PC's whole output, for Spotify songs (opt-in). */
+  vizSystemAudio: (on: boolean) => invoke<void>("viz_system_audio", { on }),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<void>("update_check"),
   updateInstall: () => invoke<void>("update_install"),
@@ -116,6 +157,48 @@ export const api = {
   lookupEnable: (on: boolean) => invoke<void>("lookup_enable", { on }),
   lookupRun: () => invoke<void>("lookup_run"),
 
+  playlists: () => invoke<Playlist[]>("playlists"),
+  playlistCreate: (name: string, ids: number[] = []) => invoke<number>("playlist_create", { name, ids }),
+  playlistRename: (id: number, name: string) => invoke<void>("playlist_rename", { id, name }),
+  playlistDelete: (id: number) => invoke<void>("playlist_delete", { id }),
+  /** Appends songs not already in the playlist; resolves to how many were added. */
+  playlistAdd: (id: number, ids: number[]) => invoke<number>("playlist_add", { id, ids }),
+  /** Sets the order of the playlist's available songs (moves and removals). */
+  playlistSet: (id: number, ids: number[]) => invoke<void>("playlist_set", { id, ids }),
+  playlistExport: (id: number, path: string) => invoke<void>("playlist_export", { id, path }),
+  playlistImport: (path: string) => invoke<[number, number]>("playlist_import", { path }),
+
+  plex: {
+    status: () => invoke<PlexStatus>("plex_status"),
+    /** Opens Plex's sign-in page; resolves once the user approves JukeBox. */
+    connect: () => invoke<PlexStatus>("plex_connect"),
+    disconnect: () => invoke<void>("plex_disconnect"),
+    libraries: () => invoke<PlexLibrary[]>("plex_libraries"),
+    addLibrary: (path: string, label: string) => invoke<void>("plex_add_library", { path, label }),
+  },
+  spotify: {
+    status: () => invoke<SpotifyStatus>("spotify_status"),
+    connect: (clientId: string) => invoke<SpotifyStatus>("spotify_connect", { clientId }),
+    disconnect: () => invoke<void>("spotify_disconnect"),
+    /** Access token for the in-app player (Web Playback SDK). */
+    token: () => invoke<string>("spotify_token"),
+    search: (q: string, offset = 0) => invoke<Page<SpTrack>>("spotify_search", { q, offset }),
+    playlists: () => invoke<SpPlaylist[]>("spotify_playlists"),
+    playlistItems: (id: string, offset = 0) => invoke<Page<SpTrack>>("spotify_playlist_items", { id, offset }),
+    playlistCreate: (name: string, uris: string[] = []) => invoke<SpPlaylist>("spotify_playlist_create", { name, uris }),
+    playlistAdd: (id: string, uris: string[]) => invoke<void>("spotify_playlist_add", { id, uris }),
+    devices: () => invoke<SpDevice[]>("spotify_devices"),
+    play: (opts: { device?: string | null; uris?: string[]; context?: string; position?: number }) =>
+      invoke<void>("spotify_play", {
+        device: opts.device ?? null,
+        uris: opts.uris ?? [],
+        context: opts.context ?? null,
+        position: opts.position ?? null,
+      }),
+    control: (action: "pause" | "resume" | "next" | "previous") => invoke<void>("spotify_control", { action }),
+    playback: () => invoke<SpPlayback | null>("spotify_playback"),
+  },
+
   party: () => invoke<PartyState>("party_state"),
   partyStart: (pin?: string) => invoke<void>("party_start", { pin: pin ?? null }),
   partyStop: (pin: string) => invoke<void>("party_stop", { pin }),
@@ -134,6 +217,7 @@ export const on = {
   scan: (f: (s: ScanStatus) => void) => listen<ScanStatus>("library://scan", (e) => f(e.payload)),
   update: (f: (s: UpdateStatus) => void) => listen<UpdateStatus>("update://status", (e) => f(e.payload)),
   lookup: (f: (s: LookupStatus) => void) => listen<LookupStatus>("lookup://status", (e) => f(e.payload)),
+  playlists: (f: () => void) => listen("playlists://changed", () => f()),
   party: (f: (s: PartyState) => void) => listen<PartyState>("party://state", (e) => f(e.payload)),
 };
 

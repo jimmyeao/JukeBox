@@ -15,7 +15,6 @@
 use anyhow::{Result, anyhow};
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use symphonia::core::audio::SampleBuffer;
@@ -567,8 +566,7 @@ fn find_sections(downbeats: &[usize], frames: usize, f: &Features) -> Vec<Sectio
 
 /// Decodes and analyses a whole file. Takes well under a second for a song.
 pub fn analyse_file(path: &Path) -> Result<Analysis> {
-    let file = File::open(path)?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mss = MediaSourceStream::new(crate::stream::open(path)?, Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);

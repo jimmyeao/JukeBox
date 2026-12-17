@@ -4,13 +4,17 @@ mod commands;
 mod db;
 mod engine;
 mod library;
+mod loopback;
 mod lyrics_online;
 mod media;
 mod mediasrv;
 mod metadata;
 mod party;
 mod player;
+mod plex;
 mod remote;
+mod spotify;
+mod stream;
 mod updates;
 mod viz;
 
@@ -138,6 +142,9 @@ pub fn run() {
             app.manage(updates::Updates::new(app.handle()));
             updates::Updates::start(app.handle().clone());
             app.manage(lookup);
+            app.manage(loopback::Loopback::default());
+            app.manage(Arc::new(spotify::Spotify::new(db.clone())));
+            plex::Plex::init(db.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -160,6 +167,12 @@ pub fn run() {
             commands::player_volume,
             commands::player_auto_dj,
             commands::viz_enable,
+            commands::viz_system_audio,
+            commands::plex_status,
+            commands::plex_connect,
+            commands::plex_disconnect,
+            commands::plex_libraries,
+            commands::plex_add_library,
             commands::update_status,
             commands::update_check,
             commands::update_install,
@@ -176,6 +189,27 @@ pub fn run() {
             commands::party_lock,
             commands::party_options,
             commands::party_change_pin,
+            commands::playlists,
+            commands::playlist_create,
+            commands::playlist_rename,
+            commands::playlist_delete,
+            commands::playlist_add,
+            commands::playlist_set,
+            commands::playlist_export,
+            commands::playlist_import,
+            commands::spotify_status,
+            commands::spotify_connect,
+            commands::spotify_disconnect,
+            commands::spotify_token,
+            commands::spotify_search,
+            commands::spotify_playlists,
+            commands::spotify_playlist_items,
+            commands::spotify_playlist_create,
+            commands::spotify_playlist_add,
+            commands::spotify_devices,
+            commands::spotify_play,
+            commands::spotify_control,
+            commands::spotify_playback,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

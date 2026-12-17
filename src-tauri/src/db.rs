@@ -14,10 +14,24 @@ pub struct Db {
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub struct PlaylistDto {
+    pub id: i64,
+    pub name: String,
+    pub updated_at: i64,
+    /// Songs available now, in order.
+    pub track_ids: Vec<i64>,
+    /// Songs whose files can't be found (offline share, moved or deleted).
+    pub missing: usize,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct SourceDto {
     pub id: i64,
     pub path: String,
     pub track_count: i64,
+    /// Display name for sources that aren't folders (e.g. "Plex: Home, Music").
+    pub label: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -162,6 +176,20 @@ CREATE TABLE IF NOT EXISTS analysis(
   duration_ms INTEGER NOT NULL,
   json TEXT NOT NULL
 );
+-- Playlists hold file paths, not track ids: a song keeps its place through a
+-- rescan, or while its NAS is offline (it's hidden until it comes back).
+CREATE TABLE IF NOT EXISTS playlists(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS playlist_items(
+  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+  pos INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  PRIMARY KEY(playlist_id, pos)
+);
 CREATE TABLE IF NOT EXISTS mb_album(
   album_id INTEGER PRIMARY KEY,
   mbid TEXT,
@@ -188,7 +216,8 @@ impl Db {
     pub fn sources(&self) -> Result<Vec<SourceDto>> {
         let c = self.c();
         let mut st = c.prepare(
-            "SELECT s.id, s.path, (SELECT COUNT(*) FROM tracks t WHERE t.source_id = s.id)
+            "SELECT s.id, s.path, (SELECT COUNT(*) FROM tracks t WHERE t.source_id = s.id),
+                    (SELECT value FROM settings WHERE key = 'label:' || s.path)
              FROM sources s ORDER BY s.path",
         )?;
         let rows = st.query_map([], |r| {
@@ -196,6 +225,7 @@ impl Db {
                 id: r.get(0)?,
                 path: r.get(1)?,
                 track_count: r.get(2)?,
+                label: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -643,6 +673,152 @@ impl Db {
         Ok(())
     }
 
+    // ---------- playlists ----------
+
+    /// Track id for a file path, for M3U import.
+    pub fn track_by_path(&self, path: &str) -> Option<i64> {
+        self.c()
+            .query_row(
+                "SELECT id FROM tracks WHERE path = ?1 COLLATE NOCASE",
+                [path],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn playlists(&self) -> Result<Vec<PlaylistDto>> {
+        let c = self.c();
+        let mut lists: Vec<PlaylistDto> = c
+            .prepare("SELECT id, name, updated_at FROM playlists ORDER BY name COLLATE NOCASE")?
+            .query_map([], |r| {
+                Ok(PlaylistDto {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    updated_at: r.get(2)?,
+                    track_ids: Vec::new(),
+                    missing: 0,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut q = c.prepare(
+            "SELECT t.id FROM playlist_items i LEFT JOIN tracks t ON t.path = i.path
+             WHERE i.playlist_id = ?1 ORDER BY i.pos",
+        )?;
+        for l in &mut lists {
+            for id in q.query_map([l.id], |r| r.get::<_, Option<i64>>(0))? {
+                match id? {
+                    Some(id) => l.track_ids.push(id),
+                    None => l.missing += 1,
+                }
+            }
+        }
+        Ok(lists)
+    }
+
+    pub fn create_playlist(&self, name: &str) -> Result<i64> {
+        let c = self.c();
+        c.execute(
+            "INSERT INTO playlists(name, created_at, updated_at) VALUES(?1, ?2, ?2)",
+            params![name, now()],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn rename_playlist(&self, id: i64, name: &str) -> Result<()> {
+        self.c().execute(
+            "UPDATE playlists SET name = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, name, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_playlist(&self, id: i64) -> Result<()> {
+        self.c()
+            .execute("DELETE FROM playlists WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Appends songs not already in the playlist; returns how many were added.
+    pub fn add_to_playlist(&self, id: i64, track_ids: &[i64]) -> Result<usize> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let mut added = 0;
+        {
+            let mut next: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(pos) + 1, 0) FROM playlist_items WHERE playlist_id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            let mut ins = tx.prepare(
+                "INSERT INTO playlist_items(playlist_id, pos, path)
+                 SELECT ?1, ?2, t.path FROM tracks t WHERE t.id = ?3 AND NOT EXISTS
+                   (SELECT 1 FROM playlist_items i WHERE i.playlist_id = ?1 AND i.path = t.path)",
+            )?;
+            for &t in track_ids {
+                let n = ins.execute(params![id, next, t])?;
+                next += n as i64;
+                added += n;
+            }
+            tx.execute(
+                "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
+                params![id, now()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// Replaces the order of a playlist's available songs (after a move or a
+    /// removal). Songs that are offline keep their place at the end.
+    pub fn set_playlist(&self, id: i64, track_ids: &[i64]) -> Result<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        {
+            let mut paths: Vec<String> = Vec::with_capacity(track_ids.len());
+            let mut path_of = tx.prepare("SELECT path FROM tracks WHERE id = ?1")?;
+            for &t in track_ids {
+                if let Some(p) = path_of.query_row([t], |r| r.get(0)).optional()? {
+                    paths.push(p);
+                }
+            }
+            let offline: Vec<String> = tx
+                .prepare(
+                    "SELECT i.path FROM playlist_items i WHERE i.playlist_id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM tracks t WHERE t.path = i.path) ORDER BY i.pos",
+                )?
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            tx.execute("DELETE FROM playlist_items WHERE playlist_id = ?1", [id])?;
+            let mut ins = tx
+                .prepare("INSERT INTO playlist_items(playlist_id, pos, path) VALUES(?1, ?2, ?3)")?;
+            for (pos, p) in paths.iter().chain(offline.iter()).enumerate() {
+                ins.execute(params![id, pos as i64, p])?;
+            }
+            tx.execute(
+                "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
+                params![id, now()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// File paths of a playlist in order, for M3U export.
+    pub fn playlist_paths(&self, id: i64) -> Result<Vec<(String, String, String, f64)>> {
+        Ok(self
+            .c()
+            .prepare(
+                "SELECT i.path, COALESCE(t.artist, ''), COALESCE(t.title, ''),
+                        COALESCE(t.duration_ms, 0) / 1000.0
+                 FROM playlist_items i LEFT JOIN tracks t ON t.path = i.path
+                 WHERE i.playlist_id = ?1 ORDER BY i.pos",
+            )?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn mark_played(&self, id: i64) -> Result<()> {
         self.c().execute(
             "UPDATE tracks SET play_count = play_count + 1, last_played = ?2 WHERE id = ?1",
@@ -667,5 +843,80 @@ impl Db {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(path: &str, title: &str) -> TrackRecord {
+        TrackRecord {
+            path: path.into(),
+            mtime: 0,
+            size: 0,
+            title: title.into(),
+            artist: "Artist".into(),
+            album_artist: "Artist".into(),
+            album: "Album".into(),
+            genre: "Pop".into(),
+            year: None,
+            track_no: None,
+            disc_no: None,
+            duration_ms: 1000,
+            has_lyrics: false,
+            is_video: false,
+            art: None,
+        }
+    }
+
+    #[test]
+    fn playlists_keep_songs_through_rescans_and_outages() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let src = db.add_source("C:/music").unwrap();
+        let recs = [
+            rec("C:/music/a.mp3", "A"),
+            rec("C:/music/b.mp3", "B"),
+            rec("C:/music/c.mp3", "C"),
+        ];
+        db.write_batch(src, &recs, &[]).unwrap();
+        let id_of = |t: &str| {
+            db.tracks()
+                .unwrap()
+                .into_iter()
+                .find(|x| x.title == t)
+                .unwrap()
+                .id
+        };
+        let (a, b, c) = (id_of("A"), id_of("B"), id_of("C"));
+
+        let pl = db.create_playlist("Party").unwrap();
+        assert_eq!(
+            db.add_to_playlist(pl, &[a, b, a]).unwrap(),
+            2,
+            "duplicates are skipped"
+        );
+        assert_eq!(db.add_to_playlist(pl, &[c]).unwrap(), 1);
+        assert_eq!(db.playlists().unwrap()[0].track_ids, vec![a, b, c]);
+
+        // B goes offline: hidden, not forgotten; reordering keeps it.
+        db.write_batch(src, &[], &[b]).unwrap();
+        let l = &db.playlists().unwrap()[0];
+        assert_eq!((l.track_ids.clone(), l.missing), (vec![a, c], 1));
+        db.set_playlist(pl, &[c, a]).unwrap();
+
+        // B comes back under a new id and reappears.
+        db.write_batch(src, &[rec("C:/music/b.mp3", "B")], &[])
+            .unwrap();
+        let b2 = id_of("B");
+        assert_ne!(b, b2);
+        let l = &db.playlists().unwrap()[0];
+        assert_eq!((l.track_ids.clone(), l.missing), (vec![c, a, b2], 0));
+
+        db.set_playlist(pl, &[a]).unwrap();
+        assert_eq!(db.playlists().unwrap()[0].track_ids, vec![a]);
+        assert_eq!(db.track_by_path("c:/MUSIC/c.mp3"), Some(c));
+        db.delete_playlist(pl).unwrap();
+        assert!(db.playlists().unwrap().is_empty());
     }
 }

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, on, type Album, type ScanStatus, type Source, type Track } from "../lib/api";
+import { api, on, type Album, type Playlist, type ScanStatus, type Source, type Track } from "../lib/api";
 
 export type Genre = { name: string; count: number; colors: [string, string] };
 
@@ -8,6 +8,8 @@ type Lib = {
   albums: Album[];
   tracks: Track[];
   sources: Source[];
+  playlists: Playlist[];
+  playlist: (id: number) => Playlist | undefined;
   scan: ScanStatus;
   album: (id: number) => Album | undefined;
   track: (id: number) => Track | undefined;
@@ -43,14 +45,17 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [albums, setAlbums] = useState<Album[]>([]);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [sources, setSources] = useState<Source[]>([]);
+  const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [scan, setScan] = useState<ScanStatus>({ running: false, done: 0, total: 0, phase: "" });
   const pending = useRef<number | null>(null);
 
   const refresh = useCallback(() => {
-    Promise.all([api.snapshot(), api.sources()]).then(([snap, src]) => {
+    // Playlists hold track ids, which a scan can change: reload them together.
+    Promise.all([api.snapshot(), api.sources(), api.playlists()]).then(([snap, src, pls]) => {
       setAlbums(snap.albums);
       setTracks(snap.tracks);
       setSources(src);
+      setPlaylists(pls);
       setReady(true);
     });
   }, []);
@@ -67,15 +72,18 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       }, 600);
     });
     const u2 = on.scan(setScan);
+    const u3 = on.playlists(() => api.playlists().then(setPlaylists));
     return () => {
       u1.then((f) => f());
       u2.then((f) => f());
+      u3.then((f) => f());
     };
   }, [refresh]);
 
   const value = useMemo<Lib>(() => {
     const albumMap = new Map(albums.map((a) => [a.id, a]));
     const trackMap = new Map(tracks.map((t) => [t.id, t]));
+    const playlistMap = new Map(playlists.map((p) => [p.id, p]));
     const byAlbum = new Map<number, Track[]>();
     const genreCount = new Map<string, number>();
     for (const t of tracks) {
@@ -94,6 +102,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       albums,
       tracks,
       sources,
+      playlists,
+      playlist: (id) => playlistMap.get(id),
       scan,
       album: (id) => albumMap.get(id),
       track: (id) => trackMap.get(id),
@@ -101,7 +111,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       genres,
       refresh,
     };
-  }, [ready, albums, tracks, sources, scan, refresh]);
+  }, [ready, albums, tracks, sources, playlists, scan, refresh]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

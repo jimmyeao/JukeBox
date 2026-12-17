@@ -1,12 +1,13 @@
-use crate::db::{AlbumDto, SourceDto, TrackDto};
+use crate::db::{AlbumDto, PlaylistDto, SourceDto, TrackDto};
 use crate::library::{Library, ScanStatus};
 use crate::metadata::{Lookup, LookupStatus};
 use crate::party::{Party, PartyState};
 use crate::player::{Guest, Player, PlayerState};
 use crate::remote;
+use crate::spotify::{Page, SpDevice, SpPlayback, SpPlaylist, SpTrack, Spotify, SpotifyStatus};
 use serde::Serialize;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 type Lib<'a> = State<'a, Arc<Library>>;
 type Pl<'a> = State<'a, Arc<Player>>;
@@ -290,4 +291,367 @@ pub async fn update_install(app: AppHandle, party: Pa<'_>) -> Result<(), String>
 #[tauri::command]
 pub fn viz_enable(p: Pl, on: bool) {
     p.set_viz(on);
+}
+/// Visuals from everything the PC plays (for Spotify songs; see loopback.rs).
+#[tauri::command]
+pub fn viz_system_audio(app: AppHandle, l: State<crate::loopback::Loopback>, on: bool) {
+    l.set(app, on);
+}
+
+// ---------- playlists ----------
+
+fn playlists_changed(app: &AppHandle) {
+    let _ = app.emit("playlists://changed", ());
+}
+
+fn playlist_name(name: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("Give the playlist a name.".into());
+    }
+    Ok(n.chars().take(100).collect())
+}
+
+#[tauri::command]
+pub fn playlists(lib: Lib) -> Result<Vec<PlaylistDto>, String> {
+    lib.db.playlists().map_err(err)
+}
+#[tauri::command]
+pub fn playlist_create(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    name: String,
+    ids: Vec<i64>,
+) -> Result<i64, String> {
+    party.require_host()?;
+    let id = lib
+        .db
+        .create_playlist(&playlist_name(&name)?)
+        .map_err(err)?;
+    lib.db.add_to_playlist(id, &ids).map_err(err)?;
+    playlists_changed(&app);
+    Ok(id)
+}
+#[tauri::command]
+pub fn playlist_rename(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    id: i64,
+    name: String,
+) -> Result<(), String> {
+    party.require_host()?;
+    lib.db
+        .rename_playlist(id, &playlist_name(&name)?)
+        .map_err(err)?;
+    playlists_changed(&app);
+    Ok(())
+}
+#[tauri::command]
+pub fn playlist_delete(app: AppHandle, lib: Lib, party: Pa, id: i64) -> Result<(), String> {
+    party.require_host()?;
+    lib.db.delete_playlist(id).map_err(err)?;
+    playlists_changed(&app);
+    Ok(())
+}
+#[tauri::command]
+pub fn playlist_add(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    id: i64,
+    ids: Vec<i64>,
+) -> Result<usize, String> {
+    party.require_host()?;
+    let n = lib.db.add_to_playlist(id, &ids).map_err(err)?;
+    playlists_changed(&app);
+    Ok(n)
+}
+#[tauri::command]
+pub fn playlist_set(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    id: i64,
+    ids: Vec<i64>,
+) -> Result<(), String> {
+    party.require_host()?;
+    lib.db.set_playlist(id, &ids).map_err(err)?;
+    playlists_changed(&app);
+    Ok(())
+}
+
+/// Saves a playlist as an extended M3U file (UTF-8), which most players open.
+#[tauri::command]
+pub fn playlist_export(lib: Lib, party: Pa, id: i64, path: String) -> Result<(), String> {
+    party.require_host()?;
+    let mut out = String::from("#EXTM3U\n");
+    for (file, artist, title, secs) in lib.db.playlist_paths(id).map_err(err)? {
+        if !title.is_empty() {
+            out += &format!("#EXTINF:{},{} - {}\n", secs.round() as i64, artist, title);
+        }
+        out += &file;
+        out += "\n";
+    }
+    std::fs::write(&path, out).map_err(|e| format!("Couldn't save the playlist: {e}"))
+}
+
+/// Makes a playlist from an M3U file. Songs must already be in the library.
+/// Returns the new playlist's id and how many entries weren't found.
+#[tauri::command]
+pub fn playlist_import(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    path: String,
+) -> Result<(i64, usize), String> {
+    party.require_host()?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("Couldn't open the playlist: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let file = std::path::Path::new(&path);
+    let dir = file.parent().unwrap_or(std::path::Path::new(""));
+    let (mut ids, mut missing) = (Vec::new(), 0);
+    for line in text
+        .lines()
+        .map(|l| l.trim().trim_start_matches('\u{feff}'))
+    {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let p = std::path::Path::new(line);
+        let full = if p.is_absolute() || line.starts_with("\\\\") {
+            p.to_path_buf()
+        } else {
+            dir.join(p)
+        };
+        match lib.db.track_by_path(&full.to_string_lossy()) {
+            Some(id) => ids.push(id),
+            None => missing += 1,
+        }
+    }
+    let name = file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Imported".into());
+    let id = lib
+        .db
+        .create_playlist(&playlist_name(&name)?)
+        .map_err(err)?;
+    lib.db.add_to_playlist(id, &ids).map_err(err)?;
+    playlists_changed(&app);
+    Ok((id, missing))
+}
+
+// ---------- Spotify (a separate source; see spotify.rs) ----------
+
+type Sp<'a> = State<'a, Arc<Spotify>>;
+
+/// Spotify calls block on the network: keep them off the main thread.
+async fn sp<T: Send + 'static>(
+    s: &Arc<Spotify>,
+    f: impl FnOnce(&Spotify) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    let s = s.clone();
+    tauri::async_runtime::spawn_blocking(move || f(&s))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn spotify_status(s: Sp<'_>) -> Result<SpotifyStatus, String> {
+    sp(&s, |s| Ok(s.status())).await
+}
+#[tauri::command]
+pub async fn spotify_connect(
+    app: AppHandle,
+    s: Sp<'_>,
+    party: Pa<'_>,
+    client_id: String,
+) -> Result<SpotifyStatus, String> {
+    party.require_host()?;
+    sp(&s, move |s| {
+        s.connect(&client_id, |url| {
+            use tauri_plugin_opener::OpenerExt;
+            app.opener()
+                .open_url(url, None::<&str>)
+                .map_err(|e| anyhow::anyhow!("Couldn't open the browser: {e}"))
+        })?;
+        Ok(s.status())
+    })
+    .await
+}
+#[tauri::command]
+pub async fn spotify_token(s: Sp<'_>) -> Result<String, String> {
+    sp(&s, |s| s.token()).await
+}
+#[tauri::command]
+pub async fn spotify_disconnect(s: Sp<'_>, party: Pa<'_>) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, |s| {
+        s.disconnect();
+        Ok(())
+    })
+    .await
+}
+#[tauri::command]
+pub async fn spotify_search(s: Sp<'_>, q: String, offset: u64) -> Result<Page<SpTrack>, String> {
+    sp(&s, move |s| s.search(&q, offset)).await
+}
+#[tauri::command]
+pub async fn spotify_playlists(s: Sp<'_>) -> Result<Vec<SpPlaylist>, String> {
+    sp(&s, |s| s.playlists()).await
+}
+#[tauri::command]
+pub async fn spotify_playlist_items(
+    s: Sp<'_>,
+    id: String,
+    offset: u64,
+) -> Result<Page<SpTrack>, String> {
+    sp(&s, move |s| s.playlist_items(&id, offset)).await
+}
+#[tauri::command]
+pub async fn spotify_playlist_create(
+    s: Sp<'_>,
+    party: Pa<'_>,
+    name: String,
+    uris: Vec<String>,
+) -> Result<SpPlaylist, String> {
+    party.require_host()?;
+    let name = playlist_name(&name)?;
+    sp(&s, move |s| {
+        let p = s.create_playlist(&name)?;
+        s.add_to_playlist(&p.id, &uris)?;
+        Ok(p)
+    })
+    .await
+}
+#[tauri::command]
+pub async fn spotify_playlist_add(
+    s: Sp<'_>,
+    party: Pa<'_>,
+    id: String,
+    uris: Vec<String>,
+) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, move |s| s.add_to_playlist(&id, &uris)).await
+}
+#[tauri::command]
+pub async fn spotify_devices(s: Sp<'_>) -> Result<Vec<SpDevice>, String> {
+    sp(&s, |s| s.devices()).await
+}
+/// Plays on the user's Spotify app. JukeBox's own playback pauses first:
+/// the two never play over each other.
+#[tauri::command]
+pub async fn spotify_play(
+    s: Sp<'_>,
+    p: Pl<'_>,
+    party: Pa<'_>,
+    device: Option<String>,
+    uris: Vec<String>,
+    context: Option<String>,
+    position: Option<u64>,
+) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, move |s| {
+        s.play(
+            device.as_deref(),
+            uris,
+            context.map(|c| (c, position.unwrap_or(0))),
+        )
+    })
+    .await?;
+    if p.state().playing {
+        p.toggle()?;
+    }
+    Ok(())
+}
+#[tauri::command]
+pub async fn spotify_control(s: Sp<'_>, party: Pa<'_>, action: String) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, move |s| match action.as_str() {
+        "pause" => s.pause(),
+        "resume" => s.resume(),
+        "next" => s.skip(true),
+        "previous" => s.skip(false),
+        _ => anyhow::bail!("unknown action"),
+    })
+    .await
+}
+#[tauri::command]
+pub async fn spotify_playback(s: Sp<'_>) -> Result<Option<SpPlayback>, String> {
+    sp(&s, |s| s.playback()).await
+}
+
+// ---------- Plex ----------
+
+async fn px<T: Send + 'static>(
+    f: impl FnOnce(&crate::plex::Plex) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = crate::plex::get().ok_or_else(|| anyhow::anyhow!("Plex isn't set up"))?;
+        f(p)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn plex_status() -> Result<crate::plex::PlexStatus, String> {
+    px(|p| Ok(p.status())).await
+}
+
+/// Opens Plex's sign-in page and waits for the user to approve JukeBox.
+#[tauri::command]
+pub async fn plex_connect(
+    app: AppHandle,
+    party: Pa<'_>,
+) -> Result<crate::plex::PlexStatus, String> {
+    party.require_host()?;
+    px(move |p| {
+        p.connect(|url| {
+            use tauri_plugin_opener::OpenerExt;
+            app.opener()
+                .open_url(url, None::<&str>)
+                .map_err(|e| anyhow::anyhow!("Couldn't open the browser: {e}"))
+        })?;
+        Ok(p.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn plex_disconnect(party: Pa<'_>) -> Result<(), String> {
+    party.require_host()?;
+    px(|p| {
+        p.disconnect();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn plex_libraries() -> Result<Vec<crate::plex::PlexLibrary>, String> {
+    px(|p| p.libraries()).await
+}
+
+/// Adds a Plex music library as a source and syncs it.
+#[tauri::command]
+pub fn plex_add_library(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    path: String,
+    label: String,
+) -> Result<(), String> {
+    party.require_host()?;
+    if !crate::plex::is_plex(&path) {
+        return Err("That isn't a Plex library.".into());
+    }
+    lib.db.set_setting(&format!("label:{path}"), &label);
+    lib.db.add_source(&path).map_err(err)?;
+    lib.scan(app);
+    Ok(())
 }

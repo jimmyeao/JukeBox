@@ -1,12 +1,15 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronDown, MicVocal, RefreshCw, Sparkles, Lock, LockOpen, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from "lucide-react";
-import { api, artUrl, fmt } from "../lib/api";
-import { useLibrary } from "../state/library";
+import { ChevronDown, ExternalLink, MicVocal, RefreshCw, Sparkles, Lock, LockOpen, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from "lucide-react";
+import { api, artUrl, fmt, type SpTrack } from "../lib/api";
+import { hashColors, useLibrary } from "../state/library";
 import { usePlayer } from "../state/player";
 import { albumColors, Cover } from "./Cover";
 import { useToast } from "./Toast";
 import { useLocked } from "../state/party";
 import { useIdle, VideoStage } from "../viz/VideoStage";
+import { SaveQueue } from "./Playlists";
+import { useSpotify } from "../state/spotify";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { usePlaybackClock } from "../viz/clock";
 
 // three.js loads only when visuals are first shown.
@@ -18,12 +21,29 @@ import { FitText } from "./FitText";
 function Transport({ big = false }: { big?: boolean }) {
   const { s, run } = usePlayer();
   const { locked, unlock } = useParty();
+  const sp = useSpotify();
   const sz = big ? 32 : 24;
   if (locked) {
     return (
       <div className={`transport${big ? " big" : ""}`}>
         <button className="lock-pill" onClick={() => unlock()}>
           <Lock size={18} /> Host controls
+        </button>
+      </div>
+    );
+  }
+  if (sp.active) {
+    const playing = sp.active.playing;
+    return (
+      <div className={`transport${big ? " big" : ""}`}>
+        <button className="icon-btn" aria-label="Previous" onClick={() => run(sp.control("previous"))}>
+          <SkipBack size={sz} fill="currentColor" />
+        </button>
+        <button className="play-btn" aria-label={playing ? "Pause" : "Play"} onClick={() => run(sp.control(playing ? "pause" : "resume"))}>
+          {playing ? <Pause size={sz + 4} fill="currentColor" /> : <Play size={sz + 4} fill="currentColor" />}
+        </button>
+        <button className="icon-btn" aria-label="Next" onClick={() => run(sp.control("next"))}>
+          <SkipForward size={sz} fill="currentColor" />
         </button>
       </div>
     );
@@ -46,12 +66,20 @@ function Transport({ big = false }: { big?: boolean }) {
 function Seek() {
   const { s, current, run } = usePlayer();
   const { locked } = useParty();
+  const sp = useSpotify();
   const [drag, setDrag] = useState<number | null>(null);
-  const duration = current?.duration ?? 0;
-  const pos = Math.min(drag ?? s.position, duration || 0);
+  // Spotify reports its position on changes only: tick the bar ourselves.
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!sp.active?.playing) return;
+    const t = window.setInterval(() => setTick((n) => n + 1), 500);
+    return () => window.clearInterval(t);
+  }, [sp.active?.playing]);
+  const duration = sp.active ? sp.active.track!.duration : current?.duration ?? 0;
+  const pos = Math.min(drag ?? (sp.active ? sp.position() : s.position), duration || 0);
   const commit = () => {
     if (drag != null) {
-      run(api.seek(drag));
+      run(sp.active ? sp.seek(drag) : api.seek(drag));
       // Keep showing the target until the engine reports the new position.
       setTimeout(() => setDrag(null), 350);
     }
@@ -65,7 +93,7 @@ function Seek() {
         max={Math.max(duration, 1)}
         step={0.5}
         value={pos}
-        disabled={!current || locked}
+        disabled={(!current && !sp.active) || locked}
         style={{ "--pct": `${duration ? (pos / duration) * 100 : 0}%` } as CSSProperties}
         aria-label="Seek"
         onChange={(e) => setDrag(Number(e.target.value))}
@@ -108,9 +136,28 @@ function Volume() {
 export function PlayerBar() {
   const { s, current, setNowPlaying } = usePlayer();
   const { album } = useLibrary();
+  const sp = useSpotify();
+  const st = sp.active?.track;
   return (
     <footer className="player-bar">
-      {current ? (
+      {st ? (
+        <button
+          className="np-mini"
+          onClick={() => setNowPlaying(true)}
+          aria-label={`${st.name} by ${st.artists}, from Spotify. Open Now Playing`}
+        >
+          {st.image ? (
+            <img src={st.image} alt="" width={64} height={64} style={{ borderRadius: 10, objectFit: "cover", flexShrink: 0 }} />
+          ) : (
+            <Cover size={64} radius={10} />
+          )}
+          <span className="track-text">
+            <span className="track-title">{st.name}</span>
+            <span className="track-sub">{st.artists}</span>
+            <span className="from-spotify">From Spotify</span>
+          </span>
+        </button>
+      ) : current ? (
         <button className="np-mini" onClick={() => setNowPlaying(true)} aria-label="Open Now Playing">
           <Cover album={album(current.albumId)} size={64} radius={10} />
           <span className="track-text">
@@ -209,6 +256,7 @@ export function QueueRail() {
           </li>
         ))}
       </ol>
+      <SaveQueue ids={[...(current ? [current.id] : []), ...queue.map((q) => q.track.id)]} />
       {party.active && (
         <div className="rail-qr">
           <PartyQr size={150} />
@@ -255,8 +303,141 @@ function parseLyrics(raw: string): Lyrics {
 /** Versions without vocals often carry the vocal version's lyrics tag. */
 const INSTRUMENTAL = /\b(instrumental|karaoke|backing track)\b|\(inst\.?\)/i;
 
+/** Setting: visuals for Spotify songs, from the PC's sound (off by default). */
+export const SPOTIFY_VISUALS = "jb-sp-visuals";
+
+/**
+ * Now Playing for a Spotify song playing in JukeBox: cover, title, controls
+ * and a link back to Spotify. Visuals only if the host turned on "Visuals for
+ * Spotify songs" (they react to everything the PC plays; see loopback.rs).
+ */
+function SpotifyNowPlayingView({ track: t, onClose }: { track: SpTrack; onClose: () => void }) {
+  const sp = useSpotify();
+  const locked = useLocked();
+  const toast = useToast();
+  const allowed = localStorage.getItem(SPOTIFY_VISUALS) === "on";
+  const [visualsOn, setVisualsOn] = useState(() => localStorage.getItem("jb-visuals") !== "off");
+  const [vizFailed, setVizFailed] = useState(false);
+  const [nudge, setNudge] = useState(0);
+  const stage = allowed && visualsOn && !vizFailed;
+  const idle = useIdle(4000, stage);
+  const big = t.image?.replace(/ab67616d0000(1e02|4851)/, "ab67616d0000b273") ?? null;
+  // Visuals take a numeric id per song; Spotify songs get a negative one.
+  const vizId = useMemo(() => {
+    let h = 0;
+    for (const c of t.uri) h = (h * 31 + c.charCodeAt(0)) | 0;
+    return -Math.abs(h) - 1;
+  }, [t.uri]);
+  const clock = useMemo(() => ({ now: sp.position }), [sp.position]);
+  const toggleVisuals = () =>
+    setVisualsOn((v) => {
+      localStorage.setItem("jb-visuals", v ? "off" : "on");
+      return !v;
+    });
+  const link = t.url && (
+    <button className="btn btn-ghost np-spotify-link" onClick={() => void openUrl(t.url!)}>
+      <ExternalLink size={18} /> Open in Spotify
+    </button>
+  );
+  const tools = allowed && !locked && (
+    <div className="np-tools">
+      {stage && (
+        <button className="lyrics-btn" onClick={() => setNudge((n) => n + 1)} title="Show a different scene now">
+          <RefreshCw size={20} /> Next scene
+        </button>
+      )}
+      <button className={`lyrics-btn${visualsOn ? " on" : ""}`} aria-pressed={visualsOn} onClick={toggleVisuals}>
+        <Sparkles size={20} /> Visuals
+      </button>
+    </div>
+  );
+
+  if (stage) {
+    return (
+      <div className={`now-playing stage${idle ? " idle" : ""}`} role="dialog" aria-label="Now Playing">
+        <div className="stage-layer">
+          <Suspense fallback={null}>
+            <Visualiser
+              trackId={vizId}
+              duration={t.duration}
+              nudge={nudge}
+              clock={clock}
+              analysis={null}
+              systemAudio
+              colors={hashColors(`${t.artists}${t.album}`)}
+              coverUrl={big ?? undefined}
+              onFail={() => {
+                setVizFailed(true);
+                toast("Visuals aren't available on this graphics card, so JukeBox shows the album cover.");
+              }}
+            />
+          </Suspense>
+        </div>
+        <div className="stage-ui">
+          <div className="stage-top">
+            <button className="icon-btn np-close" aria-label="Close Now Playing" onClick={onClose}>
+              <ChevronDown size={32} />
+            </button>
+            {tools}
+          </div>
+          <div className="stage-bottom">
+            <div className="stage-info">
+              <div className="stage-thumb">
+                {big ? <img src={big} alt="" style={{ width: "100%", borderRadius: 12, display: "block" }} /> : <Cover radius={12} />}
+              </div>
+              <div className="stage-text">
+                <FitText as="h2" className="stage-title" text={t.name} min={20} max={40} lines={1} />
+                <p className="np-artist">
+                  {t.artists}
+                  {t.album && <span className="muted">, {t.album}</span>}
+                </p>
+              </div>
+              {link}
+            </div>
+            <Seek />
+            <div className="stage-controls">
+              <Transport big />
+              <Volume />
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="now-playing" role="dialog" aria-label="Now Playing">
+      <button className="icon-btn np-close" aria-label="Close Now Playing" onClick={onClose}>
+        <ChevronDown size={32} />
+      </button>
+      {tools}
+      <div className="np-body no-lyrics">
+        <div className="np-left">
+          <div className="np-art">
+            {big ? (
+              <img src={big} alt={`${t.album} by ${t.artists}`} style={{ width: "100%", borderRadius: 24, display: "block", aspectRatio: "1", objectFit: "cover" }} />
+            ) : (
+              <Cover radius={24} />
+            )}
+          </div>
+          <FitText className="np-title" text={t.name} min={22} max={52} lines={2} />
+          <p className="np-artist">
+            {t.artists}
+            {t.album && <span className="muted">, {t.album}</span>}
+          </p>
+          <Seek />
+          <Transport big />
+          <Volume />
+          {link}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function NowPlaying() {
   const { s, current, queue, nowPlayingOpen, setNowPlaying } = usePlayer();
+  const sp = useSpotify();
   const { album } = useLibrary();
   const [lyrics, setLyrics] = useState<Lyrics | null>(null);
   const [showLyrics, setShowLyrics] = useState(() => localStorage.getItem("jb-lyrics") !== "off");
@@ -332,6 +513,7 @@ export function NowPlaying() {
   }, [nowPlayingOpen, setNowPlaying]);
 
   if (!nowPlayingOpen) return null;
+  if (sp.active?.track) return <SpotifyNowPlayingView track={sp.active.track} onClose={() => setNowPlaying(false)} />;
   const al = current ? album(current.albumId) : undefined;
   const next = queue[0]?.track;
 

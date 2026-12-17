@@ -5,6 +5,7 @@ import { useLibrary } from "../state/library";
 import { useRun, useToast } from "./Toast";
 import { useLocked } from "../state/party";
 import { Cover } from "./Cover";
+import { AddToPlaylist } from "./Playlists";
 
 export const TrackRow = memo(function TrackRow({
   track,
@@ -47,6 +48,7 @@ export const TrackRow = memo(function TrackRow({
       </button>
       {!locked && (
       <>
+      <AddToPlaylist ids={[track.id]} label={`Add ${track.title} to a playlist`} />
       <button
         className="icon-btn"
         title="Play next"

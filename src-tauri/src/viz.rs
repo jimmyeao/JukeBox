@@ -169,11 +169,23 @@ impl Analyser {
 
 /// Analyse the tap and emit frames while samples arrive; stop emitting once
 /// the levels have faded after audio stops.
-pub fn run(app: AppHandle, mut tap: rtrb::Consumer<f32>, rate: u32) {
+/// `stop`: return when set (the system-audio feed); the engine's runs for good.
+pub fn run(
+    app: AppHandle,
+    mut tap: rtrb::Consumer<f32>,
+    rate: u32,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) {
     let mut a = Analyser::new(rate);
     let mut scratch = Vec::with_capacity(8192);
     let mut quiet_frames = 0u32;
     loop {
+        if stop
+            .as_ref()
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return;
+        }
         let t0 = Instant::now();
         let n = tap.slots();
         if n > 0 {

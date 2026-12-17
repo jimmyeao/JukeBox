@@ -83,8 +83,51 @@ impl Library {
         });
     }
 
+    /// A Plex music library: read it from the server, store what changed.
+    fn scan_plex(&self, app: &AppHandle, src_id: i64, path: &str) -> anyhow::Result<()> {
+        let plex = crate::plex::get().ok_or_else(|| anyhow::anyhow!("Plex isn't set up"))?;
+        let label = plex.label(path).unwrap_or_else(|| "Plex".into());
+        let status = |done, total| {
+            self.set_status(
+                app,
+                ScanStatus {
+                    running: true,
+                    done,
+                    total,
+                    phase: format!("Reading {label}"),
+                },
+            )
+        };
+        status(0, 0);
+        let index = self.db.track_index(src_id)?;
+        // Server off or signed out: keep the songs we have (shown as offline).
+        let (recs, seen) = match plex.read_library(path, &index, &self.art, status) {
+            Ok(x) => x,
+            Err(e) => {
+                log::warn!("Plex library {path}: {e:#}");
+                return Ok(());
+            }
+        };
+        let seen: std::collections::HashSet<String> = seen.into_iter().collect();
+        let removed: Vec<i64> = index
+            .iter()
+            .filter(|(k, _)| !seen.contains(*k))
+            .map(|(_, v)| v.0)
+            .collect();
+        self.db.write_batch(src_id, &[], &removed)?;
+        for chunk in recs.chunks(500) {
+            self.db.write_batch(src_id, chunk, &[])?;
+            let _ = app.emit("library://changed", ());
+        }
+        Ok(())
+    }
+
     fn scan_all(&self, app: &AppHandle) -> anyhow::Result<()> {
         for src in self.db.sources()? {
+            if crate::plex::is_plex(&src.path) {
+                self.scan_plex(app, src.id, &src.path)?;
+                continue;
+            }
             self.set_status(
                 app,
                 ScanStatus {
@@ -420,6 +463,9 @@ fn title_word(w: &str) -> String {
 
 /// Lyrics for Now Playing: a sidecar .lrc wins (usually synced), then tags.
 pub fn lyrics(path: &str) -> Option<String> {
+    if crate::plex::is_plex(path) {
+        return None; // Plex songs: online lyrics only
+    }
     let p = Path::new(path);
     if let Ok(s) = std::fs::read_to_string(p.with_extension("lrc")) {
         if !s.trim().is_empty() {
