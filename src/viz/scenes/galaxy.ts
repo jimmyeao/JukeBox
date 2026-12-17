@@ -21,7 +21,7 @@ export const galaxy: SceneDef = {
       pos[i * 3 + 1] = gauss() * 0.5 * (1 - r / R);
       pos[i * 3 + 2] = Math.sin(a) * r;
       c.copy(colors[0]).lerp(colors[1], r / R);
-      if (Math.random() < 0.06) c.lerp(new THREE.Color(1, 1, 1), 0.7); // scattered bright stars
+      if (Math.random() < 0.05) c.lerp(new THREE.Color(1, 1, 1), 0.5); // scattered bright stars
       col.set([c.r, c.g, c.b], i * 3);
       rnd[i] = Math.random();
     }
@@ -67,7 +67,7 @@ export const galaxy: SceneDef = {
         void main() {
           float d = length(gl_PointCoord - 0.5);
           float a = smoothstep(0.5, 0.0, d);
-          gl_FragColor = vec4(vColor * vTw, a * 0.85);
+          gl_FragColor = vec4(vColor * vTw, a * 0.55);
         }`,
     });
     const points = new THREE.Points(geo, mat);
@@ -78,7 +78,7 @@ export const galaxy: SceneDef = {
 
     let swirl = 0;
     return {
-      bloom: 1.0,
+      bloom: 0.7,
       update(t, dt, a) {
         swirl += dt * (0.12 + a.mid * 0.5) * motion;
         uniforms.uTime.value = t;

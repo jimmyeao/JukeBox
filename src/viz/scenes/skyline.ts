@@ -13,8 +13,8 @@ export const skyline: SceneDef = {
     geo.translate(0, 0.5, 0); // grow up from the floor
     const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     // Soft light from above-front so the tops and sides of each block read differently.
-    const amb = new THREE.AmbientLight(0xffffff, 1.1);
-    const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+    const amb = new THREE.AmbientLight(0xffffff, 0.55);
+    const sun = new THREE.DirectionalLight(0xffffff, 1.4);
     sun.position.set(-3, 8, 6);
     scene.add(amb, sun);
     const bars = new THREE.InstancedMesh(geo, mat, COLS * ROWS);
@@ -28,7 +28,7 @@ export const skyline: SceneDef = {
     let acc = 0;
 
     return {
-      bloom: 0.8,
+      bloom: 0.4,
       update(t, dt, a) {
         // Push a new row about 20 times a second.
         acc += dt;
@@ -49,7 +49,7 @@ export const skyline: SceneDef = {
             bars.setMatrixAt(k, m);
             c.copy(colors[0]).lerp(colors[1], i / (COLS - 1));
             // Brighter when loud; alternate rows slightly so the grid reads as streets.
-            c.multiplyScalar((0.3 + v * 1.1) * (0.3 + 0.7 * fade) * (r % 2 ? 0.85 : 1));
+            c.multiplyScalar((0.35 + v * 0.65) * (0.3 + 0.7 * fade) * (r % 2 ? 0.85 : 1));
             bars.setColorAt(k, c);
             k++;
           }

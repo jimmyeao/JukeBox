@@ -27,7 +27,7 @@ export const tunnel: SceneDef = {
     let travel = 0;
 
     return {
-      bloom: 1.1,
+      bloom: 0.8,
       update(t, dt, a) {
         const speed = (4 + a.energy * 18) * motion;
         travel += speed * dt;
@@ -46,7 +46,7 @@ export const tunnel: SceneDef = {
           m.compose(p, q, s);
           rings.setMatrixAt(i, m);
           c.copy(colors[0]).lerp(colors[1], (i % 8) / 7);
-          c.multiplyScalar(0.35 + band * 0.9 + a.kick * 0.4 * near);
+          c.multiplyScalar(Math.min(1.1, 0.3 + band * 0.6 + a.kick * 0.3 * near));
           rings.setColorAt(i, c);
         }
         rings.instanceMatrix.needsUpdate = true;

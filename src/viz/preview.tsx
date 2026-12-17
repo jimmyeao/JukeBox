@@ -10,6 +10,8 @@ const PALETTES: [string, string][] = [
   ["#3be0f0", "#8b5cf6"],
   ["#ff3ea5", "#ffb547"],
   ["#5df2a3", "#2c6cf6"],
+  ["#ebe5dc", "#bad7eb"], // a pale cover (Duran Duran, Best of Pop & Wave): must not blow out
+  ["#1a1a1a", "#2b2b2b"], // a near-black cover: must still show colour
 ];
 
 /** 124 BPM: a kick on every beat, a bass wobble, hi-hats on the off-beats. */
@@ -37,7 +39,10 @@ function Preview() {
     let raf = 0;
     const t0 = performance.now();
     const tick = () => {
-      frames.current = fake((performance.now() - t0) / 1000);
+      const f = fake((performance.now() - t0) / 1000);
+      // ?loud=1: every band near full, like a loud master normalised to its own peak.
+      if (params.get("loud")) f.bands = f.bands.map((b) => Math.min(1, 0.75 + b * 0.4));
+      frames.current = f;
       raf = requestAnimationFrame(tick);
     };
     tick();
