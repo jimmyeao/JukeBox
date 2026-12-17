@@ -198,7 +198,7 @@ export default function Visualiser(props: VisualiserProps) {
             if (s.shown?.preset.id !== pinned.id && s.fade?.to.preset.id !== pinned.id) s.show(pinned, 600);
           } else if (s.cues.length) {
             const k = cueAt(s.cues, T);
-            if (k !== s.cueIdx) {
+            if (k !== s.cueIdx || (!s.shown && !s.fade)) {
               const cue = s.cues[k];
               const forward = k === s.cueIdx + 1;
               // On cue: finish exactly on the downbeat. A new song: crossfade. A seek: quickly.
@@ -291,7 +291,7 @@ export default function Visualiser(props: VisualiserProps) {
               if (!alive || !a) return;
               // Keep what's showing; follow the new plan from its next cue.
               setPlan(a);
-              s.cueIdx = cueAt(s.cues, clockNow());
+              if (s.shown || s.fade) s.cueIdx = cueAt(s.cues, clockNow());
             })
             .catch(() => {});
         }
