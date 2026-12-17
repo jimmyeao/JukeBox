@@ -341,8 +341,9 @@ export function SpotifyNowPlaying() {
   const locked = useLocked();
   const pb = sp.playback;
   const inApp = pb?.device === "JukeBox";
-  // In JukeBox, keep the card while paused so it can be resumed.
-  if (!pb?.track || (!pb.playing && !inApp)) return null;
+  // Playing in JukeBox: the player bar shows it. This card is for when
+  // Spotify plays on another device (a phone, a speaker).
+  if (!pb?.track || !pb.playing || inApp) return null;
   const t = pb.track;
   const act = (a: "pause" | "resume" | "next") => run(sp.control(a));
   return (

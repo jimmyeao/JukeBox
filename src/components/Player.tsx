@@ -8,6 +8,8 @@ import { useToast } from "./Toast";
 import { useLocked } from "../state/party";
 import { useIdle, VideoStage } from "../viz/VideoStage";
 import { SaveQueue } from "./Playlists";
+import { useSpotify } from "../state/spotify";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { usePlaybackClock } from "../viz/clock";
 
 // three.js loads only when visuals are first shown.
@@ -19,12 +21,29 @@ import { FitText } from "./FitText";
 function Transport({ big = false }: { big?: boolean }) {
   const { s, run } = usePlayer();
   const { locked, unlock } = useParty();
+  const sp = useSpotify();
   const sz = big ? 32 : 24;
   if (locked) {
     return (
       <div className={`transport${big ? " big" : ""}`}>
         <button className="lock-pill" onClick={() => unlock()}>
           <Lock size={18} /> Host controls
+        </button>
+      </div>
+    );
+  }
+  if (sp.active) {
+    const playing = sp.active.playing;
+    return (
+      <div className={`transport${big ? " big" : ""}`}>
+        <button className="icon-btn" aria-label="Previous" onClick={() => run(sp.control("previous"))}>
+          <SkipBack size={sz} fill="currentColor" />
+        </button>
+        <button className="play-btn" aria-label={playing ? "Pause" : "Play"} onClick={() => run(sp.control(playing ? "pause" : "resume"))}>
+          {playing ? <Pause size={sz + 4} fill="currentColor" /> : <Play size={sz + 4} fill="currentColor" />}
+        </button>
+        <button className="icon-btn" aria-label="Next" onClick={() => run(sp.control("next"))}>
+          <SkipForward size={sz} fill="currentColor" />
         </button>
       </div>
     );
@@ -47,12 +66,20 @@ function Transport({ big = false }: { big?: boolean }) {
 function Seek() {
   const { s, current, run } = usePlayer();
   const { locked } = useParty();
+  const sp = useSpotify();
   const [drag, setDrag] = useState<number | null>(null);
-  const duration = current?.duration ?? 0;
-  const pos = Math.min(drag ?? s.position, duration || 0);
+  // Spotify reports its position on changes only: tick the bar ourselves.
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!sp.active?.playing) return;
+    const t = window.setInterval(() => setTick((n) => n + 1), 500);
+    return () => window.clearInterval(t);
+  }, [sp.active?.playing]);
+  const duration = sp.active ? sp.active.track!.duration : current?.duration ?? 0;
+  const pos = Math.min(drag ?? (sp.active ? sp.position() : s.position), duration || 0);
   const commit = () => {
     if (drag != null) {
-      run(api.seek(drag));
+      run(sp.active ? sp.seek(drag) : api.seek(drag));
       // Keep showing the target until the engine reports the new position.
       setTimeout(() => setDrag(null), 350);
     }
@@ -66,7 +93,7 @@ function Seek() {
         max={Math.max(duration, 1)}
         step={0.5}
         value={pos}
-        disabled={!current || locked}
+        disabled={(!current && !sp.active) || locked}
         style={{ "--pct": `${duration ? (pos / duration) * 100 : 0}%` } as CSSProperties}
         aria-label="Seek"
         onChange={(e) => setDrag(Number(e.target.value))}
@@ -109,9 +136,29 @@ function Volume() {
 export function PlayerBar() {
   const { s, current, setNowPlaying } = usePlayer();
   const { album } = useLibrary();
+  const sp = useSpotify();
+  const st = sp.active?.track;
   return (
     <footer className="player-bar">
-      {current ? (
+      {st ? (
+        <button
+          className="np-mini"
+          onClick={() => st.url && void openUrl(st.url)}
+          aria-label={`${st.name} by ${st.artists}, playing from Spotify. Open in Spotify`}
+          title="Open in Spotify"
+        >
+          {st.image ? (
+            <img src={st.image} alt="" width={64} height={64} style={{ borderRadius: 10, objectFit: "cover", flexShrink: 0 }} />
+          ) : (
+            <Cover size={64} radius={10} />
+          )}
+          <span className="track-text">
+            <span className="track-title">{st.name}</span>
+            <span className="track-sub">{st.artists}</span>
+            <span className="from-spotify">From Spotify</span>
+          </span>
+        </button>
+      ) : current ? (
         <button className="np-mini" onClick={() => setNowPlaying(true)} aria-label="Open Now Playing">
           <Cover album={album(current.albumId)} size={64} radius={10} />
           <span className="track-text">

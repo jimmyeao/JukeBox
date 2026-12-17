@@ -1036,3 +1036,4 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .sp-now-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .sp-now-text .track-title, .sp-now-text .track-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.from-spotify { color: var(--accent); font-size: 12px; font-weight: 700; }

@@ -32,6 +32,14 @@ type Sp = {
   play: (opts: { uris?: string[]; context?: string; position?: number }) => Promise<void>;
   /** Pause, resume, next, previous: in-app directly, elsewhere via the Web API. */
   control: (action: "pause" | "resume" | "next" | "previous") => Promise<void>;
+  /**
+   * Spotify, playing inside JukeBox, is what's on: the player bar shows it.
+   * Set when a Spotify song starts here; cleared when JukeBox's own music starts.
+   */
+  active: SpPlayback | null;
+  /** Position in the in-app Spotify song now, in seconds. */
+  position: () => number;
+  seek: (secs: number) => Promise<void>;
 };
 
 const Ctx = createContext<Sp | null>(null);
@@ -55,6 +63,7 @@ type SdkPlayer = {
   nextTrack(): Promise<void>;
   previousTrack(): Promise<void>;
   setVolume(v: number): Promise<void>;
+  seek(ms: number): Promise<void>;
   activateElement(): Promise<void>;
 };
 declare global {
@@ -101,6 +110,8 @@ export function SpotifyProvider({ children }: { children: ReactNode }) {
   const [device, setDeviceState] = useState<string | null>(() => localStorage.getItem("jb-sp-device"));
   const [inApp, setInApp] = useState<InApp>({ ready: false, deviceId: null, error: null });
   const [tick, setTick] = useState(0);
+  const [source, setSource] = useState<"local" | "spotify">("local");
+  const at = useRef({ pos: 0, when: 0, playing: false });
   const player = useRef<SdkPlayer | null>(null);
   const connected = !!status?.connected;
   const canStream = connected && !status?.needsReconnect;
@@ -141,6 +152,8 @@ export function SpotifyProvider({ children }: { children: ReactNode }) {
         p.addListener("playback_error", (e: { message: string }) => setInApp((x) => ({ ...x, error: `Spotify couldn't play that (${e.message})` })));
         p.addListener("player_state_changed", (st: SdkState) => {
           const t = st?.track_window.current_track;
+          at.current = { pos: (st?.position ?? 0) / 1000, when: performance.now(), playing: !!st && !st.paused };
+          if (st && !st.paused) setSource("spotify");
           setMine(t ? { playing: !st!.paused, device: "JukeBox", track: sdkTrack(t), position: st!.position / 1000 } : null);
         });
         player.current = p;
@@ -161,10 +174,13 @@ export function SpotifyProvider({ children }: { children: ReactNode }) {
     void player.current?.setVolume(Math.max(0, Math.min(1, local.volume)));
   }, [local.volume, inApp.ready]);
 
-  // Never two songs at once: when JukeBox's own music starts, Spotify pauses.
+  // Never two songs at once: when JukeBox's own music starts, Spotify pauses
+  // and the player bar goes back to it.
   useEffect(() => {
-    if (local.playing && mine?.playing) void player.current?.pause();
-  }, [local.playing, mine?.playing]);
+    if (!local.playing) return;
+    setSource("local");
+    void player.current?.pause();
+  }, [local.playing]);
 
   // What Spotify plays on other devices: every 5 s while the window is visible.
   useEffect(() => {
@@ -200,6 +216,7 @@ export function SpotifyProvider({ children }: { children: ReactNode }) {
         // Counts as the user's gesture, so the web view lets audio start.
         await player.current?.activateElement().catch(() => {});
         await api.spotify.play({ ...opts, device: inApp.deviceId });
+        setSource("spotify");
         return;
       }
       if (device === IN_APP || (device === null && canStream)) {
@@ -232,6 +249,15 @@ export function SpotifyProvider({ children }: { children: ReactNode }) {
     [mine?.track, pollSoon],
   );
 
+  const active = source === "spotify" && mine?.track ? mine : null;
+  const position = useCallback(() => {
+    const a = at.current;
+    return a.pos + (a.playing ? (performance.now() - a.when) / 1000 : 0);
+  }, []);
+  const seek = useCallback(async (secs: number) => {
+    await player.current?.seek(Math.round(secs * 1000));
+  }, []);
+
   const value = useMemo<Sp>(
     () => ({
       status,
@@ -247,8 +273,11 @@ export function SpotifyProvider({ children }: { children: ReactNode }) {
       inApp,
       play,
       control,
+      active,
+      position,
+      seek,
     }),
-    [status, connected, refresh, playlists, loadPlaylists, playback, pollSoon, device, setDevice, inApp, play, control],
+    [status, connected, refresh, playlists, loadPlaylists, playback, pollSoon, device, setDevice, inApp, play, control, active, position, seek],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
