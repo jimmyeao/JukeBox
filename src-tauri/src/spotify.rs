@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 /// Must be registered as a Redirect URI in the user's Spotify app settings.
 pub const REDIRECT: &str = "http://127.0.0.1:43821/callback";
 const PORT: u16 = 43821;
-const SCOPES: &str = "user-read-playback-state user-modify-playback-state \
+const SCOPES: &str = "streaming user-read-email user-read-private \
+    user-read-playback-state user-modify-playback-state \
     playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
 const API: &str = "https://api.spotify.com/v1";
 const KEYRING_SERVICE: &str = "com.jukebox.app.spotify";
@@ -33,6 +34,8 @@ pub struct SpotifyStatus {
     pub user: Option<String>,
     pub user_id: Option<String>,
     pub redirect_uri: &'static str,
+    /// Signed in before in-app playback existed: sign in again to allow it.
+    pub needs_reconnect: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -239,6 +242,13 @@ impl Spotify {
             user: user.as_ref().map(|u| u.1.clone()),
             user_id: user.map(|u| u.0),
             redirect_uri: REDIRECT,
+            needs_reconnect: connected
+                && !self
+                    .db
+                    .setting("spotify_scope")
+                    .unwrap_or_default()
+                    .split(' ')
+                    .any(|s| s == "streaming"),
         }
     }
 
@@ -258,6 +268,7 @@ impl Spotify {
         if let Ok(k) = keyring() {
             let _ = k.delete_credential();
         }
+        self.db.set_setting("spotify_scope", "");
         *self.token.lock().unwrap() = None;
         *self.user.lock().unwrap() = None;
     }
@@ -366,6 +377,9 @@ impl Spotify {
             .context("no access token")?
             .to_string();
         let secs = res["expires_in"].as_u64().unwrap_or(3600);
+        if let Some(scope) = res["scope"].as_str() {
+            self.db.set_setting("spotify_scope", scope);
+        }
         if let Some(r) = res["refresh_token"].as_str() {
             keyring()?
                 .set_password(r)
@@ -376,6 +390,11 @@ impl Spotify {
             expires: Instant::now() + Duration::from_secs(secs.saturating_sub(60)),
         });
         Ok(access)
+    }
+
+    /// A current access token for the in-app player (Web Playback SDK).
+    pub fn token(&self) -> Result<String> {
+        self.access(false)
     }
 
     fn access(&self, force_refresh: bool) -> Result<String> {

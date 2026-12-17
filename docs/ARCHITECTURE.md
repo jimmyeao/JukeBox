@@ -266,13 +266,19 @@ A separate source, kept within Spotify's Developer Policy and Terms (read
 queues: Policy III.5–7), and its data is fetched live and kept in memory only
 (Terms IV.3: no databases of Spotify Content, which includes playlists).
 
-- Sign-in: OAuth PKCE in the browser with the user's own Client ID (Personal
+- Sign-in (scopes include `streaming` for the SDK; older sign-ins are asked
+  to reconnect): OAuth PKCE in the browser with the user's own Client ID (Personal
   tier: the owner plus 5 users, non-commercial, owner needs Premium). Redirect
   `http://127.0.0.1:43821/callback`, caught by a one-shot loopback listener.
   Refresh token in the OS credential store (`keyring`), Client ID in settings.
 - Search: the search page adds "On Spotify" (10 results a request, the tier's
   limit; "More from Spotify" pages on).
-- Play: Spotify Connect on a chosen device (this PC, phone, speaker);
+- Play in the app: Spotify's Web Playback SDK makes JukeBox a Connect device
+  ("JukeBox"), the default. Needs Premium and Widevine (WebView2 on Windows
+  has it; WKWebView on macOS doesn't). The SDK is for non-commercial apps only
+  without Spotify's written approval, so JukeBox must stay free. JukeBox's
+  volume slider drives it; local music and Spotify pause each other.
+- Or play on another Spotify Connect device (phone, speaker);
   JukeBox's own playback pauses first. Premium needed. A small card above the
   player bar shows what Spotify plays, with pause, next and a link back.
 - Playlists: browse yours, play from any song, create, and add songs (only to

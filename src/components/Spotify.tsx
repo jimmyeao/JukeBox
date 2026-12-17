@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { ArrowLeft, CirclePlus, Copy, ExternalLink, MonitorSpeaker, Pause, Play, Plus, SkipForward, Unplug } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, errText, fmt, type SpPlaylist, type SpTrack } from "../lib/api";
-import { useSpotify } from "../state/spotify";
+import { IN_APP, useSpotify } from "../state/spotify";
 import { useLocked } from "../state/party";
 import { MenuButton, NameForm } from "./Menu";
 import { useRun, useToast } from "./Toast";
@@ -189,9 +189,17 @@ function DevicePicker() {
   return (
     <div className="sp-devices" role="group" aria-label="Play on">
       <MonitorSpeaker size={20} className="muted" aria-hidden />
-      {devices?.length === 0 && <span className="muted">Open Spotify on this PC, your phone or a speaker to play here.</span>}
-      {devices?.map((d) => {
-        const on = d.id === sp.device || (!devices.some((x) => x.id === sp.device) && d.active);
+      {sp.inApp.ready && (
+        <button
+          className={`chip${sp.device === null || sp.device === IN_APP ? " on" : ""}`}
+          aria-pressed={sp.device === null || sp.device === IN_APP}
+          onClick={() => sp.setDevice(IN_APP)}
+        >
+          This JukeBox
+        </button>
+      )}
+      {devices?.filter((d) => d.id !== sp.inApp.deviceId).map((d) => {
+        const on = d.id === sp.device;
         return (
           <button key={d.id ?? d.name} className={`chip${on ? " on" : ""}`} aria-pressed={on} onClick={() => sp.setDevice(d.id)}>
             {d.name}
@@ -220,10 +228,14 @@ export function SpotifyView({ onOpen }: { onOpen: (p: SpPlaylist) => void }) {
     <>
       <h1 className="page-title">Spotify</h1>
       <p className="lede">
-        Songs play in your Spotify app, on the device you choose. Search finds Spotify songs too, and you can save them to
-        your Spotify playlists.
+        Spotify songs play here in JukeBox, or on another of your Spotify devices if you pick one. Search finds Spotify
+        songs too, and you can save them to your Spotify playlists.
       </p>
       {!locked && <DevicePicker />}
+      {sp.status?.needsReconnect && (
+        <p className="form-error">To play Spotify songs inside JukeBox, disconnect Spotify in Music sources and connect again.</p>
+      )}
+      {sp.inApp.error && <p className="form-error">{sp.inApp.error}</p>}
       <section className="section">
         <div className="section-head">
           <h2>Your Spotify playlists</h2>
@@ -328,9 +340,11 @@ export function SpotifyNowPlaying() {
   const run = useRun();
   const locked = useLocked();
   const pb = sp.playback;
-  if (!pb?.track || !pb.playing) return null;
+  const inApp = pb?.device === "JukeBox";
+  // In JukeBox, keep the card while paused so it can be resumed.
+  if (!pb?.track || (!pb.playing && !inApp)) return null;
   const t = pb.track;
-  const act = (a: "pause" | "next") => run(api.spotify.control(a).then(sp.pollSoon));
+  const act = (a: "pause" | "resume" | "next") => run(sp.control(a));
   return (
     <div className="sp-now" role="region" aria-label="Playing on Spotify">
       <Art src={t.image} size={44} />
@@ -338,14 +352,20 @@ export function SpotifyNowPlaying() {
         <span className="track-title">{t.name}</span>
         <span className="track-sub">
           {t.artists}
-          {pb.device ? ` · on ${pb.device}` : ""}
+          {pb.device && !inApp ? ` · on ${pb.device}` : ""}
         </span>
       </button>
       {!locked && (
         <>
-          <button className="icon-btn small" aria-label="Pause Spotify" onClick={() => act("pause")}>
-            <Pause size={18} />
-          </button>
+          {pb.playing ? (
+            <button className="icon-btn small" aria-label="Pause Spotify" onClick={() => act("pause")}>
+              <Pause size={18} />
+            </button>
+          ) : (
+            <button className="icon-btn small" aria-label="Play Spotify" onClick={() => act("resume")}>
+              <Play size={18} />
+            </button>
+          )}
           <button className="icon-btn small" aria-label="Next song on Spotify" onClick={() => act("next")}>
             <SkipForward size={18} />
           </button>
@@ -375,7 +395,13 @@ export function SpotifySetup() {
         <div className="source-row">
           <div className="track-text">
             <span className="track-title">Connected as {sp.status?.user}</span>
-            <span className="track-sub">Search finds Spotify songs, and they play in your Spotify app.</span>
+            <span className="track-sub">
+              {sp.status?.needsReconnect
+                ? "To play Spotify songs inside JukeBox, disconnect and connect again: Spotify needs one more permission."
+                : sp.inApp.ready
+                  ? "Spotify songs play right here in JukeBox."
+                  : sp.inApp.error ?? "Starting JukeBox's Spotify player…"}
+            </span>
           </div>
           <button className="btn btn-ghost" onClick={() => run(api.spotify.disconnect().then(() => sp.refresh()).then(() => toast("Spotify disconnected")))}>
             <Unplug size={18} /> Disconnect
@@ -400,8 +426,8 @@ export function SpotifySetup() {
         <h2>Spotify</h2>
       </div>
       <p className="lede">
-        Search Spotify in JukeBox, play songs in your Spotify app and save them to your Spotify playlists. You need Spotify
-        Premium to play songs, and your own free Spotify developer app:
+        Search Spotify, play its songs here in JukeBox and save them to your Spotify playlists. Playing needs Spotify
+        Premium, and you need your own free Spotify developer app:
       </p>
       <ol className="sp-steps">
         <li>

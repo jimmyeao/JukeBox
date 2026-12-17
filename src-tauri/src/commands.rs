@@ -478,6 +478,10 @@ pub async fn spotify_connect(
     .await
 }
 #[tauri::command]
+pub async fn spotify_token(s: Sp<'_>) -> Result<String, String> {
+    sp(&s, |s| s.token()).await
+}
+#[tauri::command]
 pub async fn spotify_disconnect(s: Sp<'_>, party: Pa<'_>) -> Result<(), String> {
     party.require_host()?;
     sp(&s, |s| {

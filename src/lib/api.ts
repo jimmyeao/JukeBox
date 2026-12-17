@@ -48,6 +48,8 @@ export type SpotifyStatus = {
   user: string | null;
   userId: string | null;
   redirectUri: string;
+  /** Signed in before in-app playback: sign in again to allow it. */
+  needsReconnect: boolean;
 };
 export type SpTrack = {
   uri: string;
@@ -166,6 +168,8 @@ export const api = {
     status: () => invoke<SpotifyStatus>("spotify_status"),
     connect: (clientId: string) => invoke<SpotifyStatus>("spotify_connect", { clientId }),
     disconnect: () => invoke<void>("spotify_disconnect"),
+    /** Access token for the in-app player (Web Playback SDK). */
+    token: () => invoke<string>("spotify_token"),
     search: (q: string, offset = 0) => invoke<Page<SpTrack>>("spotify_search", { q, offset }),
     playlists: () => invoke<SpPlaylist[]>("spotify_playlists"),
     playlistItems: (id: string, offset = 0) => invoke<Page<SpTrack>>("spotify_playlist_items", { id, offset }),

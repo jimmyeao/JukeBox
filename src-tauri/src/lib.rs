@@ -189,6 +189,7 @@ pub fn run() {
             commands::spotify_status,
             commands::spotify_connect,
             commands::spotify_disconnect,
+            commands::spotify_token,
             commands::spotify_search,
             commands::spotify_playlists,
             commands::spotify_playlist_items,
