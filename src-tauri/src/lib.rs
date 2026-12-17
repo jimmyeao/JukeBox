@@ -42,7 +42,7 @@ pub fn run() {
                 log::warn!("genre clean-up failed: {e:#}");
             }
             // File-name rules changed: re-read untagged songs on this start's scan.
-            if let Err(e) = db.reread_untagged_once("2") {
+            if let Err(e) = db.reread_untagged_once("3") {
                 log::warn!("couldn't queue untagged songs for re-reading: {e:#}");
             }
             let art = Arc::new(art::ArtCache::new(dir.join("art")));

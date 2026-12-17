@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronDown, Lock, LockOpen, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from "lucide-react";
+import { ChevronDown, MicVocal, Lock, LockOpen, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from "lucide-react";
 import { api, fmt } from "../lib/api";
 import { useLibrary } from "../state/library";
 import { usePlayer } from "../state/player";
@@ -245,35 +245,43 @@ function parseLyrics(raw: string): Lyrics {
   return { synced: false, lines };
 }
 
+/** Versions without vocals often carry the vocal version's lyrics tag. */
+const INSTRUMENTAL = /\b(instrumental|karaoke|backing track)\b|\(inst\.?\)/i;
+
 export function NowPlaying() {
   const { s, current, queue, nowPlayingOpen, setNowPlaying } = usePlayer();
   const { album } = useLibrary();
   const [lyrics, setLyrics] = useState<Lyrics | null>(null);
+  const [showLyrics, setShowLyrics] = useState(() => localStorage.getItem("jb-lyrics") !== "off");
+  const toggleLyrics = () =>
+    setShowLyrics((v) => {
+      localStorage.setItem("jb-lyrics", v ? "off" : "on");
+      return !v;
+    });
   const activeRef = useRef<HTMLParagraphElement>(null);
 
   const id = current?.id;
   useEffect(() => {
     setLyrics(null);
-    if (id == null || !current?.hasLyrics) return;
+    if (id == null || !current?.hasLyrics || INSTRUMENTAL.test(current.title)) return;
     let live = true;
     api.lyrics(id).then((raw) => live && raw && setLyrics(parseLyrics(raw)));
     return () => {
       live = false;
     };
-  }, [id, current?.hasLyrics]);
+  }, [id, current?.hasLyrics, current?.title]);
 
   const active = useMemo(() => {
-    if (!lyrics || !current) return -1;
-    if (lyrics.synced) {
-      let a = -1;
-      lyrics.lines.forEach((l, i) => {
-        if (l.t! <= s.position + 0.15) a = i;
-      });
-      return a;
-    }
-    // Plain embedded lyrics have no timing: follow progress proportionally.
-    return Math.floor((s.position / Math.max(current.duration, 1)) * lyrics.lines.length);
-  }, [lyrics, s.position, current]);
+    // Only timed (LRC) lyrics are highlighted: guessing timing for plain lyrics
+    // runs ahead in intros and instrumental breaks.
+    if (!lyrics?.synced) return -1;
+    let a = -1;
+    lyrics.lines.forEach((l, i) => {
+      if (l.t! <= s.position) a = i;
+    });
+    return a;
+  }, [lyrics, s.position]);
+  const lyricsOn = !!lyrics && showLyrics;
 
   useEffect(() => {
     activeRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -294,7 +302,17 @@ export function NowPlaying() {
       <button className="icon-btn np-close" aria-label="Close Now Playing" onClick={() => setNowPlaying(false)}>
         <ChevronDown size={32} />
       </button>
-      <div className={`np-body${lyrics ? "" : " no-lyrics"}`}>
+      {lyrics && (
+        <button
+          className={`lyrics-btn${showLyrics ? " on" : ""}`}
+          aria-pressed={showLyrics}
+          onClick={toggleLyrics}
+          title={showLyrics ? "Hide lyrics" : "Show lyrics"}
+        >
+          <MicVocal size={22} /> Lyrics
+        </button>
+      )}
+      <div className={`np-body${lyricsOn ? "" : " no-lyrics"}`}>
         <div className="np-left">
           <div className="np-art">
             <Cover album={al} radius={24} />
@@ -308,8 +326,8 @@ export function NowPlaying() {
           <Transport big />
           <Volume />
         </div>
-        {lyrics && (
-          <div className="lyrics" aria-label="Lyrics">
+        {lyricsOn && (
+          <div className={`lyrics${lyrics.synced ? "" : " plain"}`} aria-label="Lyrics">
             {lyrics.lines.map((l, i) =>
               l.text ? (
                 <p key={i} ref={i === active ? activeRef : undefined} className={i === active ? "on" : i < active ? "past" : ""}>

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { ArrowLeft, FolderPlus, Globe, ListPlus, Play, RefreshCw, Shuffle, Trash2 } from "lucide-react";
+import { ArrowLeft, FolderPlus, Globe, ListPlus, Pause, Play, RefreshCw, Shuffle, Trash2 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, on, type Album, type LookupStatus, type Track } from "../lib/api";
 import { UNKNOWN, useLibrary, type Genre } from "../state/library";
@@ -8,6 +8,7 @@ import { useLocked } from "../state/party";
 import { PartyView } from "./Party";
 import { albumColors, Cover } from "./Cover";
 import { TrackRow } from "./TrackRow";
+import { FitText } from "./FitText";
 import { useRun, useToast } from "./Toast";
 
 export type Route =
@@ -130,6 +131,80 @@ function Welcome({ nav }: { nav: Nav }) {
   );
 }
 
+const HERO_SECS = 8;
+
+/** The newest albums, one at a time. Moves on every few seconds; pauses while
+ *  touched, hovered or focused, has a pause button (WCAG 2.2.2), and stays
+ *  still when the system asks for reduced motion. */
+function NewArrivals({ albums, nav }: { albums: Album[]; nav: Nav }) {
+  const lib = useLibrary();
+  const [i, setI] = useState(0);
+  const [paused, setPaused] = useState(() => matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const [held, setHeld] = useState(false);
+  const n = albums.length;
+  const idx = n ? i % n : 0;
+
+  useEffect(() => {
+    if (paused || held || n < 2) return;
+    const t = setTimeout(() => {
+      if (!document.hidden) setI((v) => (v + 1) % n);
+    }, HERO_SECS * 1000);
+    return () => clearTimeout(t);
+  }, [i, paused, held, n]);
+
+  const a = albums[idx];
+  if (!a) return null;
+  const tracks = lib.tracksForAlbum(a.id);
+  const [c1, c2] = albumColors(a);
+  return (
+    <section
+      className="hero"
+      style={{ "--h1": c1, "--h2": c2 } as CSSProperties}
+      aria-roledescription="carousel"
+      aria-label="New in your library"
+      onPointerEnter={() => setHeld(true)}
+      onPointerLeave={() => setHeld(false)}
+      onFocus={() => setHeld(true)}
+      onBlur={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && setHeld(false)}
+    >
+      <button key={`art-${a.id}`} className="hero-art hero-in" onClick={() => nav({ view: "album", id: a.id })} aria-label={`Open ${a.title}`}>
+        <Cover album={a} radius={18} />
+      </button>
+      <div key={`copy-${a.id}`} className="hero-copy hero-in" aria-live={paused ? "polite" : "off"}>
+        <p className="hero-kicker">New in your library</p>
+        <FitText className="hero-title" text={a.title} min={30} max={76} lines={2} />
+        <p className="hero-sub">
+          {a.artist}
+          {a.year ? `, ${a.year}` : ""}. {plural(tracks.length, "song")}.
+        </p>
+        <PlayButtons ids={tracks.map((t) => t.id)} />
+      </div>
+      {n > 1 && (
+        <div className="hero-nav">
+          <button
+            className="hero-pause"
+            onClick={() => setPaused((p) => !p)}
+            aria-label={paused ? "Play slideshow" : "Pause slideshow"}
+          >
+            {paused ? <Play size={16} /> : <Pause size={16} />}
+          </button>
+          {albums.map((x, j) => (
+            <button
+              key={x.id}
+              className={`hero-dot${j === idx ? " on" : ""}`}
+              aria-label={`${x.title}, ${j + 1} of ${n}`}
+              aria-current={j === idx ? "true" : undefined}
+              onClick={() => setI(j)}
+            >
+              <span />
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function Browse({ nav }: { nav: Nav }) {
   const lib = useLibrary();
   const newest = useMemo(() => [...lib.albums].sort((a, b) => b.addedAt - a.addedAt || b.id - a.id), [lib.albums]);
@@ -143,25 +218,9 @@ function Browse({ nav }: { nav: Nav }) {
   if (!lib.ready) return null;
   if (!lib.tracks.length) return <Welcome nav={nav} />;
 
-  const featured = newest[0];
-  const featTracks = lib.tracksForAlbum(featured.id);
-  const [c1, c2] = albumColors(featured);
   return (
     <>
-      <section className="hero" style={{ "--h1": c1, "--h2": c2 } as CSSProperties}>
-        <button className="hero-art" onClick={() => nav({ view: "album", id: featured.id })} aria-label={`Open ${featured.title}`}>
-          <Cover album={featured} radius={18} />
-        </button>
-        <div className="hero-copy">
-          <p className="hero-kicker">New in your library</p>
-          <h1 className="hero-title">{featured.title}</h1>
-          <p className="hero-sub">
-            {featured.artist}
-            {featured.year ? `, ${featured.year}` : ""}. {plural(featTracks.length, "song")}.
-          </p>
-          <PlayButtons ids={featTracks.map((t) => t.id)} />
-        </div>
-      </section>
+      <NewArrivals albums={newest.slice(0, 10)} nav={nav} />
 
       <section className="section">
         <div className="section-head">

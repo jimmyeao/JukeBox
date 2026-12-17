@@ -222,10 +222,19 @@ fn read_track(
     // Untagged files are often named "Artist - Title" or "01 - Artist - Title".
     let (stem_artist, stem_title) = split_stem(&stem);
     if artist.is_none() {
-        // Only trust the file name's artist if it agrees with the title tag (or there is none).
-        let agrees = title.as_deref().is_none_or(|t| simple(t) == simple(&stem_title));
-        if agrees && stem_artist.is_some() {
-            artist = stem_artist;
+        // A title tag of "Artist - Title" (common in DJ libraries) wins; otherwise
+        // trust the file name's artist only if it agrees with the title tag.
+        let from_title = title.as_deref().map(split_stem).filter(|(a, _)| a.is_some());
+        let found = if let Some((a, t)) = from_title {
+            title = Some(t);
+            a
+        } else if title.as_deref().is_none_or(|t| simple(t) == simple(&stem_title)) {
+            stem_artist
+        } else {
+            None
+        };
+        if found.is_some() {
+            artist = found;
             // A folder of untagged files is usually a mix of artists: keep it
             // together as one album instead of one album per artist.
             if album.is_none() && album_artist.is_none() {
@@ -267,6 +276,19 @@ fn simple(s: &str) -> String {
 /// "Artist - Title", "01 - Artist - Title", "01. Title", "Artist_-_Title".
 /// A leading number only counts as a track number when followed by ".", ")"
 /// or " - ", so "2 Unlimited - No Limit" and "50 Cent - In Da Club" survive.
+/// "5A", "12B" (Camelot key), "Am", "F#m" (musical key) or "128", "127.5" (BPM).
+fn is_key_or_bpm(s: &str) -> bool {
+    let s = s.trim();
+    let camelot = s.len() <= 3
+        && s.ends_with(['A', 'B', 'a', 'b'])
+        && s[..s.len() - 1].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n));
+    let bpm = s.parse::<f32>().is_ok_and(|n| (60.0..=200.0).contains(&n)) && s.len() <= 6;
+    let key = (1..=3).contains(&s.len())
+        && s.starts_with(|c: char| ('A'..='G').contains(&c))
+        && s[1..].chars().all(|c| matches!(c, '#' | 'b' | 'm'));
+    camelot || bpm || key
+}
+
 pub fn split_stem(stem: &str) -> (Option<String>, String) {
     let s = stem.replace('_', " ");
     let s = s.trim();
@@ -283,6 +305,13 @@ pub fn split_stem(stem: &str) -> (Option<String>, String) {
             }
         }
     }
+    // DJ tools append the key and tempo: "Artist - Title - 5A - 128".
+    let mut parts: Vec<&str> = rest.split(" - ").collect();
+    while parts.len() > 2 && parts.last().is_some_and(|p| is_key_or_bpm(p)) {
+        parts.pop();
+    }
+    let joined = parts.join(" - ");
+    let rest = joined.as_str();
     match rest.split_once(" - ") {
         Some((a, t)) if !a.trim().is_empty() && !t.trim().is_empty() => (Some(a.trim().to_string()), t.trim().to_string()),
         _ => (None, rest.to_string()),
@@ -441,5 +470,13 @@ mod tests {
         assert_eq!(c("Moby_-_Porcelain"), (Some("Moby".into()), "Porcelain".into()));
         assert_eq!(c("1999"), (None, "1999".into()));
         assert_eq!(c("Song-Title"), (None, "Song-Title".into()));
+        assert_eq!(
+            c("Alexandra Stan - Get Back Asap (Extended Mix) - 5A - 128"),
+            (Some("Alexandra Stan".into()), "Get Back Asap (Extended Mix)".into())
+        );
+        assert_eq!(c("Edward Maya - Stereo Love - 12A - 127"), (Some("Edward Maya".into()), "Stereo Love".into()));
+        assert_eq!(c("Artist - Title - F#m - 124"), (Some("Artist".into()), "Title".into()));
+        // A numeric title is kept when it's all that's left.
+        assert_eq!(c("Taylor Swift - 22"), (Some("Taylor Swift".into()), "22".into()));
     }
 }
