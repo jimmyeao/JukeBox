@@ -583,3 +583,75 @@ pub async fn spotify_control(s: Sp<'_>, party: Pa<'_>, action: String) -> Result
 pub async fn spotify_playback(s: Sp<'_>) -> Result<Option<SpPlayback>, String> {
     sp(&s, |s| s.playback()).await
 }
+
+// ---------- Plex ----------
+
+async fn px<T: Send + 'static>(
+    f: impl FnOnce(&crate::plex::Plex) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = crate::plex::get().ok_or_else(|| anyhow::anyhow!("Plex isn't set up"))?;
+        f(p)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn plex_status() -> Result<crate::plex::PlexStatus, String> {
+    px(|p| Ok(p.status())).await
+}
+
+/// Opens Plex's sign-in page and waits for the user to approve JukeBox.
+#[tauri::command]
+pub async fn plex_connect(
+    app: AppHandle,
+    party: Pa<'_>,
+) -> Result<crate::plex::PlexStatus, String> {
+    party.require_host()?;
+    px(move |p| {
+        p.connect(|url| {
+            use tauri_plugin_opener::OpenerExt;
+            app.opener()
+                .open_url(url, None::<&str>)
+                .map_err(|e| anyhow::anyhow!("Couldn't open the browser: {e}"))
+        })?;
+        Ok(p.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn plex_disconnect(party: Pa<'_>) -> Result<(), String> {
+    party.require_host()?;
+    px(|p| {
+        p.disconnect();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn plex_libraries() -> Result<Vec<crate::plex::PlexLibrary>, String> {
+    px(|p| p.libraries()).await
+}
+
+/// Adds a Plex music library as a source and syncs it.
+#[tauri::command]
+pub fn plex_add_library(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    path: String,
+    label: String,
+) -> Result<(), String> {
+    party.require_host()?;
+    if !crate::plex::is_plex(&path) {
+        return Err("That isn't a Plex library.".into());
+    }
+    lib.db.set_setting(&format!("label:{path}"), &label);
+    lib.db.add_source(&path).map_err(err)?;
+    lib.scan(app);
+    Ok(())
+}

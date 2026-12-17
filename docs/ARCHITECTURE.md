@@ -299,3 +299,25 @@ queues: Policy III.5–7), and its data is fetched live and kept in memory only
   venues, and only local or properly licensed music can be played there.
 - Code-signing identity and update hosting (GitHub Releases?).
 - Product name (JukeBox is a placeholder).
+
+## 8f. Plex
+
+Plex is the user's own music on their own server, so Plex songs are full
+JukeBox songs: library, search, genres, playlists, analysis, visuals, gapless.
+
+- Sign-in: Plex PIN flow (`plex.rs`). The browser opens app.plex.tv, the user
+  approves JukeBox, we poll for the token. Token in the OS credential store
+  (`com.jukebox.app.plex`); a random client id in setting `plex_client_id`.
+- Servers and addresses come from plex.tv `/api/v2/resources`; local
+  addresses are tried first, then remote, then relay. The working one is
+  cached in memory and forgotten after a failure.
+- A Plex music library is a source with path `plex://<server id>/<section>`
+  and a display label in setting `label:<path>`. Songs are stored with path
+  `plex://<server id><part key>`, so playlists keep working by path.
+- Sync reads albums (genre, year, artwork) and tracks in pages of 1,000; a
+  song is re-read only when Plex's `updatedAt` or the file size changes. If
+  the server is off, the sync is skipped and the songs stay (offline).
+- Playback: `stream.rs` opens `plex://` paths as an HTTP source read in
+  512 KB Range requests (seekable, known length), so the engine and the
+  analyser decode them like files. Original file, never transcoded.
+- Not yet: Plex videos, lyrics from Plex (online lyrics still work).

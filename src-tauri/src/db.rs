@@ -30,6 +30,8 @@ pub struct SourceDto {
     pub id: i64,
     pub path: String,
     pub track_count: i64,
+    /// Display name for sources that aren't folders (e.g. "Plex: Home, Music").
+    pub label: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -214,7 +216,8 @@ impl Db {
     pub fn sources(&self) -> Result<Vec<SourceDto>> {
         let c = self.c();
         let mut st = c.prepare(
-            "SELECT s.id, s.path, (SELECT COUNT(*) FROM tracks t WHERE t.source_id = s.id)
+            "SELECT s.id, s.path, (SELECT COUNT(*) FROM tracks t WHERE t.source_id = s.id),
+                    (SELECT value FROM settings WHERE key = 'label:' || s.path)
              FROM sources s ORDER BY s.path",
         )?;
         let rows = st.query_map([], |r| {
@@ -222,6 +225,7 @@ impl Db {
                 id: r.get(0)?,
                 path: r.get(1)?,
                 track_count: r.get(2)?,
+                label: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

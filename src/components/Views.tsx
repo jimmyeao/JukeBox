@@ -7,6 +7,7 @@ import { useCurrentId } from "../state/player";
 import { useLocked } from "../state/party";
 import { PartyView } from "./Party";
 import { AddToPlaylist, PlaylistDetail, PlaylistsView } from "./Playlists";
+import { PlexSetup } from "./Plex";
 import { SpotifyPlaylistView, SpotifyResults, SpotifySetup, SpotifyView } from "./Spotify";
 import { albumColors, Cover } from "./Cover";
 import { TrackRow } from "./TrackRow";
@@ -509,7 +510,7 @@ function Sources() {
     <>
       <h1 className="page-title">Music sources</h1>
       <p className="lede">
-        JukeBox plays music from these folders and network shares. It checks them for changes every time it starts,
+        JukeBox plays music from these folders, network shares and Plex libraries. It checks them for changes every time it starts,
         or when you rescan.
       </p>
       <ScanBar />
@@ -517,12 +518,12 @@ function Sources() {
         {lib.sources.map((s) => (
           <div key={s.id} className="source-row">
             <div className="track-text">
-              <span className="track-title">{s.path}</span>
+              <span className="track-title">{s.label ?? s.path}</span>
               <span className="track-sub">{plural(s.trackCount, "song")}</span>
             </div>
             <button
               className="btn btn-ghost"
-              onClick={() => run(api.removeSource(s.id).then(() => toast(`Removed ${s.path} from your library. Your files weren't touched.`)))}
+              onClick={() => run(api.removeSource(s.id).then(() => toast(`Removed ${s.label ?? s.path} from your library. Your files weren't touched.`)))}
             >
               <Trash2 size={18} /> Remove
             </button>
@@ -563,6 +564,7 @@ function Sources() {
           </button>
         )}
       </div>
+      <PlexSetup />
       <SpotifySetup />
       {lib.sources.length > 0 && <MissingDetails />}
       <AboutUpdates />

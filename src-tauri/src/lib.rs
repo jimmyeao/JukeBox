@@ -11,8 +11,10 @@ mod mediasrv;
 mod metadata;
 mod party;
 mod player;
+mod plex;
 mod remote;
 mod spotify;
+mod stream;
 mod updates;
 mod viz;
 
@@ -142,6 +144,7 @@ pub fn run() {
             app.manage(lookup);
             app.manage(loopback::Loopback::default());
             app.manage(Arc::new(spotify::Spotify::new(db.clone())));
+            plex::Plex::init(db.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -165,6 +168,11 @@ pub fn run() {
             commands::player_auto_dj,
             commands::viz_enable,
             commands::viz_system_audio,
+            commands::plex_status,
+            commands::plex_connect,
+            commands::plex_disconnect,
+            commands::plex_libraries,
+            commands::plex_add_library,
             commands::update_status,
             commands::update_check,
             commands::update_install,

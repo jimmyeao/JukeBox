@@ -11,12 +11,11 @@
 //! "boundary" (output frame where each track starts), so the UI knows exactly
 //! which track is audible and its position.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender};
 use rubato::{FftFixedIn, Resampler};
 use std::collections::VecDeque;
-use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -286,8 +285,7 @@ struct Active {
 }
 
 fn open_track(t: &TrackRef) -> Result<Active> {
-    let file = File::open(&t.path).with_context(|| format!("open {}", t.path.display()))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mss = MediaSourceStream::new(crate::stream::open(&t.path)?, Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = t.path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);

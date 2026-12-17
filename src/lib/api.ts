@@ -67,7 +67,9 @@ export type SpDevice = { id: string | null; name: string; kind: string; active: 
 export type SpPlayback = { playing: boolean; device: string | null; track: SpTrack | null; position: number };
 export type Page<T> = { items: T[]; total: number; next: number | null };
 
-export type Source = { id: number; path: string; trackCount: number };
+export type Source = { id: number; path: string; trackCount: number; label: string | null };
+export type PlexStatus = { connected: boolean; user: string | null };
+export type PlexLibrary = { server: string; serverId: string; key: string; title: string; path: string; reachable: boolean };
 export type ScanStatus = { running: boolean; done: number; total: number; phase: string };
 
 export type PlayerState = {
@@ -166,6 +168,14 @@ export const api = {
   playlistExport: (id: number, path: string) => invoke<void>("playlist_export", { id, path }),
   playlistImport: (path: string) => invoke<[number, number]>("playlist_import", { path }),
 
+  plex: {
+    status: () => invoke<PlexStatus>("plex_status"),
+    /** Opens Plex's sign-in page; resolves once the user approves JukeBox. */
+    connect: () => invoke<PlexStatus>("plex_connect"),
+    disconnect: () => invoke<void>("plex_disconnect"),
+    libraries: () => invoke<PlexLibrary[]>("plex_libraries"),
+    addLibrary: (path: string, label: string) => invoke<void>("plex_add_library", { path, label }),
+  },
   spotify: {
     status: () => invoke<SpotifyStatus>("spotify_status"),
     connect: (clientId: string) => invoke<SpotifyStatus>("spotify_connect", { clientId }),
