@@ -161,9 +161,18 @@ Original plan:
    re-checked after 30 days. At most 1 request a second with a generic
    User-Agent. Songs with no artist tag need audio fingerprinting (AcoustID),
    which is not built.)*
-6. **Videos**: local music videos in the queue.
-7. **Packaging**: MSI, updater, code signing (Azure Trusted Signing).
-8. **Sources wave 2**: Jellyfin/Subsonic and radio, then Spotify (controller, bring your own client ID) and Tidal (previews).
+6. **Videos and visuals**: local music videos in the queue, and visuals that
+   follow the music's phrasing. *(done; see §8c)*
+6b. **DJ mixing**: transitions placed on phrase boundaries from the song
+   analysis (next).
+6c. **Visuals settings**: hide or favourite looks, change rate, captions.
+7. **Packaging**: MSI, updater *(done)*, code signing (Azure Trusted Signing;
+   later).
+8. **Sources wave 2 (promised to the user; don't drop)**: Plex, Jellyfin and
+   Subsonic/Navidrome (the user's own servers: streamed through our engine, so
+   gapless, mixing and visuals all work), internet radio, then Spotify
+   (controller of the official app via Connect, bring your own client ID) and
+   Tidal (previews).
 9. **Integrations**: Home Assistant and Music Assistant; macOS build (PKG).
 
 ## 8. Audio engine notes (as built)
