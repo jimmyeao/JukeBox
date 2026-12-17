@@ -1,0 +1,171 @@
+use crate::db::{AlbumDto, SourceDto, TrackDto};
+use crate::library::{Library, ScanStatus};
+use crate::party::{Party, PartyState};
+use crate::player::{Guest, Player, PlayerState};
+use crate::remote;
+use serde::Serialize;
+use std::sync::Arc;
+use tauri::{AppHandle, State};
+
+type Lib<'a> = State<'a, Arc<Library>>;
+type Pl<'a> = State<'a, Arc<Player>>;
+type Pa<'a> = State<'a, Arc<Party>>;
+
+fn err(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+#[derive(Serialize)]
+pub struct Snapshot {
+    albums: Vec<AlbumDto>,
+    tracks: Vec<TrackDto>,
+}
+
+#[tauri::command]
+pub fn library_snapshot(lib: Lib) -> Result<Snapshot, String> {
+    Ok(Snapshot { albums: lib.db.albums().map_err(err)?, tracks: lib.db.tracks().map_err(err)? })
+}
+
+#[tauri::command]
+pub fn list_sources(lib: Lib) -> Result<Vec<SourceDto>, String> {
+    lib.db.sources().map_err(err)
+}
+
+#[tauri::command]
+pub fn add_source(app: AppHandle, lib: Lib, party: Pa, path: String) -> Result<(), String> {
+    party.require_host()?;
+    let path = path.trim().trim_end_matches(['\\', '/']).to_string();
+    let p = std::path::Path::new(&path);
+    if !p.is_dir() {
+        return Err(format!("Can't open {path}. Check that the folder exists and, for a network path, that you're signed in to the share."));
+    }
+    lib.db.add_source(&path).map_err(err)?;
+    lib.scan(app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn remove_source(app: AppHandle, lib: Lib, party: Pa, id: i64) -> Result<(), String> {
+    party.require_host()?;
+    lib.db.remove_source(id).map_err(err)?;
+    use tauri::Emitter;
+    let _ = app.emit("library://changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rescan(app: AppHandle, lib: Lib, party: Pa) -> Result<(), String> {
+    party.require_host()?;
+    lib.scan(app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn scan_status(lib: Lib) -> ScanStatus {
+    lib.status()
+}
+
+#[tauri::command]
+pub async fn get_lyrics(lib: Lib<'_>, track_id: i64) -> Result<Option<String>, String> {
+    let Some((path, _, _)) = lib.db.track_file(track_id).map_err(err)? else { return Ok(None) };
+    Ok(tauri::async_runtime::spawn_blocking(move || crate::library::lyrics(&path)).await.ok().flatten())
+}
+
+#[tauri::command]
+pub fn player_state(p: Pl) -> PlayerState {
+    p.state()
+}
+#[tauri::command]
+pub fn player_play(p: Pl, party: Pa, ids: Vec<i64>) -> Result<(), String> {
+    party.require_host()?;
+    p.play_now(ids)
+}
+#[tauri::command]
+pub fn player_enqueue(p: Pl, party: Pa, ids: Vec<i64>, next: bool) -> Result<(), String> {
+    if party.host_ok() {
+        return p.enqueue(ids, next);
+    }
+    // Guests at the touchscreen: one song at a time, to the end of the queue.
+    if next || ids.len() != 1 {
+        return Err(crate::party::HOST_ONLY.into());
+    }
+    p.enqueue_guest(ids[0], Guest { id: "kiosk".into(), name: None, limit: None })
+}
+#[tauri::command]
+pub fn player_remove(p: Pl, party: Pa, index: usize) -> Result<(), String> {
+    party.require_host()?;
+    p.remove(index)
+}
+#[tauri::command]
+pub fn player_move(p: Pl, party: Pa, from: usize, to: usize) -> Result<(), String> {
+    party.require_host()?;
+    p.move_item(from, to)
+}
+#[tauri::command]
+pub fn player_next(p: Pl, party: Pa) -> Result<(), String> {
+    party.require_host()?;
+    p.next()
+}
+#[tauri::command]
+pub fn player_prev(p: Pl, party: Pa) -> Result<(), String> {
+    party.require_host()?;
+    p.prev()
+}
+#[tauri::command]
+pub fn player_toggle(p: Pl, party: Pa) -> Result<(), String> {
+    party.require_host()?;
+    p.toggle()
+}
+#[tauri::command]
+pub fn player_seek(p: Pl, party: Pa, secs: f64) -> Result<(), String> {
+    party.require_host()?;
+    p.seek(secs)
+}
+#[tauri::command]
+pub fn player_volume(p: Pl, party: Pa, volume: f32) -> Result<(), String> {
+    party.require_host()?;
+    p.set_volume(volume)
+}
+#[tauri::command]
+pub fn player_auto_dj(p: Pl, party: Pa, on: bool) -> Result<(), String> {
+    party.require_host()?;
+    p.set_auto_dj(on);
+    Ok(())
+}
+
+// ---------- party ----------
+
+#[tauri::command]
+pub fn party_state(party: Pa) -> PartyState {
+    party.state()
+}
+#[tauri::command]
+pub fn party_start(party: Pa, p: Pl, lib: Lib, pin: Option<String>) -> Result<(), String> {
+    party.start(pin)?;
+    remote::ensure_started(remote::Ctx {
+        player: p.inner().clone(),
+        lib: lib.inner().clone(),
+        party: party.inner().clone(),
+    });
+    Ok(())
+}
+#[tauri::command]
+pub fn party_stop(party: Pa, pin: String) -> Result<(), String> {
+    party.stop(&pin)
+}
+#[tauri::command]
+pub fn party_unlock(party: Pa, pin: String) -> Result<(), String> {
+    party.unlock(&pin)
+}
+#[tauri::command]
+pub fn party_lock(party: Pa) {
+    party.lock()
+}
+#[tauri::command]
+pub fn party_options(party: Pa, guest_limit: u32, idle_secs: u32) -> Result<(), String> {
+    party.set_options(guest_limit, idle_secs)
+}
+#[tauri::command]
+pub fn party_change_pin(party: Pa, pin: String) -> Result<(), String> {
+    party.change_pin(&pin)
+}

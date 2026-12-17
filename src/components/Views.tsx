@@ -1,0 +1,466 @@
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { ArrowLeft, FolderPlus, ListPlus, Play, RefreshCw, Shuffle, Trash2 } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { api, type Album, type Track } from "../lib/api";
+import { UNKNOWN, useLibrary, type Genre } from "../state/library";
+import { useCurrentId } from "../state/player";
+import { useLocked } from "../state/party";
+import { PartyView } from "./Party";
+import { albumColors, Cover } from "./Cover";
+import { TrackRow } from "./TrackRow";
+import { useRun, useToast } from "./Toast";
+
+export type Route =
+  | { view: "browse" }
+  | { view: "albums" }
+  | { view: "artists" }
+  | { view: "genres" }
+  | { view: "songs" }
+  | { view: "sources" }
+  | { view: "party" }
+  | { view: "album"; id: number }
+  | { view: "genre"; name: string }
+  | { view: "artist"; name: string }
+  | { view: "search"; q: string };
+
+type Nav = (r: Route) => void;
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const shuffle = <T,>(xs: T[]) => {
+  const a = [...xs];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+};
+
+/** Renders long lists in pages as you scroll, so 10k songs stay smooth. */
+function Progressive<T>({ items, page = 120, render, className }: { items: T[]; page?: number; render: (x: T) => ReactNode; className: string }) {
+  const [n, setN] = useState(page);
+  const sentinel = useRef<HTMLDivElement>(null);
+  useEffect(() => setN(page), [items, page]);
+  useEffect(() => {
+    const el = sentinel.current;
+    if (!el) return;
+    const io = new IntersectionObserver((e) => e[0].isIntersecting && setN((x) => x + page), { rootMargin: "800px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [page, items]);
+  return (
+    <>
+      <div className={className}>{items.slice(0, n).map(render)}</div>
+      {n < items.length && <div ref={sentinel} style={{ height: 1 }} />}
+    </>
+  );
+}
+
+function TrackList({ tracks, showArt = true }: { tracks: Track[]; showArt?: boolean }) {
+  const current = useCurrentId();
+  return (
+    <Progressive
+      items={tracks}
+      className="track-list"
+      render={(t) => <TrackRow key={t.id} track={t} showArt={showArt} isCurrent={t.id === current} />}
+    />
+  );
+}
+
+function AlbumTile({ album, nav }: { album: Album; nav: Nav }) {
+  return (
+    <button className="album-tile" onClick={() => nav({ view: "album", id: album.id })}>
+      <Cover album={album} />
+      <span className="album-tile-title">{album.title}</span>
+      <span className="album-tile-sub">{album.artist}</span>
+    </button>
+  );
+}
+
+function GenreTile({ g, nav }: { g: Genre; nav: Nav }) {
+  return (
+    <button
+      className="genre-tile"
+      style={{ "--g1": g.colors[0], "--g2": g.colors[1] } as CSSProperties}
+      onClick={() => nav({ view: "genre", name: g.name })}
+    >
+      <span className="genre-name" title={g.name}>{g.name}</span>
+      <span className="genre-count">{plural(g.count, "song")}</span>
+    </button>
+  );
+}
+
+function PlayButtons({ ids, queueLabel = "Queue album" }: { ids: number[]; queueLabel?: string }) {
+  const run = useRun();
+  const toast = useToast();
+  if (useLocked()) return <p className="muted guest-hint">Tap a song to add it to the queue.</p>;
+  return (
+    <div className="hero-actions">
+      <button className="btn btn-light" onClick={() => run(api.play(ids))}>
+        <Play size={20} fill="currentColor" /> Play now
+      </button>
+      <button
+        className="btn btn-primary"
+        onClick={() => run(api.enqueue(ids).then(() => toast(`Added ${plural(ids.length, "song")} to the queue`)))}
+      >
+        <ListPlus size={20} /> {queueLabel}
+      </button>
+    </div>
+  );
+}
+
+function Welcome({ nav }: { nav: Nav }) {
+  const { scan } = useLibrary();
+  return (
+    <section className="welcome">
+      <h1 className="hero-title">Bring the music.</h1>
+      <p className="hero-sub">
+        Point JukeBox at the folders where your music lives: on this PC or on a network share. It reads your tags,
+        artwork and lyrics, and the party can start queueing.
+      </p>
+      {scan.running ? (
+        <ScanBar />
+      ) : (
+        <div className="hero-actions">
+          <button className="btn btn-light" onClick={() => nav({ view: "sources" })}>
+            <FolderPlus size={20} /> Add a music folder
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Browse({ nav }: { nav: Nav }) {
+  const lib = useLibrary();
+  const newest = useMemo(() => [...lib.albums].sort((a, b) => b.addedAt - a.addedAt || b.id - a.id), [lib.albums]);
+  const picks = useMemo(() => {
+    const played = lib.tracks.filter((t) => t.playCount > 0).sort((a, b) => b.playCount - a.playCount);
+    return played.length >= 5
+      ? { title: "Most played", list: played.slice(0, 7) }
+      : { title: "Shuffle picks", list: shuffle(lib.tracks.filter((t) => !t.isVideo)).slice(0, 7) };
+  }, [lib.tracks]);
+
+  if (!lib.ready) return null;
+  if (!lib.tracks.length) return <Welcome nav={nav} />;
+
+  const featured = newest[0];
+  const featTracks = lib.tracksForAlbum(featured.id);
+  const [c1, c2] = albumColors(featured);
+  return (
+    <>
+      <section className="hero" style={{ "--h1": c1, "--h2": c2 } as CSSProperties}>
+        <button className="hero-art" onClick={() => nav({ view: "album", id: featured.id })} aria-label={`Open ${featured.title}`}>
+          <Cover album={featured} radius={18} />
+        </button>
+        <div className="hero-copy">
+          <p className="hero-kicker">New in your library</p>
+          <h1 className="hero-title">{featured.title}</h1>
+          <p className="hero-sub">
+            {featured.artist}
+            {featured.year ? `, ${featured.year}` : ""}. {plural(featTracks.length, "song")}.
+          </p>
+          <PlayButtons ids={featTracks.map((t) => t.id)} />
+        </div>
+      </section>
+
+      <section className="section">
+        <div className="section-head">
+          <h2>Genres & mood</h2>
+          <button className="link" onClick={() => nav({ view: "genres" })}>All genres</button>
+        </div>
+        <div className="genre-strip">
+          {lib.genres.filter((g) => g.name !== UNKNOWN).slice(0, 12).map((g) => (
+            <GenreTile key={g.name} g={g} nav={nav} />
+          ))}
+        </div>
+      </section>
+
+      <div className="split">
+        <section className="section">
+          <div className="section-head">
+            <h2>Recently added</h2>
+            <button className="link" onClick={() => nav({ view: "albums" })}>All albums</button>
+          </div>
+          <div className="album-grid compact">
+            {newest.slice(0, 6).map((a) => (
+              <AlbumTile key={a.id} album={a} nav={nav} />
+            ))}
+          </div>
+        </section>
+        <section className="section">
+          <div className="section-head">
+            <h2>{picks.title}</h2>
+          </div>
+          <TrackList tracks={picks.list} />
+        </section>
+      </div>
+    </>
+  );
+}
+
+function AlbumDetail({ id, nav }: { id: number; nav: Nav }) {
+  const lib = useLibrary();
+  const album = lib.album(id);
+  if (!album) return <p className="empty">This album is no longer in your library.</p>;
+  const list = lib.tracksForAlbum(id);
+  const minutes = Math.round(list.reduce((s, t) => s + t.duration, 0) / 60);
+  return (
+    <>
+      <button className="back" onClick={() => nav({ view: "albums" })}>
+        <ArrowLeft size={20} /> Albums
+      </button>
+      <section className="album-head">
+        <Cover album={album} size={240} radius={18} />
+        <div>
+          <h1 className="page-title">{album.title}</h1>
+          <button className="link big" onClick={() => nav({ view: "artist", name: album.artist })}>
+            {album.artist}
+          </button>
+          <p className="muted">
+            {[album.year, album.genre, plural(list.length, "song"), `${minutes} min`].filter(Boolean).join(", ")}
+          </p>
+          <PlayButtons ids={list.map((t) => t.id)} />
+        </div>
+      </section>
+      <TrackList tracks={list} showArt={false} />
+    </>
+  );
+}
+
+function TrackPage({ title, list, actions }: { title: string; list: Track[]; actions?: ReactNode }) {
+  return (
+    <>
+      <h1 className="page-title">{title}</h1>
+      {actions}
+      {list.length ? (
+        <TrackList tracks={list} />
+      ) : (
+        <p className="empty">No songs match. Try an artist, album or song name.</p>
+      )}
+    </>
+  );
+}
+
+function ShuffleButton({ tracks }: { tracks: Track[] }) {
+  const run = useRun();
+  if (useLocked()) return null;
+  return (
+    <div className="hero-actions page-actions">
+      <button className="btn btn-light" onClick={() => run(api.play(shuffle(tracks).slice(0, 100).map((t) => t.id)))}>
+        <Shuffle size={20} /> Shuffle play
+      </button>
+    </div>
+  );
+}
+
+function ScanBar() {
+  const { scan } = useLibrary();
+  if (!scan.running) return null;
+  const pct = scan.total ? (scan.done / scan.total) * 100 : 0;
+  return (
+    <div className="scan-bar" role="status">
+      <div className="scan-text">
+        <span>{scan.phase}</span>
+        {scan.total > 0 && <span className="muted">{scan.done.toLocaleString()} of {scan.total.toLocaleString()}</span>}
+      </div>
+      <div className="scan-track">
+        <div className={`scan-fill${scan.total ? "" : " indeterminate"}`} style={{ width: scan.total ? `${pct}%` : undefined }} />
+      </div>
+    </div>
+  );
+}
+
+function Sources() {
+  const lib = useLibrary();
+  const run = useRun();
+  const toast = useToast();
+  const [path, setPath] = useState("");
+  const add = (p: string) =>
+    run(api.addSource(p).then(() => {
+      setPath("");
+      toast("Folder added. Scanning for music…");
+      lib.refresh();
+    }));
+  return (
+    <>
+      <h1 className="page-title">Music folders</h1>
+      <p className="lede">
+        JukeBox plays music from these folders and network shares. It checks them for changes every time it starts,
+        or when you rescan.
+      </p>
+      <ScanBar />
+      <div className="source-list">
+        {lib.sources.map((s) => (
+          <div key={s.id} className="source-row">
+            <div className="track-text">
+              <span className="track-title">{s.path}</span>
+              <span className="track-sub">{plural(s.trackCount, "song")}</span>
+            </div>
+            <button
+              className="btn btn-ghost"
+              onClick={() => run(api.removeSource(s.id).then(() => toast(`Removed ${s.path} from your library. Your files weren't touched.`)))}
+            >
+              <Trash2 size={18} /> Remove
+            </button>
+          </div>
+        ))}
+        {!lib.sources.length && <p className="empty">No folders yet. Add one below.</p>}
+      </div>
+      <div className="source-add">
+        <button
+          className="btn btn-light"
+          onClick={async () => {
+            const picked = await open({ directory: true, multiple: false, title: "Choose a music folder" });
+            if (typeof picked === "string") add(picked);
+          }}
+        >
+          <FolderPlus size={20} /> Choose a folder
+        </button>
+        <form
+          className="path-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (path.trim()) add(path.trim());
+          }}
+        >
+          <input
+            value={path}
+            onChange={(e) => setPath(e.target.value)}
+            placeholder="Or type a network path, like \\server\music"
+            aria-label="Folder or network path"
+          />
+          <button className="btn btn-primary" type="submit" disabled={!path.trim()}>
+            Add
+          </button>
+        </form>
+        {lib.sources.length > 0 && (
+          <button className="btn btn-ghost" onClick={() => run(api.rescan())} disabled={lib.scan.running}>
+            <RefreshCw size={18} /> Rescan
+          </button>
+        )}
+      </div>
+    </>
+  );
+}
+
+export function View({ route, nav }: { route: Route; nav: Nav }) {
+  const lib = useLibrary();
+  switch (route.view) {
+    case "browse":
+      return <Browse nav={nav} />;
+    case "sources":
+      return <Sources />;
+    case "party":
+      return <PartyView nav={nav} />;
+    case "albums": {
+      const sorted = [...lib.albums].sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
+      return (
+        <>
+          <h1 className="page-title">Albums</h1>
+          <Progressive items={sorted} page={60} className="album-grid" render={(a) => <AlbumTile key={a.id} album={a} nav={nav} />} />
+        </>
+      );
+    }
+    case "album":
+      return <AlbumDetail id={route.id} nav={nav} />;
+    case "genres":
+      return (
+        <>
+          <h1 className="page-title">Genres</h1>
+          <div className="genre-grid">
+            {lib.genres.map((g) => (
+              <GenreTile key={g.name} g={g} nav={nav} />
+            ))}
+          </div>
+        </>
+      );
+    case "genre": {
+      const list = lib.tracks.filter((t) => t.genre === route.name);
+      return <TrackPage title={route.name} list={list} actions={<ShuffleButton tracks={list} />} />;
+    }
+    case "artists": {
+      const artists = new Map<string, Album>();
+      for (const a of [...lib.albums].sort((x, y) => (y.art ? 1 : 0) - (x.art ? 1 : 0))) {
+        if (!artists.has(a.artist)) artists.set(a.artist, a);
+      }
+      const names = [...artists.keys()].sort((a, b) => a.localeCompare(b));
+      return (
+        <>
+          <h1 className="page-title">Artists</h1>
+          <Progressive
+            items={names}
+            page={60}
+            className="artist-grid"
+            render={(name) => (
+              <button key={name} className="artist-tile" onClick={() => nav({ view: "artist", name })}>
+                <span className="artist-disc">
+                  <Cover album={artists.get(name)} radius={999} />
+                </span>
+                <span className="album-tile-title">{name}</span>
+              </button>
+            )}
+          />
+        </>
+      );
+    }
+    case "artist": {
+      const albums = lib.albums.filter((a) => a.artist === route.name).sort((a, b) => (b.year ?? 0) - (a.year ?? 0));
+      const albumIds = new Set(albums.map((a) => a.id));
+      const list = lib.tracks.filter((t) => t.artist === route.name || albumIds.has(t.albumId));
+      return (
+        <>
+          <h1 className="page-title">{route.name}</h1>
+          <ShuffleButton tracks={list} />
+          {albums.length > 0 && (
+            <section className="section">
+              <div className="album-grid">
+                {albums.map((a) => (
+                  <AlbumTile key={a.id} album={a} nav={nav} />
+                ))}
+              </div>
+            </section>
+          )}
+          <section className="section">
+            <div className="section-head">
+              <h2>Songs</h2>
+            </div>
+            <TrackList tracks={list} />
+          </section>
+        </>
+      );
+    }
+    case "songs":
+      return <TrackPage title="Songs" list={lib.tracks} actions={<ShuffleButton tracks={lib.tracks} />} />;
+    case "search": {
+      const q = route.q.toLowerCase();
+      const albums = lib.albums.filter((a) => a.title.toLowerCase().includes(q) || a.artist.toLowerCase().includes(q));
+      const list = lib.tracks.filter((t) => {
+        const al = lib.album(t.albumId);
+        return [t.title, t.artist, al?.title ?? "", t.genre].some((f) => f.toLowerCase().includes(q));
+      });
+      return (
+        <>
+          <h1 className="page-title">Results for “{route.q}”</h1>
+          {albums.length > 0 && (
+            <section className="section first">
+              <div className="section-head">
+                <h2>Albums</h2>
+              </div>
+              <div className="album-grid">
+                {albums.slice(0, 12).map((a) => (
+                  <AlbumTile key={a.id} album={a} nav={nav} />
+                ))}
+              </div>
+            </section>
+          )}
+          <section className="section">
+            <div className="section-head">
+              <h2>Songs</h2>
+            </div>
+            {list.length ? <TrackList tracks={list} /> : <p className="empty">No songs match. Try an artist, album or song name.</p>}
+          </section>
+        </>
+      );
+    }
+  }
+}

@@ -1,0 +1,334 @@
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { ChevronDown, Lock, LockOpen, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from "lucide-react";
+import { api, fmt } from "../lib/api";
+import { useLibrary } from "../state/library";
+import { usePlayer } from "../state/player";
+import { Cover } from "./Cover";
+import { useParty } from "../state/party";
+import { PartyQr } from "./Party";
+
+function Transport({ big = false }: { big?: boolean }) {
+  const { s, run } = usePlayer();
+  const { locked, unlock } = useParty();
+  const sz = big ? 32 : 24;
+  if (locked) {
+    return (
+      <div className={`transport${big ? " big" : ""}`}>
+        <button className="lock-pill" onClick={() => unlock()}>
+          <Lock size={18} /> Host controls
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className={`transport${big ? " big" : ""}`}>
+      <button className="icon-btn" aria-label="Previous" onClick={() => run(api.prev())}>
+        <SkipBack size={sz} fill="currentColor" />
+      </button>
+      <button className="play-btn" aria-label={s.playing ? "Pause" : "Play"} onClick={() => run(api.toggle())}>
+        {s.playing ? <Pause size={sz + 4} fill="currentColor" /> : <Play size={sz + 4} fill="currentColor" />}
+      </button>
+      <button className="icon-btn" aria-label="Next" onClick={() => run(api.next())}>
+        <SkipForward size={sz} fill="currentColor" />
+      </button>
+    </div>
+  );
+}
+
+function Seek() {
+  const { s, current, run } = usePlayer();
+  const { locked } = useParty();
+  const [drag, setDrag] = useState<number | null>(null);
+  const duration = current?.duration ?? 0;
+  const pos = Math.min(drag ?? s.position, duration || 0);
+  const commit = () => {
+    if (drag != null) {
+      run(api.seek(drag));
+      // Keep showing the target until the engine reports the new position.
+      setTimeout(() => setDrag(null), 350);
+    }
+  };
+  return (
+    <div className="seek">
+      <span className="time">{fmt(pos)}</span>
+      <input
+        type="range"
+        min={0}
+        max={Math.max(duration, 1)}
+        step={0.5}
+        value={pos}
+        disabled={!current || locked}
+        style={{ "--pct": `${duration ? (pos / duration) * 100 : 0}%` } as CSSProperties}
+        aria-label="Seek"
+        onChange={(e) => setDrag(Number(e.target.value))}
+        onPointerUp={commit}
+        onKeyUp={commit}
+      />
+      <span className="time">{fmt(duration)}</span>
+    </div>
+  );
+}
+
+function Volume() {
+  const { s, run } = usePlayer();
+  const [local, setLocal] = useState<number | null>(null);
+  const v = local ?? s.volume;
+  const Icon = v === 0 ? VolumeX : v < 0.5 ? Volume1 : Volume2;
+  const set = (x: number) => {
+    setLocal(x);
+    run(api.volume(x));
+  };
+  return (
+    <div className="volume">
+      <button className="icon-btn" aria-label={v === 0 ? "Unmute" : "Mute"} onClick={() => set(v === 0 ? 0.7 : 0)}>
+        <Icon size={22} />
+      </button>
+      <input
+        type="range"
+        min={0}
+        max={100}
+        value={Math.round(v * 100)}
+        style={{ "--pct": `${v * 100}%` } as CSSProperties}
+        aria-label="Volume"
+        onChange={(e) => set(Number(e.target.value) / 100)}
+        onPointerUp={() => setTimeout(() => setLocal(null), 400)}
+      />
+    </div>
+  );
+}
+
+export function PlayerBar() {
+  const { s, current, setNowPlaying } = usePlayer();
+  const { album } = useLibrary();
+  return (
+    <footer className="player-bar">
+      {current ? (
+        <button className="np-mini" onClick={() => setNowPlaying(true)} aria-label="Open Now Playing">
+          <Cover album={album(current.albumId)} size={64} radius={10} />
+          <span className="track-text">
+            <span className="track-title">{current.title}</span>
+            <span className="track-sub">{current.artist}</span>
+          </span>
+        </button>
+      ) : (
+        <div className="np-mini idle">
+          <span className="track-text">
+            <span className="track-title">{s.audioOk ? "Nothing playing" : "No sound output"}</span>
+            <span className="track-sub">
+              {s.audioOk ? "Tap a song to start the party" : "Connect speakers or headphones, then restart JukeBox"}
+            </span>
+          </span>
+        </div>
+      )}
+      <div className="player-center">
+        <Transport />
+        <Seek />
+      </div>
+      <BarRight />
+    </footer>
+  );
+}
+
+/** Right of the player bar: volume for the host, the QR code for guests. */
+function BarRight() {
+  const { party, locked } = useParty();
+  if (locked) {
+    return (
+      <div className="bar-qr">
+        <PartyQr size={76} caption={false} />
+        <span className="track-sub">
+          Scan to add
+          <br />
+          songs from your phone
+        </span>
+      </div>
+    );
+  }
+  return (
+    <div className="bar-right">
+      {party.active && <RelockButton />}
+      <Volume />
+    </div>
+  );
+}
+
+function RelockButton() {
+  const { party } = useParty();
+  const [left, setLeft] = useState(party.unlockedSecs);
+  useEffect(() => {
+    const end = Date.now() + party.unlockedSecs * 1000;
+    setLeft(party.unlockedSecs);
+    const t = setInterval(() => setLeft(Math.max(0, Math.round((end - Date.now()) / 1000))), 1000);
+    return () => clearInterval(t);
+  }, [party.unlockedSecs]);
+  return (
+    <button className="lock-pill on" onClick={() => api.partyLock()} title="Lock host controls now">
+      <LockOpen size={18} /> Lock{left > 0 ? ` ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : ""}
+    </button>
+  );
+}
+
+export function QueueRail() {
+  const { s, current, queue, run } = usePlayer();
+  const { album } = useLibrary();
+  const { party, locked } = useParty();
+  return (
+    <aside className="queue-rail" aria-label="Up next">
+      <h2>Up next</h2>
+      {queue.length === 0 && (
+        <p className="empty">
+          {s.autoDj
+            ? `The queue is empty. Tap any song to add it, or Auto-DJ will pick more ${current?.genre ?? "music"}.`
+            : "The queue is empty. Tap any song to add it."}
+        </p>
+      )}
+      <ol className="queue-list">
+        {queue.map(({ index, track: t, by }) => (
+          <li key={`${t.id}-${index}`} className="queue-item">
+            <Cover album={album(t.albumId)} size={44} radius={8} />
+            <span className="track-text">
+              <span className="track-title">{t.title}</span>
+              <span className="track-sub">{t.artist}</span>
+              {by && <span className="queued-by">for {by}</span>}
+            </span>
+            {locked ? null : index < s.locked ? (
+              <span className="starting">Starting</span>
+            ) : (
+              <button className="icon-btn small" aria-label={`Remove ${t.title}`} onClick={() => run(api.remove(index))}>
+                <X size={18} />
+              </button>
+            )}
+          </li>
+        ))}
+      </ol>
+      {party.active && (
+        <div className="rail-qr">
+          <PartyQr size={150} />
+        </div>
+      )}
+      {!locked && (
+      <label className="toggle">
+        <input type="checkbox" checked={s.autoDj} onChange={(e) => run(api.autoDj(e.target.checked))} />
+        <span className="toggle-ui" aria-hidden />
+        <span>
+          <strong>Auto-DJ</strong>
+          <span className="track-sub">Keeps the music going when the queue runs out</span>
+        </span>
+      </label>
+      )}
+    </aside>
+  );
+}
+
+type Lyrics = { lines: { t: number | null; text: string }[]; synced: boolean };
+
+function parseLyrics(raw: string): Lyrics {
+  const lines: { t: number | null; text: string }[] = [];
+  let timed = 0;
+  for (const line of raw.replace(/\r/g, "").split("\n")) {
+    const stamps = [...line.matchAll(/\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g)];
+    const text = line.replace(/\[[^\]]*\]/g, "").trim();
+    if (stamps.length) {
+      timed++;
+      for (const m of stamps) {
+        const frac = m[3] ? Number(m[3]) / 10 ** m[3].length : 0;
+        lines.push({ t: Number(m[1]) * 60 + Number(m[2]) + frac, text });
+      }
+    } else if (!/^\[[a-z]+:/i.test(line)) {
+      lines.push({ t: null, text });
+    }
+  }
+  if (timed >= 3) {
+    return { synced: true, lines: lines.filter((l) => l.t != null).sort((a, b) => a.t! - b.t!) };
+  }
+  return { synced: false, lines };
+}
+
+export function NowPlaying() {
+  const { s, current, queue, nowPlayingOpen, setNowPlaying } = usePlayer();
+  const { album } = useLibrary();
+  const [lyrics, setLyrics] = useState<Lyrics | null>(null);
+  const activeRef = useRef<HTMLParagraphElement>(null);
+
+  const id = current?.id;
+  useEffect(() => {
+    setLyrics(null);
+    if (id == null || !current?.hasLyrics) return;
+    let live = true;
+    api.lyrics(id).then((raw) => live && raw && setLyrics(parseLyrics(raw)));
+    return () => {
+      live = false;
+    };
+  }, [id, current?.hasLyrics]);
+
+  const active = useMemo(() => {
+    if (!lyrics || !current) return -1;
+    if (lyrics.synced) {
+      let a = -1;
+      lyrics.lines.forEach((l, i) => {
+        if (l.t! <= s.position + 0.15) a = i;
+      });
+      return a;
+    }
+    // Plain embedded lyrics have no timing: follow progress proportionally.
+    return Math.floor((s.position / Math.max(current.duration, 1)) * lyrics.lines.length);
+  }, [lyrics, s.position, current]);
+
+  useEffect(() => {
+    activeRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [active]);
+
+  useEffect(() => {
+    if (!nowPlayingOpen) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setNowPlaying(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [nowPlayingOpen, setNowPlaying]);
+
+  if (!nowPlayingOpen) return null;
+  const al = current ? album(current.albumId) : undefined;
+  const next = queue[0]?.track;
+  return (
+    <div className="now-playing" role="dialog" aria-label="Now Playing">
+      <button className="icon-btn np-close" aria-label="Close Now Playing" onClick={() => setNowPlaying(false)}>
+        <ChevronDown size={32} />
+      </button>
+      <div className={`np-body${lyrics ? "" : " no-lyrics"}`}>
+        <div className="np-left">
+          <div className="np-art">
+            <Cover album={al} radius={24} />
+          </div>
+          <h1 className="np-title">{current?.title ?? "Nothing playing"}</h1>
+          <p className="np-artist">
+            {current?.artist}
+            {al && <span className="muted">, {al.title}</span>}
+          </p>
+          <Seek />
+          <Transport big />
+          <Volume />
+        </div>
+        {lyrics && (
+          <div className="lyrics" aria-label="Lyrics">
+            {lyrics.lines.map((l, i) =>
+              l.text ? (
+                <p key={i} ref={i === active ? activeRef : undefined} className={i === active ? "on" : i < active ? "past" : ""}>
+                  {l.text}
+                </p>
+              ) : (
+                <div key={i} className="lyric-gap" />
+              ),
+            )}
+          </div>
+        )}
+      </div>
+      <div className="np-qr">
+        <PartyQr size={150} />
+      </div>
+      {next && (
+        <div className="np-next">
+          Next: <strong>{next.title}</strong> by {next.artist}
+        </div>
+      )}
+    </div>
+  );
+}

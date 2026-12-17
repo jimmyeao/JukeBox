@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#14153a" />
+<title>JukeBox · Add a song</title>
+<style>
+  :root {
+    --night: #14153a; --surface: #1d1f4a; --raised: #2a2c63; --line: rgb(201 184 255 / .14);
+    --magenta: #ff3ea5; --violet: #8b5cf6; --cyan: #3be0f0; --text: #ecebff; --muted: #9a9cc9;
+    --a: #3be0f0; --b: #6d3bf5;
+    color-scheme: dark;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: var(--text); background: var(--night);
+    -webkit-tap-highlight-color: transparent;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100dvh; padding-bottom: env(safe-area-inset-bottom); }
+  body::before {
+    content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+    background:
+      radial-gradient(90vw 50vh at 100% -10%, color-mix(in oklab, var(--a) 40%, transparent), transparent 70%),
+      radial-gradient(90vw 60vh at -10% 110%, color-mix(in oklab, var(--b) 35%, transparent), transparent 70%);
+    transition: background 1s;
+  }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; padding: 0; }
+  h1, h2, p { margin: 0; }
+  .wrap { max-width: 560px; margin: 0 auto; padding: 18px 16px 40px; }
+
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; letter-spacing: -.02em; font-size: 18px; }
+  .disc { width: 22px; height: 22px; border-radius: 50%;
+    background: radial-gradient(circle, var(--night) 0 18%, transparent 19%),
+      conic-gradient(var(--magenta), var(--violet), var(--cyan), var(--magenta)); }
+  .hello { color: var(--muted); font-size: 14px; margin-left: auto; }
+  .hello button { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+
+  .np { display: flex; gap: 14px; align-items: center; margin: 18px 0 20px; padding: 12px;
+    border-radius: 20px; background: rgb(255 255 255 / .06); border: 1px solid var(--line); }
+  .np img, .np .ph { width: 72px; height: 72px; border-radius: 12px; object-fit: cover; flex-shrink: 0;
+    background: linear-gradient(135deg, var(--a), var(--b)); box-shadow: 0 0 30px -6px var(--a); }
+  .np .label { font-size: 13px; color: var(--muted); }
+  .np .t { font-weight: 800; font-size: 19px; letter-spacing: -.02em; line-height: 1.15; }
+  .np .s { color: var(--muted); font-size: 15px; }
+  .bars { display: inline-flex; gap: 2px; align-items: end; height: 12px; margin-right: 6px; vertical-align: -1px; }
+  .bars i { width: 3px; background: var(--a); border-radius: 1px; animation: eq 1s ease-in-out infinite; }
+  .bars i:nth-child(2) { animation-delay: -.4s; } .bars i:nth-child(3) { animation-delay: -.7s; }
+  @keyframes eq { 0%,100% { height: 30%; } 50% { height: 100%; } }
+  .paused .bars i { animation: none; height: 30%; }
+
+  .search { position: sticky; top: 0; z-index: 5; padding: 10px 0; margin: 0 -16px; padding-inline: 16px;
+    background: linear-gradient(var(--night) 70%, transparent); }
+  .search input { width: 100%; height: 54px; padding: 0 20px; border-radius: 999px; font-size: 17px;
+    background: rgb(255 255 255 / .09); border: 1px solid var(--line); outline: none; }
+  .search input:focus { border-color: var(--a); }
+
+  h2 { font-size: 17px; font-weight: 800; letter-spacing: -.01em; margin: 18px 0 8px; }
+  .list { display: flex; flex-direction: column; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 8px 0; min-height: 64px; }
+  .row img, .row .ph { width: 48px; height: 48px; border-radius: 8px; object-fit: cover; flex-shrink: 0;
+    background: linear-gradient(135deg, var(--raised), var(--surface)); }
+  .txt { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+  .txt b { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .txt span { color: var(--muted); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .add { width: 48px; height: 48px; border-radius: 50%; flex-shrink: 0; display: grid; place-items: center;
+    background: var(--text); color: var(--night); font-size: 26px; font-weight: 700; line-height: 1; }
+  .add:active { transform: scale(.92); }
+  .add[disabled] { background: rgb(255 255 255 / .12); color: var(--muted); }
+  .by { font-size: 12px; font-weight: 700; color: var(--a); white-space: nowrap; }
+  .mine { background: color-mix(in oklab, var(--a) 12%, transparent); border-radius: 12px; padding-inline: 8px; margin-inline: -8px; }
+  .empty { color: var(--muted); padding: 8px 0; }
+
+  .toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+    max-width: calc(100% - 32px); padding: 14px 22px; border-radius: 999px; font-weight: 700;
+    background: var(--text); color: var(--night); box-shadow: 0 14px 30px -10px #000; z-index: 20;
+    animation: pop .25s cubic-bezier(.2,.9,.3,1.3); }
+  .toast.err { background: var(--magenta); color: #fff; border-radius: 18px; }
+  @keyframes pop { from { transform: translate(-50%, 12px) scale(.95); opacity: 0; } }
+
+  .sheet { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; padding: 24px;
+    background: rgb(10 10 30 / .7); backdrop-filter: blur(10px); }
+  .card { width: 100%; max-width: 400px; padding: 28px 24px; border-radius: 28px; background: var(--surface);
+    border: 1px solid var(--line); }
+  .card h1 { font-size: 30px; font-weight: 900; letter-spacing: -.04em; line-height: 1; margin-bottom: 10px; }
+  .card p { color: var(--muted); margin-bottom: 18px; }
+  .card input { width: 100%; height: 54px; padding: 0 18px; border-radius: 16px; font-size: 18px; margin-bottom: 14px;
+    background: rgb(255 255 255 / .08); border: 1px solid var(--line); outline: none; }
+  .btn { width: 100%; height: 54px; border-radius: 999px; font-weight: 800; font-size: 17px; background: var(--text); color: var(--night); }
+  .link { width: 100%; height: 44px; margin-top: 6px; color: var(--muted); font-weight: 600; }
+  .over { min-height: 80dvh; display: grid; place-items: center; text-align: center; }
+  .over h1 { font-size: 34px; font-weight: 900; letter-spacing: -.04em; }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap" id="app"></div>
+<script>
+(() => {
+  const $app = document.getElementById("app");
+  const store = window.localStorage;
+  let guest = store.getItem("jb-guest");
+  if (!guest) { guest = Math.random().toString(36).slice(2) + Date.now().toString(36); store.setItem("jb-guest", guest); }
+  let name = store.getItem("jb-name");
+  let st = null, results = [], query = "", searchSeq = 0, adding = new Set();
+
+  // Tiny DOM helper: h("div.cls", {attrs}, ...children). Text is always set as text (no HTML injection).
+  function h(tag, attrs, ...kids) {
+    const [t, ...cls] = tag.split(".");
+    const el = document.createElement(t);
+    if (cls.length) el.className = cls.join(" ");
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+      else if (v === true) el.setAttribute(k, "");
+      else if (v != null && v !== false) el.setAttribute(k, v);
+    }
+    for (const k of kids.flat()) if (k != null && k !== false) el.append(k.nodeType ? k : String(k));
+    return el;
+  }
+  const art = (t, cls) => t && t.art ? h("img", { src: `/art/${t.art}.jpg`, alt: "", loading: "lazy" }) : h("div.ph");
+
+  function toast(msg, err) {
+    document.querySelectorAll(".toast").forEach((e) => e.remove());
+    const el = h("div.toast" + (err ? ".err" : ""), { role: "status" }, msg);
+    document.body.append(el);
+    setTimeout(() => el.remove(), err ? 4200 : 2600);
+  }
+
+  async function api(path, body) {
+    const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "Something went wrong. Try again.");
+    return j;
+  }
+
+  async function add(t) {
+    if (adding.has(t.id)) return;
+    adding.add(t.id); render();
+    try {
+      await api("/api/queue", { id: t.id, guest, name });
+      toast(`Added “${t.title}”`);
+      await refresh();
+    } catch (e) { toast(e.message, true); }
+    adding.delete(t.id); render();
+  }
+
+  function askName(edit) {
+    const input = h("input", { placeholder: "Your name", maxlength: 24, value: name || "", autocomplete: "given-name", enterkeyhint: "go" });
+    const done = (val) => {
+      name = (val || "").trim() || null;
+      name ? store.setItem("jb-name", name) : store.removeItem("jb-name");
+      store.setItem("jb-asked", "1");
+      sheet.remove(); render();
+    };
+    const sheet = h("div.sheet", {},
+      h("form.card", { onsubmit: (e) => { e.preventDefault(); done(input.value); } },
+        h("h1", {}, edit ? "Change your name" : "You're on the guest list."),
+        h("p", {}, "Add your name so everyone knows whose song is coming up."),
+        input,
+        h("button.btn", { type: "submit" }, "Let's go"),
+        !edit && h("button.link", { type: "button", onclick: () => done(null) }, "Skip")));
+    document.body.append(sheet);
+    setTimeout(() => input.focus(), 50);
+  }
+
+  function row(t, extra) {
+    const queued = st && (st.current?.id === t.id || st.queue.some((q) => q.track.id === t.id));
+    return h("div.row", {},
+      art(t),
+      h("div.txt", {}, h("b", {}, t.title), h("span", {}, t.artist)),
+      extra || h("button.add", {
+        "aria-label": `Add ${t.title}`,
+        disabled: queued || adding.has(t.id),
+        onclick: () => add(t),
+      }, queued ? "✓" : "+"));
+  }
+
+  // Built once so the search box (and the phone keyboard) survive refreshes.
+  const el = {
+    header: h("div.brand"),
+    np: h("div.np"),
+    input: h("input", { id: "q", type: "search", placeholder: "Search songs, artists, albums",
+      autocomplete: "off", enterkeyhint: "search", oninput: (e) => { query = e.target.value; search(); } }),
+    resultsTitle: h("h2"),
+    results: h("div.list"),
+    upNext: h("div"),
+    foot: h("p.empty", { style: "margin-top:18px;font-size:14px" }),
+  };
+  const main = [el.header, el.np, h("div.search", {}, el.input), el.resultsTitle, el.results, el.upNext, el.foot];
+
+  function render() {
+    if (st && !st.party) {
+      $app.replaceChildren(h("div.over", {}, h("div", {},
+        h("h1", {}, "The party's over."),
+        h("p", { style: "color:var(--muted);margin-top:8px" }, "Thanks for the tunes. See you at the next one."))));
+      return;
+    }
+    if (el.header.parentNode !== $app) $app.replaceChildren(...main);
+    const cur = st?.current;
+    el.header.replaceChildren(h("span.disc"), "JukeBox",
+      h("span.hello", {}, name ? `Hi ${name}. ` : null,
+        h("button", { onclick: () => askName(true) }, name ? "Change name" : "Add your name")));
+    el.np.className = "np" + (st && !st.playing ? " paused" : "");
+    el.np.replaceChildren(art(cur), h("div.txt", {},
+      h("span.label", {}, h("span.bars", {}, h("i"), h("i"), h("i")), cur ? "Now playing" : "Nothing playing yet"),
+      h("b.t", {}, cur ? cur.title : "Add a song to get things going"),
+      cur && h("span.s", {}, cur.artist)));
+    el.resultsTitle.textContent = query.trim() ? "Results" : "Ideas";
+    el.results.replaceChildren(...(results.length ? results.map((t) => row(t)) :
+      [h("p.empty", {}, query.trim() ? "No songs match. Try an artist or song name." : "Loading ideas…")]));
+    const mine = st ? st.queue.filter((q) => q.mine).length : 0;
+    el.upNext.replaceChildren(...(st && st.queue.length ? [
+      h("h2", {}, "Up next"),
+      h("div.list", {}, st.queue.slice(0, 12).map((q) => {
+        const r = row(q.track, q.by || q.mine ? h("span.by", {}, q.mine ? "Your pick" : `for ${q.by}`) : h("span"));
+        if (q.mine) r.classList.add("mine");
+        return r;
+      })),
+    ] : []));
+    el.foot.textContent = st ? `You can have ${st.guestLimit} songs waiting at a time. You have ${mine} now.` : "";
+  }
+
+  let searchTimer;
+  function search() {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(async () => {
+      const seq = ++searchSeq;
+      try {
+        const list = await api(`/api/search?q=${encodeURIComponent(query)}`);
+        if (seq === searchSeq) { results = list; render(); }
+      } catch {}
+    }, query ? 220 : 0);
+  }
+
+  async function refresh() {
+    try {
+      const next = await api(`/api/state?guest=${guest}`);
+      const changed = JSON.stringify(next) !== JSON.stringify(st);
+      st = next;
+      if (changed) render();
+    } catch {}
+  }
+
+  render();
+  refresh().then(() => { if (!name && !store.getItem("jb-asked") && st?.party) askName(false); });
+  search();
+  setInterval(refresh, 2500);
+  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && refresh());
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,365 @@
+//! Library scanner: walks local and UNC folders, reads tags with lofty, and
+//! writes incremental changes (new/modified/removed files) to SQLite.
+
+use crate::art::{self, ArtCache};
+use crate::db::{Db, TrackRecord};
+use lofty::config::ParseOptions;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::picture::PictureType;
+use lofty::prelude::Accessor;
+use lofty::probe::Probe;
+use lofty::tag::ItemKey;
+use rayon::prelude::*;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter};
+
+pub const AUDIO_EXT: &[&str] = &["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "aif", "aiff", "mka"];
+pub const VIDEO_EXT: &[&str] = &["mp4", "m4v", "mkv", "webm", "mov"];
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanStatus {
+    pub running: bool,
+    pub done: usize,
+    pub total: usize,
+    pub phase: String,
+}
+
+pub struct Library {
+    pub db: Arc<Db>,
+    pub art: Arc<ArtCache>,
+    running: AtomicBool,
+    again: AtomicBool,
+    status: Mutex<ScanStatus>,
+}
+
+impl Library {
+    pub fn new(db: Arc<Db>, art: Arc<ArtCache>) -> Self {
+        Self { db, art, running: AtomicBool::new(false), again: AtomicBool::new(false), status: Mutex::default() }
+    }
+
+    pub fn status(&self) -> ScanStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    fn set_status(&self, app: &AppHandle, s: ScanStatus) {
+        *self.status.lock().unwrap() = s.clone();
+        let _ = app.emit("library://scan", s);
+    }
+
+    /// Start a background scan of every source. If one is already running,
+    /// it will run once more when it finishes.
+    pub fn scan(self: &Arc<Self>, app: AppHandle) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            self.again.store(true, Ordering::SeqCst);
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || loop {
+            if let Err(e) = me.scan_all(&app) {
+                log::error!("scan failed: {e:#}");
+            }
+            if !me.again.swap(false, Ordering::SeqCst) {
+                me.running.store(false, Ordering::SeqCst);
+                me.set_status(&app, ScanStatus::default());
+                let _ = app.emit("library://changed", ());
+                break;
+            }
+        });
+    }
+
+    fn scan_all(&self, app: &AppHandle) -> anyhow::Result<()> {
+        for src in self.db.sources()? {
+            self.set_status(app, ScanStatus { running: true, phase: format!("Looking for music in {}", src.path), ..Default::default() });
+            let files = walk(Path::new(&src.path));
+            let index = self.db.track_index(src.id)?;
+            let mut seen = std::collections::HashSet::new();
+            let mut todo = Vec::new();
+            for (p, mtime, size) in files {
+                let key = p.to_string_lossy().to_string();
+                match index.get(&key) {
+                    Some((_, m, s)) if *m == mtime && *s == size => {}
+                    _ => todo.push((p, mtime, size)),
+                }
+                seen.insert(key);
+            }
+            // A missing root (NAS offline) must not wipe the library.
+            let root_ok = Path::new(&src.path).is_dir();
+            let removed: Vec<i64> = if root_ok {
+                index.iter().filter(|(k, _)| !seen.contains(*k)).map(|(_, v)| v.0).collect()
+            } else {
+                Vec::new()
+            };
+
+            let total = todo.len();
+            let done = AtomicUsize::new(0);
+            let covers: Mutex<HashMap<PathBuf, Option<PathBuf>>> = Mutex::default();
+            self.db.write_batch(src.id, &[], &removed)?;
+            for chunk in todo.chunks(64) {
+                let recs: Vec<TrackRecord> = chunk
+                    .par_iter()
+                    .filter_map(|(p, m, s)| {
+                        let r = read_track(p, *m, *s, &self.art, &covers);
+                        done.fetch_add(1, Ordering::Relaxed);
+                        r
+                    })
+                    .collect();
+                self.db.write_batch(src.id, &recs, &[])?;
+                self.set_status(app, ScanStatus {
+                    running: true,
+                    done: done.load(Ordering::Relaxed),
+                    total,
+                    phase: format!("Reading tags in {}", src.path),
+                });
+                let _ = app.emit("library://changed", ());
+            }
+        }
+        self.db.normalise_genres(normalise_genre)?;
+        self.db.prune_albums()?;
+        Ok(())
+    }
+}
+
+fn walk(root: &Path) -> Vec<(PathBuf, i64, i64)> {
+    walkdir::WalkDir::new(root)
+        .follow_links(true)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy();
+            !n.starts_with("._") // macOS resource forks on shares
+        })
+        .filter_map(|e| {
+            let ext = e.path().extension()?.to_str()?.to_lowercase();
+            if !AUDIO_EXT.contains(&ext.as_str()) && !VIDEO_EXT.contains(&ext.as_str()) {
+                return None;
+            }
+            let md = e.metadata().ok()?;
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            Some((e.into_path(), mtime, md.len() as i64))
+        })
+        .collect()
+}
+
+fn clean(s: Option<std::borrow::Cow<'_, str>>) -> Option<String> {
+    s.map(|x| x.trim().trim_matches('\0').to_string()).filter(|x| !x.is_empty())
+}
+
+fn read_track(
+    path: &Path,
+    mtime: i64,
+    size: i64,
+    art: &ArtCache,
+    covers: &Mutex<HashMap<PathBuf, Option<PathBuf>>>,
+) -> Option<TrackRecord> {
+    let ext = path.extension()?.to_str()?.to_lowercase();
+    let is_video = VIDEO_EXT.contains(&ext.as_str());
+    let stem = path.file_stem()?.to_string_lossy().to_string();
+    let folder = path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string());
+
+    let tagged = Probe::open(path)
+        .ok()
+        .and_then(|p| p.options(ParseOptions::new().read_cover_art(true)).read().ok());
+
+    let (mut title, mut artist, mut album_artist, mut album, mut genre) = (None, None, None, None, None);
+    let (mut year, mut track_no, mut disc_no) = (None, None, None);
+    let mut has_lyrics = false;
+    let mut picture: Option<Vec<u8>> = None;
+    let mut duration_ms = 0i64;
+
+    if let Some(tf) = &tagged {
+        duration_ms = tf.properties().duration().as_millis() as i64;
+        if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
+            title = clean(tag.title());
+            artist = clean(tag.artist());
+            album = clean(tag.album());
+            genre = clean(tag.genre());
+            album_artist = tag.get_string(&ItemKey::AlbumArtist).map(str::to_string).filter(|s| !s.trim().is_empty());
+            year = tag
+                .get_string(&ItemKey::Year)
+                .or_else(|| tag.get_string(&ItemKey::RecordingDate))
+                .and_then(|s| s.get(..4)?.parse::<i64>().ok());
+            track_no = tag.track().map(i64::from);
+            disc_no = tag.disk().map(i64::from);
+            has_lyrics = tag.get_string(&ItemKey::Lyrics).is_some_and(|l| !l.trim().is_empty());
+            let pics = tag.pictures();
+            picture = pics
+                .iter()
+                .find(|p| p.pic_type() == PictureType::CoverFront)
+                .or_else(|| pics.first())
+                .map(|p| p.data().to_vec());
+        }
+    } else if !is_video {
+        return None; // unreadable audio file: skip rather than index garbage
+    }
+
+    if !has_lyrics {
+        has_lyrics = path.with_extension("lrc").exists();
+    }
+
+    if picture.is_none() {
+        if let Some(dir) = path.parent() {
+            let cover = {
+                let mut c = covers.lock().unwrap();
+                c.entry(dir.to_path_buf()).or_insert_with(|| art::folder_cover(dir)).clone()
+            };
+            picture = cover.and_then(|p| std::fs::read(p).ok());
+        }
+    }
+    let art = picture.as_deref().and_then(|b| art.ensure(b));
+
+    let artist = artist.unwrap_or_else(|| "Unknown artist".into());
+    Some(TrackRecord {
+        path: path.to_string_lossy().to_string(),
+        mtime,
+        size,
+        title: title.unwrap_or(stem),
+        album_artist: album_artist.unwrap_or_else(|| artist.clone()),
+        artist,
+        album: album.or(folder).unwrap_or_else(|| "Unknown album".into()),
+        genre: genre.map(|g| normalise_genre(&g)).unwrap_or_else(|| UNKNOWN_GENRE.into()),
+        year,
+        track_no,
+        disc_no,
+        duration_ms,
+        has_lyrics,
+        is_video,
+        art,
+    })
+}
+
+pub const UNKNOWN_GENRE: &str = "Unknown genre";
+
+/// Tidy free-text genre tags so one style gets one tile:
+/// ID3v1 numbers ("(17)") become names, multi-value tags ("house, vocal house")
+/// keep their first value, and casing is unified ("trance" / "TRANCE" become "Trance")
+/// while short acronyms ("UK", "R&B", "EDM") stay as written.
+pub fn normalise_genre(g: &str) -> String {
+    let g = g.trim().trim_matches('\0');
+    let n = g.trim_start_matches('(').split(')').next().unwrap_or("");
+    if let Ok(i) = n.parse::<usize>() {
+        if let Some(name) = lofty::id3::v1::GENRES.get(i) {
+            return name.to_string();
+        }
+    }
+    let first = g
+        .split(['/', ';', ',', '|', '\0'])
+        .map(|x| x.trim().trim_matches(['"', '\'', '.']).trim())
+        .find(|x| !x.is_empty())
+        .unwrap_or("");
+    if first.is_empty() || ["unknown", "unknown genre", "other", "genre"].iter().any(|u| first.eq_ignore_ascii_case(u)) {
+        return UNKNOWN_GENRE.to_string();
+    }
+    first.split_whitespace().map(title_word).collect::<Vec<_>>().join(" ")
+}
+
+fn title_word(w: &str) -> String {
+    let letters = w.chars().filter(|c| c.is_alphabetic()).count();
+    let all_upper = w.chars().all(|c| !c.is_lowercase());
+    if all_upper && letters <= 3 {
+        return w.to_string(); // UK, R&B, EDM, DNB
+    }
+    // Capitalise after start, hyphen or slash: "dance-pop" -> "Dance-Pop"
+    let mut out = String::with_capacity(w.len());
+    let mut up = true;
+    for c in w.chars() {
+        if up {
+            out.extend(c.to_uppercase());
+        } else {
+            out.extend(c.to_lowercase());
+        }
+        up = c == '-' || c == '&';
+    }
+    out
+}
+
+/// Lyrics for Now Playing: a sidecar .lrc wins (usually synced), then tags.
+pub fn lyrics(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    if let Ok(s) = std::fs::read_to_string(p.with_extension("lrc")) {
+        if !s.trim().is_empty() {
+            return Some(s);
+        }
+    }
+    let tf = Probe::open(p).ok()?.options(ParseOptions::new().read_cover_art(false)).read().ok()?;
+    let tag = tf.primary_tag().or_else(|| tf.first_tag())?;
+    tag.get_string(&ItemKey::Lyrics).map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Option<PathBuf> {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        p.exists().then_some(p)
+    }
+
+    #[test]
+    fn reads_tags_art_and_lyrics() {
+        let Some(p) = fixture("tagged.flac") else { return };
+        let dir = std::env::temp_dir().join(format!("jukebox-art-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let art = ArtCache::new(dir.clone());
+        let r = read_track(&p, 0, 0, &art, &Mutex::default()).expect("readable");
+        assert_eq!(r.title, "Test Title");
+        assert_eq!(r.artist, "Test Artist");
+        assert_eq!(r.album, "Test Album");
+        assert_eq!(r.album_artist, "Test Album Artist");
+        assert_eq!(r.genre, "Electronic");
+        assert_eq!(r.year, Some(2021));
+        assert_eq!(r.track_no, Some(3));
+        assert!((r.duration_ms - 3000).abs() < 20, "duration {}", r.duration_ms);
+        assert!(r.has_lyrics);
+        let (hash, colors) = r.art.expect("cover art");
+        assert!(art.path_for(&hash).exists());
+        assert!(colors.iter().all(|c| c.starts_with('#') && c.len() == 7));
+        assert_eq!(lyrics(&r.path).as_deref().map(str::trim), Some("line one\nline two"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn untagged_file_falls_back_and_finds_lrc() {
+        let Some(p) = fixture("synced.flac") else { return };
+        let art = ArtCache::new(std::env::temp_dir());
+        let r = read_track(&p, 0, 0, &art, &Mutex::default()).unwrap();
+        assert_eq!(r.title, "synced");
+        assert_eq!(r.artist, "Unknown artist");
+        assert_eq!(r.album, "fixtures"); // folder name
+        assert!(r.has_lyrics, "sidecar .lrc not detected");
+        assert!(lyrics(&r.path).unwrap().contains("[00:01.00]second"));
+    }
+
+    #[test]
+    fn genres_are_tidied() {
+        assert_eq!(normalise_genre("(17)"), "Rock");
+        assert_eq!(normalise_genre("Electronic/Dance"), "Electronic");
+        assert_eq!(normalise_genre("house, vocal house"), "House");
+        assert_eq!(normalise_genre("pop, pop dance"), "Pop");
+        assert_eq!(normalise_genre("trance"), "Trance");
+        assert_eq!(normalise_genre("TRANCE"), "Trance");
+        assert_eq!(normalise_genre("UK GARAGE"), "UK Garage");
+        assert_eq!(normalise_genre("R&B"), "R&B");
+        assert_eq!(normalise_genre("dance-pop"), "Dance-Pop");
+        assert_eq!(normalise_genre("Drum & Bass"), "Drum & Bass");
+        assert_eq!(normalise_genre("00s House"), "00s House");
+        assert_eq!(normalise_genre("  Electro "), "Electro");
+        assert_eq!(normalise_genre(""), UNKNOWN_GENRE);
+        assert_eq!(normalise_genre("Other"), UNKNOWN_GENRE);
+        assert_eq!(normalise_genre("Unknown Genre"), UNKNOWN_GENRE);
+        // idempotent: cleaning a clean value changes nothing
+        for g in ["House", "UK Garage", "Dance-Pop", UNKNOWN_GENRE, "00s House", "R&B"] {
+            assert_eq!(normalise_genre(g), g);
+        }
+    }
+}

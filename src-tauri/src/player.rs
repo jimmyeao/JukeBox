@@ -1,0 +1,367 @@
+//! Queue owner. The engine asks it for the next track (gapless hand-off); the
+//! UI, and later the LAN remote and Home Assistant, drive it with commands.
+//! The full state is broadcast as `player://state` 4× a second.
+
+use crate::db::Db;
+use crate::engine::{Engine, Hooks, TrackRef};
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+
+/// A queued song and who asked for it (guests only).
+#[derive(Clone)]
+struct QItem {
+    id: i64,
+    guest: Option<String>,
+    name: Option<String>,
+}
+
+impl QItem {
+    fn plain(id: i64) -> Self {
+        Self { id, guest: None, name: None }
+    }
+}
+
+/// Who is adding a song, when it isn't the host.
+pub struct Guest {
+    /// Stable per-device id (phone localStorage), or "kiosk".
+    pub id: String,
+    pub name: Option<String>,
+    /// Max songs this guest may have waiting; None = no limit.
+    pub limit: Option<u32>,
+}
+
+#[derive(Default)]
+struct PState {
+    current: Option<i64>,
+    queue: VecDeque<QItem>,
+    history: Vec<i64>,
+    /// Last track handed to the engine (Auto-DJ follows its genre).
+    tail: Option<i64>,
+    skip_history_once: bool,
+    volume: f32,
+    auto_dj: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerState {
+    pub current: Option<i64>,
+    /// Decoded-ahead tracks first (`locked` of them), then the queue.
+    pub queue: Vec<i64>,
+    /// Guest name per queue entry (None for host picks and Auto-DJ).
+    pub queued_by: Vec<Option<String>>,
+    pub locked: usize,
+    pub playing: bool,
+    pub volume: f32,
+    pub position: f64,
+    pub auto_dj: bool,
+    pub audio_ok: bool,
+}
+
+pub struct Player {
+    engine: Option<Engine>,
+    st: Mutex<PState>,
+    db: Arc<Db>,
+    app: AppHandle,
+}
+
+impl Player {
+    pub fn start(app: AppHandle, db: Arc<Db>) -> Arc<Self> {
+        let volume = db.setting("volume").and_then(|v| v.parse().ok()).unwrap_or(0.7f32);
+        let auto_dj = db.setting("auto_dj").map(|v| v != "0").unwrap_or(true);
+        let player = Arc::new_cyclic(|weak: &Weak<Player>| {
+            let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
+            let hooks = Hooks {
+                next: Box::new(move || w1.upgrade()?.provide_next()),
+                requeue: Box::new(move |ids| {
+                    if let Some(p) = w2.upgrade() {
+                        let mut st = p.lock();
+                        for id in ids.into_iter().rev() {
+                            st.queue.push_front(QItem::plain(id));
+                        }
+                    }
+                }),
+                error: Box::new(move |id, msg| {
+                    if let Some(p) = w3.upgrade() {
+                        let _ = p.app.emit("player://error", serde_json::json!({ "trackId": id, "message": msg }));
+                    }
+                }),
+            };
+            let engine = match Engine::start(hooks, volume) {
+                Ok(e) => Some(e),
+                Err(e) => {
+                    log::error!("audio output unavailable: {e:#}");
+                    None
+                }
+            };
+            Player {
+                engine,
+                st: Mutex::new(PState { volume, auto_dj, ..Default::default() }),
+                db: db.clone(),
+                app: app.clone(),
+            }
+        });
+        let w = Arc::downgrade(&player);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let Some(p) = w.upgrade() else { return };
+            p.tick();
+        });
+        player
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PState> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn track_ref(&self, id: i64) -> Option<TrackRef> {
+        let (path, _, _) = self.db.track_file(id).ok()??;
+        Some(TrackRef { id, path: PathBuf::from(path) })
+    }
+
+    /// Called by the engine when the decoder needs the next track.
+    fn provide_next(&self) -> Option<TrackRef> {
+        let mut st = self.lock();
+        let id = match st.queue.pop_front() {
+            Some(item) => item.id,
+            None if st.auto_dj => {
+                let genre = st.tail.or(st.current).and_then(|t| self.db.track_file(t).ok().flatten()).map(|x| x.2);
+                let mut avoid: Vec<i64> = st.history.iter().rev().take(50).copied().collect();
+                avoid.extend(st.current);
+                avoid.extend(st.tail);
+                self.db.random_track(genre.as_deref(), &avoid).ok().flatten()?
+            }
+            None => return None,
+        };
+        st.tail = Some(id);
+        drop(st);
+        self.track_ref(id)
+    }
+
+    /// Track the audible track, keep history and play counts, broadcast state.
+    fn tick(&self) {
+        let Some(e) = &self.engine else { return };
+        let status = e.status();
+        {
+            let mut st = self.lock();
+            if status.current != st.current {
+                if let Some(prev) = st.current {
+                    if !st.skip_history_once {
+                        st.history.push(prev);
+                        if st.history.len() > 200 {
+                            st.history.remove(0);
+                        }
+                    }
+                }
+                st.skip_history_once = false;
+                st.current = status.current;
+                if let Some(id) = status.current {
+                    let _ = self.db.mark_played(id);
+                }
+            }
+        }
+        let _ = self.app.emit("player://state", self.state());
+    }
+
+    pub fn state(&self) -> PlayerState {
+        let st = self.lock();
+        let (status, paused, ok) = match &self.engine {
+            Some(e) => (Some(e.status()), e.paused(), true),
+            None => (None, true, false),
+        };
+        let upcoming = status.as_ref().map(|s| s.upcoming.clone()).unwrap_or_default();
+        let locked = upcoming.len();
+        let mut queued_by: Vec<Option<String>> = vec![None; upcoming.len()];
+        let mut queue = upcoming;
+        queue.extend(st.queue.iter().map(|q| q.id));
+        queued_by.extend(st.queue.iter().map(|q| q.name.clone()));
+        PlayerState {
+            current: status.as_ref().and_then(|s| s.current),
+            queue,
+            queued_by,
+            locked,
+            playing: !paused && status.as_ref().is_some_and(|s| s.current.is_some()),
+            volume: st.volume,
+            position: status.map(|s| s.position).unwrap_or(0.0),
+            auto_dj: st.auto_dj,
+            audio_ok: ok,
+        }
+    }
+
+    fn engine(&self) -> Result<&Engine, String> {
+        self.engine.as_ref().ok_or_else(|| "No audio output device is available.".to_string())
+    }
+
+    fn idle(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| {
+            let s = e.status();
+            s.current.is_none() && s.upcoming.is_empty()
+        })
+    }
+
+    // ---------- commands ----------
+
+    /// Play the first id now; the rest go to the front of the queue.
+    pub fn play_now(&self, ids: Vec<i64>) -> Result<(), String> {
+        let e = self.engine()?;
+        let Some((&first, rest)) = ids.split_first() else { return Ok(()) };
+        let t = self.track_ref(first).ok_or("That song is no longer in the library.")?;
+        {
+            let mut st = self.lock();
+            for id in rest.iter().rev() {
+                st.queue.push_front(QItem::plain(*id));
+            }
+            st.tail = Some(first);
+        }
+        e.load(t, 0.0, true, false);
+        Ok(())
+    }
+
+    pub fn enqueue(&self, ids: Vec<i64>, next: bool) -> Result<(), String> {
+        let e = self.engine()?;
+        {
+            let mut st = self.lock();
+            if next {
+                for id in ids.iter().rev() {
+                    st.queue.push_front(QItem::plain(*id));
+                }
+            } else {
+                st.queue.extend(ids.into_iter().map(QItem::plain));
+            }
+        }
+        // A jukebox that's gone quiet starts again when someone queues a song.
+        if self.idle() {
+            e.set_paused(false);
+            e.next();
+        }
+        Ok(())
+    }
+
+    /// Guest id per queue entry, aligned with `state().queue`.
+    pub fn queue_owners(&self) -> Vec<Option<String>> {
+        let locked = self.engine.as_ref().map(|e| e.status().upcoming.len()).unwrap_or(0);
+        let st = self.lock();
+        let mut v = vec![None; locked];
+        v.extend(st.queue.iter().map(|q| q.guest.clone()));
+        v
+    }
+
+    /// A guest adds one song to the end of the queue, within the party rules.
+    pub fn enqueue_guest(&self, id: i64, guest: Guest) -> Result<(), String> {
+        let e = self.engine()?;
+        if self.db.track_file(id).ok().flatten().is_none() {
+            return Err("That song is no longer in the library.".into());
+        }
+        let status = e.status();
+        {
+            let mut st = self.lock();
+            if status.current == Some(id) {
+                return Err("That song is playing right now.".into());
+            }
+            if status.upcoming.contains(&id) || st.queue.iter().any(|q| q.id == id) {
+                return Err("That song is already in the queue.".into());
+            }
+            if let Some(limit) = guest.limit {
+                let mine = st.queue.iter().filter(|q| q.guest.as_deref() == Some(&guest.id)).count();
+                if mine as u32 >= limit {
+                    return Err(format!(
+                        "You've got {mine} songs waiting. Add another when one of yours has played."
+                    ));
+                }
+            }
+            st.queue.push_back(QItem { id, guest: Some(guest.id), name: guest.name });
+        }
+        if self.idle() {
+            e.set_paused(false);
+            e.next();
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, index: usize) -> Result<(), String> {
+        let e = self.engine()?;
+        let locked = e.status().upcoming.len();
+        if index < locked {
+            return Err("That song is already starting and can't be removed.".into());
+        }
+        self.lock().queue.remove(index - locked);
+        Ok(())
+    }
+
+    pub fn move_item(&self, from: usize, to: usize) -> Result<(), String> {
+        let e = self.engine()?;
+        let locked = e.status().upcoming.len();
+        if from < locked || to < locked {
+            return Err("That song is already starting and can't be moved.".into());
+        }
+        let mut st = self.lock();
+        if let Some(item) = st.queue.remove(from - locked) {
+            let to = (to - locked).min(st.queue.len());
+            st.queue.insert(to, item);
+        }
+        Ok(())
+    }
+
+    pub fn next(&self) -> Result<(), String> {
+        self.engine()?.next();
+        Ok(())
+    }
+
+    pub fn prev(&self) -> Result<(), String> {
+        let e = self.engine()?;
+        let s = e.status();
+        let mut st = self.lock();
+        if s.position > 3.0 || st.history.is_empty() {
+            if let Some(cur) = s.current {
+                drop(st);
+                if let Some(t) = self.track_ref(cur) {
+                    e.seek(t, 0.0);
+                }
+            }
+            return Ok(());
+        }
+        let prev = st.history.pop().unwrap();
+        st.skip_history_once = true;
+        st.tail = Some(prev);
+        drop(st);
+        let t = self.track_ref(prev).ok_or("That song is no longer in the library.")?;
+        e.load(t, 0.0, !e.paused(), true);
+        Ok(())
+    }
+
+    pub fn toggle(&self) -> Result<(), String> {
+        let e = self.engine()?;
+        if self.idle() {
+            e.set_paused(false);
+            e.next();
+        } else {
+            e.set_paused(!e.paused());
+        }
+        Ok(())
+    }
+
+    pub fn seek(&self, secs: f64) -> Result<(), String> {
+        let e = self.engine()?;
+        if let Some(t) = e.status().current.and_then(|id| self.track_ref(id)) {
+            e.seek(t, secs);
+        }
+        Ok(())
+    }
+
+    pub fn set_volume(&self, v: f32) -> Result<(), String> {
+        let v = v.clamp(0.0, 1.0);
+        self.engine()?.set_volume(v);
+        self.lock().volume = v;
+        self.db.set_setting("volume", &format!("{v:.3}"));
+        Ok(())
+    }
+
+    pub fn set_auto_dj(&self, on: bool) {
+        self.lock().auto_dj = on;
+        self.db.set_setting("auto_dj", if on { "1" } else { "0" });
+    }
+}

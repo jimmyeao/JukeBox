@@ -1,0 +1,109 @@
+// Typed bridge to the Rust core (src-tauri/src/commands.rs).
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export type Album = {
+  id: number;
+  title: string;
+  artist: string;
+  year: number | null;
+  genre: string | null;
+  art: string | null;
+  colors: [string, string] | null;
+  addedAt: number;
+  trackCount: number;
+};
+
+export type Track = {
+  id: number;
+  title: string;
+  artist: string;
+  albumId: number;
+  genre: string;
+  year: number | null;
+  trackNo: number | null;
+  discNo: number | null;
+  duration: number;
+  hasLyrics: boolean;
+  isVideo: boolean;
+  playCount: number;
+  addedAt: number;
+};
+
+export type Source = { id: number; path: string; trackCount: number };
+export type ScanStatus = { running: boolean; done: number; total: number; phase: string };
+
+export type PlayerState = {
+  current: number | null;
+  queue: number[];
+  /** Guest name per queue entry (null for host picks and Auto-DJ). */
+  queuedBy: (string | null)[];
+  locked: number;
+  playing: boolean;
+  volume: number;
+  position: number;
+  autoDj: boolean;
+  audioOk: boolean;
+};
+
+export type PartyState = {
+  active: boolean;
+  /** Host controls locked (party on, PIN not recently entered). */
+  locked: boolean;
+  unlockedSecs: number;
+  hasPin: boolean;
+  guestLimit: number;
+  idleSecs: number;
+  remoteUrl: string | null;
+  qrSvg: string | null;
+};
+
+export const api = {
+  snapshot: () => invoke<{ albums: Album[]; tracks: Track[] }>("library_snapshot"),
+  sources: () => invoke<Source[]>("list_sources"),
+  addSource: (path: string) => invoke<void>("add_source", { path }),
+  removeSource: (id: number) => invoke<void>("remove_source", { id }),
+  rescan: () => invoke<void>("rescan"),
+  scanStatus: () => invoke<ScanStatus>("scan_status"),
+  lyrics: (trackId: number) => invoke<string | null>("get_lyrics", { trackId }),
+
+  state: () => invoke<PlayerState>("player_state"),
+  play: (ids: number[]) => invoke<void>("player_play", { ids }),
+  enqueue: (ids: number[], next = false) => invoke<void>("player_enqueue", { ids, next }),
+  remove: (index: number) => invoke<void>("player_remove", { index }),
+  move: (from: number, to: number) => invoke<void>("player_move", { from, to }),
+  next: () => invoke<void>("player_next"),
+  prev: () => invoke<void>("player_prev"),
+  toggle: () => invoke<void>("player_toggle"),
+  seek: (secs: number) => invoke<void>("player_seek", { secs }),
+  volume: (volume: number) => invoke<void>("player_volume", { volume }),
+  autoDj: (on: boolean) => invoke<void>("player_auto_dj", { on }),
+
+  party: () => invoke<PartyState>("party_state"),
+  partyStart: (pin?: string) => invoke<void>("party_start", { pin: pin ?? null }),
+  partyStop: (pin: string) => invoke<void>("party_stop", { pin }),
+  partyUnlock: (pin: string) => invoke<void>("party_unlock", { pin }),
+  partyLock: () => invoke<void>("party_lock"),
+  partyOptions: (guestLimit: number, idleSecs: number) => invoke<void>("party_options", { guestLimit, idleSecs }),
+  partyChangePin: (pin: string) => invoke<void>("party_change_pin", { pin }),
+};
+
+export const on = {
+  playerState: (f: (s: PlayerState) => void): Promise<UnlistenFn> =>
+    listen<PlayerState>("player://state", (e) => f(e.payload)),
+  playerError: (f: (e: { trackId: number; message: string }) => void) =>
+    listen<{ trackId: number; message: string }>("player://error", (e) => f(e.payload)),
+  libraryChanged: (f: () => void) => listen("library://changed", () => f()),
+  scan: (f: (s: ScanStatus) => void) => listen<ScanStatus>("library://scan", (e) => f(e.payload)),
+  party: (f: (s: PartyState) => void) => listen<PartyState>("party://state", (e) => f(e.payload)),
+};
+
+export const artUrl = (hash: string) => convertFileSrc(`${hash}.jpg`, "art");
+
+export const fmt = (s: number) => {
+  const t = Math.max(0, Math.floor(s));
+  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+};
+
+/** Show a Rust error string, or anything else thrown. */
+export const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));

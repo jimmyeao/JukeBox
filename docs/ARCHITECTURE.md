@@ -1,0 +1,186 @@
+# JukeBox — Architecture & Decisions
+
+Status: draft v0.2 (2026-12-17). Living document — update when a decision changes.
+
+## 1. Product in one paragraph
+
+A party-machine music player for Windows (macOS later). It runs full-screen on a
+touchscreen or with a mouse. Guests can browse, search and queue songs, and
+can also queue from their phones over the LAN. It plays local and network
+(UNC/SMB) libraries gaplessly, including music videos, and has a striking
+dark UI. Streaming services and Home Assistant / Music Assistant come later.
+It is intended to become a product used by other people, likely open source.
+
+## 2. Requirements (from the brief)
+
+| Area | Must | Nice / later |
+|---|---|---|
+| Use case | Party machine, touch + mouse | Native Android/iOS remote |
+| Sources | Local folders, UNC paths (thousands of tracks) | Spotify, Tidal, Jellyfin/Plex/Subsonic, radio, etc. |
+| Playback | Gapless, volume | Crossfade, ReplayGain, EQ, device select, WASAPI exclusive, casting |
+| Queue | Guest queue, play-next, auto-DJ when empty | Voting |
+| UI | Dark only, album-art driven, search, genres, full-screen Now Playing with embedded lyrics | Visualisers |
+| Metadata | Embedded tags first, online lookup if missing | |
+| Integration | — | Home Assistant, Music Assistant |
+| Ship | MSI (Win) / PKG (mac), self-updating | |
+| Licence | Assume open source | |
+
+## 3. Streaming services — the compliance reality
+
+Researched 2026-12. **Re-verify before building any streaming provider.**
+
+### Spotify
+- The **Web Playback SDK** (in-app playback) requires Premium and *"must not be
+  used in commercial projects without Spotify's prior written approval"*. It
+  also needs Widevine DRM, which rules out Tauri's system webviews.
+- **Development-mode apps** are limited to 5 allow-listed users, and the app
+  owner must have Premium.
+- **Extended quota**, needed to have more than 5 users, has been limited since
+  2025-05-15 to registered organisations with at least 250k MAU.
+- Spotify's consumer terms are for personal, non-commercial listening. A
+  jukebox in a bar or venue is not covered.
+
+**Compliant design:** a *controller*, not a player. Use the Web API to browse
+the user's playlists and library and to control playback on a Spotify Connect
+device. That device is usually the official Spotify app on the same PC, but
+can be a speaker. Our UI shows artwork and queue state, while Spotify does the
+audio. Because of the 5-user limit, the open-source build uses **bring your
+own client ID**: each user registers their own Spotify developer app (PKCE, no
+secret), as other open-source Spotify clients do.
+
+### Tidal
+- The official Player SDK is the only permitted playback route for third
+  parties, and it currently allows **previews only**. Full-length playback for
+  third-party apps has no announced date.
+
+**Compliant design:** catalogue and playlist browsing, matching against the
+local library, and previews. Full playback is added when Tidal opens it.
+
+### Easier sources (no DRM, open APIs)
+Jellyfin, Navidrome/Subsonic, Plex and internet radio give real audio streams
+that go through our own engine, so they get gapless playback, volume
+normalisation and the visualiser. These are the best second-wave sources.
+
+Not shipped in the product: librespot and Tidal downloaders.
+
+## 4. Stack decision
+
+Since compliant in-app DRM playback of Spotify or Tidal isn't available to a
+product like this, we don't need an embedded Chromium with Widevine. That frees
+us to pick the best stack for **local-first, look and feel, gapless playback,
+macOS later, MSI plus auto-update**:
+
+| Layer | Choice | Why |
+|---|---|---|
+| Shell | **Tauri 2** | Small installers; the bundler produces **MSI** (WiX) and NSIS; the updater plugin auto-updates MSI; macOS from the same code. Team already knows it (Mixem, BeatDis). |
+| UI | **React + TypeScript + Vite** | Rich animated UI. The same components can serve the LAN web remote. |
+| Audio engine | **Rust: symphonia (decode) + cpal (output)** | Sample-accurate gapless playback (decoder-level gapless trim plus a pre-roll of the next track into the same output stream), WASAPI/CoreAudio, MPL-2.0/Apache licences fine for open source. |
+| Video | WebView `<video>` (MP4/H.264/HEVC/AV1) | Covers most music videos. MKV and odd codecs come later (ffmpeg remux or a libmpv sidecar). |
+| Tags | **lofty** | Reads FLAC/MP3/M4A/OGG/Opus/WAV tags, artwork, and USLT/LYRICS frames (embedded lyrics). Team already knows it (Mixem). |
+| Library DB | **SQLite (rusqlite) + FTS5** | Instant search over thousands of tracks. Single file in app data. |
+| Artwork | Extracted, resized thumbnails (WebP) cached on disk and served through a Tauri custom protocol | Fast album grids without passing blobs over IPC. |
+| Remote API | **axum** HTTP + WebSocket inside the core | One API for the LAN web remote, future mobile apps, Home Assistant and Music Assistant. |
+
+### Licensing notes
+Tauri, symphonia, cpal, lofty, rusqlite and axum are MIT, Apache or MPL, so
+the project can use any OSI licence. If a libmpv sidecar is added later, it
+must be an LGPL build.
+
+## 5. Component view
+
+```
+┌──────────────────────── Tauri app ─────────────────────────┐
+│  React UI (WebView2 / WKWebView)                           │
+│   Browse · Albums · Artists · Genres · Search · Queue      │
+│   Now Playing (full-screen, lyrics) · Party/Kiosk mode     │
+│        │ invoke() / events             ▲ asset:// artwork  │
+│  ──────┼───────────────────────────────┼────────────────── │
+│  Rust core                                                  │
+│   ├─ library   scanner (local + UNC), watcher/poller,       │
+│   │            lofty tags, SQLite+FTS5, art cache           │
+│   ├─ player    queue, gapless engine (symphonia→cpal),      │
+│   │            volume, (later) ReplayGain/crossfade         │
+│   ├─ sources   trait Source { browse, search, resolve }     │
+│   │            local ✓ · jellyfin/subsonic · spotify-ctl …  │
+│   ├─ metadata  MusicBrainz + Cover Art Archive (missing     │
+│   │            tags only, 1 req/s, cached)                  │
+│   └─ remote    axum REST + WS: state, queue, search          │
+└──────────────────────────────┬──────────────────────────────┘
+                               │ LAN
+           phones (web remote, QR code) · Home Assistant · MA
+```
+
+### Key interfaces (sketch)
+- `Source`: `id`, `capabilities` (`playback` | `control-only` | `preview`),
+  `search()`, `browse()`, `resolve(track) -> PlaybackTarget`.
+- `PlaybackTarget`: `LocalStream(path/url)` goes to our engine,
+  `ExternalControl(provider, uri)` goes to a provider controller (Spotify
+  Connect), and `Video(url)` goes to the UI video surface. The queue can mix
+  all three. Gapless playback applies between consecutive local streams.
+
+## 6. Party mode
+
+As built:
+- `party.rs` holds the party state and the host PIN (hashed, with a 60 s
+  lockout after 5 wrong tries). Host-only Tauri commands call
+  `require_host()`, so the lock is enforced in Rust as well as hidden in the UI.
+  The PIN unlocks host controls for 2 minutes.
+- `remote.rs` runs an axum server on 0.0.0.0:47800 (up to :47809), started
+  when a party starts or the app restarts mid-party. It serves
+  `src-tauri/remote/index.html` (vanilla JS, embedded) and a guest-only API:
+  `/api/state`, `/api/search`, `POST /api/queue` and `/art/<hash>`.
+- Queue items record the guest (per-device id) and name. Guests have a
+  per-phone limit, and duplicates are refused. The touchscreen in guest mode
+  can add one song at a time to the end of the queue.
+
+Original plan:
+
+- **Host vs guest:** guests can search and queue; the host (with a PIN) can
+  skip, reorder, delete and change settings.
+- **Kiosk:** full-screen with no window chrome. It returns to Now Playing after
+  N seconds idle.
+- **Phone queueing:** a QR code on screen opens the LAN web remote. Limits per
+  guest and voting come later.
+- **Auto-DJ:** when the queue runs dry, pick from the same genre or artist
+  neighbourhood and avoid recent repeats.
+
+## 7. Phasing
+
+1. **Look and feel shell**: layout, design system, Browse, Albums, Now Playing
+   and Queue. *(done)*
+2. **Local library**: folder and UNC sources, scanner, SQLite, art cache,
+   search. *(done; search runs in memory, FTS5 when libraries outgrow it)*
+3. **Audio engine**: gapless symphonia+cpal, volume, queue. *(done; media keys
+   still to do)*
+4. **Party mode**: kiosk, host PIN, LAN web remote with QR code. *(done;
+   see §6)*
+5. **Metadata lookup**: MusicBrainz and Cover Art Archive for missing tags.
+6. **Videos**: local music videos in the queue.
+7. **Packaging**: MSI, updater, code signing (Azure Trusted Signing).
+8. **Sources wave 2**: Jellyfin/Subsonic and radio, then Spotify (controller, bring your own client ID) and Tidal (previews).
+9. **Integrations**: Home Assistant and Music Assistant; macOS build (PKG).
+
+## 8. Audio engine notes (as built)
+
+- A decoder thread runs symphonia (`enable_gapless` trims encoder delay and
+  padding), then a rubato FFT resampler that stays continuous across tracks
+  of the same rate, then an rtrb ring buffer (about 1 s). The cpal callback
+  drains it.
+- The callback counts frames actually played. The decoder records a
+  *boundary* (output frame where each track starts), and the UI's current
+  track and position come from those boundaries, not from the decoder.
+- At end of stream the decoder asks the queue owner (`player.rs`) for the
+  next track. Rust owns the queue, so the LAN remote and Home Assistant will
+  use the same queue.
+- Skip, seek and play-now flush the ring buffer. Tracks that were decoded
+  ahead but never heard go back to the front of the queue.
+- Tests (`cargo test`, fixtures from `scripts/make-fixtures.sh`) check that
+  FLAC and MP3 split at a sample boundary play back sample-exact, and that the
+  resampled join is continuous. `cargo test live_device -- --ignored` runs the
+  real device silently.
+
+## 9. Open questions
+- Does a "product" include venue use? If so, streaming services are out for
+  venues, and only local or properly licensed music can be played there.
+- Code-signing identity and update hosting (GitHub Releases?).
+- Product name (JukeBox is a placeholder).
