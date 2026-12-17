@@ -51,7 +51,11 @@ pub fn run() {
             });
         })
         .register_asynchronous_uri_scheme_protocol("media", |ctx, request, responder| {
-            let lib = ctx.app_handle().state::<Arc<library::Library>>().inner().clone();
+            let lib = ctx
+                .app_handle()
+                .state::<Arc<library::Library>>()
+                .inner()
+                .clone();
             std::thread::spawn(move || responder.respond(mediasrv::serve(&lib.db, &request)));
         })
         .setup(|app| {

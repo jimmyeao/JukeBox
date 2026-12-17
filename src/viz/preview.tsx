@@ -2,6 +2,7 @@
 // synthetic 124 BPM song with 16-bar sections, no Tauri needed. Not in the app build.
 //   ?preset=<id>   hold one look      ?pal=0..4   colours      ?cover=<url>
 //   ?loud=1        every band near full (worst case for brightness)
+//   ?webgl=1       the WebGL2 backend, as on PCs without WebGPU
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import Visualiser from "./Visualiser";
@@ -84,6 +85,7 @@ function Preview() {
           analysis={analysis}
           clock={clock}
           pin={pin}
+          forceWebGL={!!params.get("webgl")}
           onPreset={setNow}
           onFail={() => console.error("[viz-preview] renderer failed")}
         />

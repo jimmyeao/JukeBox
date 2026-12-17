@@ -27,7 +27,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 /// Bump when the algorithm changes, so cached results are redone.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 const TARGET_RATE: u32 = 11025;
 const N: usize = 1024;
@@ -224,31 +224,50 @@ fn normalise_onsets(flux: &[f32], fps: f32) -> Vec<f32> {
             (flux[i] - mean as f32).max(0.0)
         })
         .collect();
-    let sd = (o.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt().max(1e-6);
+    let sd = (o.iter().map(|x| x * x).sum::<f32>() / n as f32)
+        .sqrt()
+        .max(1e-6);
     o.iter_mut().for_each(|x| *x /= sd);
     o
 }
 
+/// Mean product of the signal with itself `lag` frames later.
+fn autocorr(o: &[f32], lag: usize) -> f32 {
+    if lag == 0 || lag >= o.len() {
+        return 0.0;
+    }
+    (0..o.len() - lag).map(|t| o[t] * o[t + lag]).sum::<f32>() / (o.len() - lag) as f32
+}
+
 /// Beat period in frames (fractional) and a confidence score.
+///
+/// Busy hi-hats make every multiple of a sixteenth note repeat, including
+/// three-sixteenth periods (a 4:3 tempo error). So each candidate is scored
+/// with its harmonics: a true beat also repeats at half and twice its length.
 fn tempo(o: &[f32], fps: f32) -> (f32, f32) {
     let n = o.len();
     let min_lag = (60.0 * fps / 200.0).floor() as usize;
-    let max_lag = ((60.0 * fps / 60.0).ceil() as usize).min(n / 2);
-    let ac: Vec<f32> = (0..=max_lag)
-        .map(|lag| {
-            if lag < min_lag {
-                return 0.0;
-            }
-            let s: f32 = (0..n - lag).map(|t| o[t] * o[t + lag]).sum();
-            s / (n - lag) as f32
-        })
-        .collect();
+    let max_lag = ((60.0 * fps / 60.0).ceil() as usize).min(n / 4);
+    let ac: Vec<f32> = (0..=max_lag * 2).map(|lag| autocorr(o, lag)).collect();
+    let half = |l: usize| {
+        // ac at l/2, interpolated for odd lags.
+        if l % 2 == 0 {
+            ac[l / 2]
+        } else {
+            0.5 * (ac[l / 2] + ac[l / 2 + 1])
+        }
+    };
     let weight = |lag: f32| {
         let bpm = 60.0 * fps / lag;
         (-0.5 * ((bpm / 120.0).log2() / 1.0).powi(2)).exp()
     };
     let scored: Vec<f32> = (0..=max_lag)
-        .map(|l| if l < min_lag { 0.0 } else { ac[l] * weight(l as f32) })
+        .map(|l| {
+            if l < min_lag {
+                return 0.0;
+            }
+            (ac[l] + 0.5 * (ac[2 * l] + half(l))) * weight(l as f32)
+        })
         .collect();
     let best = (min_lag..=max_lag)
         .max_by(|&a, &b| scored[a].total_cmp(&scored[b]))
@@ -309,7 +328,9 @@ fn track_beats(o: &[f32], period: f32) -> Vec<usize> {
         }
     }
     let tail = n.saturating_sub(period.ceil() as usize);
-    let mut t = (tail..n).max_by(|&a, &b| score[a].total_cmp(&score[b])).unwrap_or(0);
+    let mut t = (tail..n)
+        .max_by(|&a, &b| score[a].total_cmp(&score[b]))
+        .unwrap_or(0);
     let mut beats = vec![t];
     while back[t] != usize::MAX {
         t = back[t];
@@ -322,7 +343,9 @@ fn track_beats(o: &[f32], period: f32) -> Vec<usize> {
 fn zscore(v: &mut [f32]) {
     let n = v.len().max(1) as f32;
     let m = v.iter().sum::<f32>() / n;
-    let sd = (v.iter().map(|x| (x - m).powi(2)).sum::<f32>() / n).sqrt().max(1e-6);
+    let sd = (v.iter().map(|x| (x - m).powi(2)).sum::<f32>() / n)
+        .sqrt()
+        .max(1e-6);
     v.iter_mut().for_each(|x| *x = (*x - m) / sd);
 }
 
@@ -361,7 +384,12 @@ fn pick_downbeats(beats: &[usize], low: &[f32], bands: &[[f32; BANDS]]) -> Vec<u
             }
             let before = mean_bands(bands, beats[i - 1], beats[i]);
             let after = mean_bands(bands, beats[i], beats[i + 1]);
-            before.iter().zip(&after).map(|(x, y)| (x - y).powi(2)).sum::<f32>().sqrt()
+            before
+                .iter()
+                .zip(&after)
+                .map(|(x, y)| (x - y).powi(2))
+                .sum::<f32>()
+                .sqrt()
         })
         .collect();
     zscore(&mut bass);
@@ -369,7 +397,10 @@ fn pick_downbeats(beats: &[usize], low: &[f32], bands: &[[f32; BANDS]]) -> Vec<u
     let phase = (0..4)
         .max_by(|&a, &b| {
             let s = |k: usize| {
-                let v: Vec<f32> = (k..beats.len()).step_by(4).map(|i| bass[i] + change[i]).collect();
+                let v: Vec<f32> = (k..beats.len())
+                    .step_by(4)
+                    .map(|i| bass[i] + change[i])
+                    .collect();
                 v.iter().sum::<f32>() / v.len().max(1) as f32
             };
             s(a).total_cmp(&s(b))
@@ -394,11 +425,21 @@ fn find_sections(downbeats: &[usize], frames: usize, f: &Features) -> Vec<Sectio
         .iter()
         .enumerate()
         .map(|(j, &a)| {
-            let z = downbeats.get(j + 1).cloned().unwrap_or(a + bar_len).min(frames);
+            let z = downbeats
+                .get(j + 1)
+                .cloned()
+                .unwrap_or(a + bar_len)
+                .min(frames);
             let mut v = mean_bands(&f.bands, a, z).to_vec();
             let span = a.min(frames)..z.max(a.min(frames));
             let len = span.len().max(1) as f32;
-            v.push(f.rms[span.clone()].iter().map(|r| 20.0 * r.max(1e-5).log10()).sum::<f32>() / len);
+            v.push(
+                f.rms[span.clone()]
+                    .iter()
+                    .map(|r| 20.0 * r.max(1e-5).log10())
+                    .sum::<f32>()
+                    / len,
+            );
             v.push(f.flux[span].iter().sum::<f32>() / len);
             v
         })
@@ -411,7 +452,11 @@ fn find_sections(downbeats: &[usize], frames: usize, f: &Features) -> Vec<Sectio
         }
     }
     let sim = |i: usize, j: usize| {
-        let d2: f32 = feats[i].iter().zip(&feats[j]).map(|(a, b)| (a - b).powi(2)).sum();
+        let d2: f32 = feats[i]
+            .iter()
+            .zip(&feats[j])
+            .map(|(a, b)| (a - b).powi(2))
+            .sum();
         (-d2 / dims as f32).exp()
     };
     let sig = KERNEL as f32 / 2.0;
@@ -427,7 +472,9 @@ fn find_sections(downbeats: &[usize], frames: usize, f: &Features) -> Vec<Sectio
                     if x < 0 || y < 0 || x >= nb as isize || y >= nb as isize {
                         continue;
                     }
-                    let w = (-((a as f32 + 0.5).powi(2) + (b as f32 + 0.5).powi(2)) / (2.0 * sig * sig)).exp();
+                    let w = (-((a as f32 + 0.5).powi(2) + (b as f32 + 0.5).powi(2))
+                        / (2.0 * sig * sig))
+                        .exp();
                     let sign = if (a < 0) == (b < 0) { 1.0 } else { -1.0 };
                     s += sign * w * sim(x as usize, y as usize);
                     wsum += w;
@@ -459,7 +506,12 @@ fn find_sections(downbeats: &[usize], frames: usize, f: &Features) -> Vec<Sectio
     // evidence there is nearly as strong.
     let grid = (0..8)
         .max_by(|&a, &b| {
-            let s = |o: usize| kept.iter().filter(|&&k| k % 8 == o).map(|&k| novelty[k]).sum::<f32>();
+            let s = |o: usize| {
+                kept.iter()
+                    .filter(|&&k| k % 8 == o)
+                    .map(|&k| novelty[k])
+                    .sum::<f32>()
+            };
             s(a).total_cmp(&s(b))
         })
         .unwrap_or(0);
@@ -484,9 +536,14 @@ fn find_sections(downbeats: &[usize], frames: usize, f: &Features) -> Vec<Sectio
         .iter()
         .enumerate()
         .map(|(j, &a)| {
-            let z = downbeats.get(j + 1).cloned().unwrap_or(a + bar_len).min(frames);
+            let z = downbeats
+                .get(j + 1)
+                .cloned()
+                .unwrap_or(a + bar_len)
+                .min(frames);
             let span = a.min(frames)..z.max(a.min(frames));
-            let ms = f.rms[span.clone()].iter().map(|r| r * r).sum::<f32>() / span.len().max(1) as f32;
+            let ms =
+                f.rms[span.clone()].iter().map(|r| r * r).sum::<f32>() / span.len().max(1) as f32;
             10.0 * ms.max(1e-10).log10()
         })
         .collect();
@@ -585,7 +642,9 @@ mod tests {
                 let ph = t - b * beat;
                 let i = b as usize;
                 let bar = i / 4;
-                let kick = (-ph * 30.0).exp() * (tau * 55.0 * ph).sin() * if i % 4 == 0 { 1.0 } else { 0.6 };
+                let kick = (-ph * 30.0).exp()
+                    * (tau * 55.0 * ph).sin()
+                    * if i % 4 == 0 { 1.0 } else { 0.6 };
                 let f = [220.0, 293.7, 246.9, 329.6][bar % 4];
                 let mut x = 0.6 * kick + 0.12 * (tau * f * t).sin();
                 if bar >= change {
@@ -614,37 +673,85 @@ mod tests {
         };
         let mut errs: Vec<f32> = a.beats.iter().map(|&t| off(t, beat)).collect();
         errs.sort_by(f32::total_cmp);
-        assert!(errs[errs.len() / 2] < 0.03, "median beat error {}", errs[errs.len() / 2]);
-        assert!(a.beats.len() >= bars * 4 - 8, "only {} beats", a.beats.len());
+        assert!(
+            errs[errs.len() / 2] < 0.03,
+            "median beat error {}",
+            errs[errs.len() / 2]
+        );
+        assert!(
+            a.beats.len() >= bars * 4 - 8,
+            "only {} beats",
+            a.beats.len()
+        );
 
         let on_bar = a.downbeats.iter().filter(|&&t| off(t, bar) < 0.05).count();
-        let bad: Vec<(f32, f32)> = a.downbeats.iter().map(|&t| (t, t / bar)).filter(|&(t, _)| off(t, bar) >= 0.05).collect();
-        assert!(on_bar * 10 >= a.downbeats.len() * 8, "{} of {} on the bar; off: {:?}", on_bar, a.downbeats.len(), bad);
+        let bad: Vec<(f32, f32)> = a
+            .downbeats
+            .iter()
+            .map(|&t| (t, t / bar))
+            .filter(|&(t, _)| off(t, bar) >= 0.05)
+            .collect();
+        assert!(
+            on_bar * 10 >= a.downbeats.len() * 8,
+            "{} of {} on the bar; off: {:?}",
+            on_bar,
+            a.downbeats.len(),
+            bad
+        );
 
         let drop = change as f32 * bar;
         assert!(
-            a.sections.iter().any(|s| (s.start - drop).abs() < bar * 1.01),
+            a.sections
+                .iter()
+                .any(|s| (s.start - drop).abs() < bar * 1.01),
             "sections {:?}",
             a.sections
         );
-        let after = a.sections.iter().rev().find(|s| s.start <= drop + bar).unwrap();
-        assert!(after.energy > 0.7, "the drop should be the loud part: {:?}", a.sections);
+        let after = a
+            .sections
+            .iter()
+            .rev()
+            .find(|s| s.start <= drop + bar)
+            .unwrap();
+        assert!(
+            after.energy > 0.7,
+            "the drop should be the loud part: {:?}",
+            a.sections
+        );
     }
 
     /// Prints the analysis of real files: JB_ANALYSE="a.mp3|b.flac" cargo test --release analyses_files -- --ignored --nocapture
     #[test]
     #[ignore = "set JB_ANALYSE to one or more paths separated by |"]
     fn analyses_files() {
-        for p in std::env::var("JB_ANALYSE").unwrap_or_default().split('|').filter(|p| !p.is_empty()) {
+        for p in std::env::var("JB_ANALYSE")
+            .unwrap_or_default()
+            .split('|')
+            .filter(|p| !p.is_empty())
+        {
             let t0 = std::time::Instant::now();
             let a = analyse_file(Path::new(p)).unwrap();
             println!(
                 "\n{p}\n  {:.1} BPM (confidence {:.1}), {} beats, {} bars, in {:?}",
-                a.bpm, a.confidence, a.beats.len(), a.downbeats.len(), t0.elapsed()
+                a.bpm,
+                a.confidence,
+                a.beats.len(),
+                a.downbeats.len(),
+                t0.elapsed()
             );
             for s in &a.sections {
-                let bar = a.downbeats.iter().position(|&d| (d - s.start).abs() < 0.01).unwrap_or(0);
-                println!("  {:>2}:{:05.2}  bar {:>3}  energy {:.2}", (s.start / 60.0) as u32, s.start % 60.0, bar, s.energy);
+                let bar = a
+                    .downbeats
+                    .iter()
+                    .position(|&d| (d - s.start).abs() < 0.01)
+                    .unwrap_or(0);
+                println!(
+                    "  {:>2}:{:05.2}  bar {:>3}  energy {:.2}",
+                    (s.start / 60.0) as u32,
+                    s.start % 60.0,
+                    bar,
+                    s.energy
+                );
             }
         }
     }

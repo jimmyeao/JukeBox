@@ -725,7 +725,9 @@ mod tests {
 
     #[test]
     fn music_video_sound_plays() {
-        let Some(out) = render(&["video.mp4"], 44100) else { return };
+        let Some(out) = render(&["video.mp4"], 44100) else {
+            return;
+        };
         // render() returns one channel. 4 s of 44.1 kHz from the MP4's AAC track
         // (AAC's encoder delay and padding allow a little slack).
         let frames = out.len();

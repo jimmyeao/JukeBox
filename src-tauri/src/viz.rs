@@ -2,7 +2,7 @@
 //! being heard), runs an FFT about 60 times a second and sends the levels to
 //! the UI as `viz://frame`. Runs only while the visualiser is showing.
 
-use rustfft::{num_complex::Complex, FftPlanner};
+use rustfft::{FftPlanner, num_complex::Complex};
 use serde::Serialize;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -32,7 +32,10 @@ struct Norm {
 }
 impl Norm {
     fn new() -> Self {
-        Self { peak: 1e-4, smooth: 0.0 }
+        Self {
+            peak: 1e-4,
+            smooth: 0.0,
+        }
     }
     /// `attack`/`release`: how fast the output rises and falls (0..1 per frame).
     fn step(&mut self, x: f32, attack: f32, release: f32) -> f32 {
@@ -117,11 +120,18 @@ impl Analyser {
             *c = Complex::new(self.hist[i] * self.window[i], 0.0);
         }
         self.fft.process(&mut self.buf);
-        let mag: Vec<f32> = self.buf[..N / 2].iter().map(|c| c.norm() / N as f32).collect();
+        let mag: Vec<f32> = self.buf[..N / 2]
+            .iter()
+            .map(|c| c.norm() / N as f32)
+            .collect();
         let hz = |f: f32| ((f / self.rate * N as f32) as usize).clamp(1, N / 2 - 1);
         let sum = |a: f32, b: f32| -> f32 {
             let (i, j) = (hz(a), hz(b));
-            mag[i..j.max(i + 1)].iter().map(|m| m * m).sum::<f32>().sqrt()
+            mag[i..j.max(i + 1)]
+                .iter()
+                .map(|m| m * m)
+                .sum::<f32>()
+                .sqrt()
         };
         let (b_raw, m_raw, h_raw) = (sum(30.0, 150.0), sum(150.0, 2000.0), sum(2000.0, 12000.0));
         let e_raw = (b_raw * b_raw + m_raw * m_raw + h_raw * h_raw).sqrt();
@@ -210,7 +220,13 @@ mod tests {
         }
         assert!(f.bass > 0.8, "bass {}", f.bass);
         // The loudest of the 32 bands is one of the low ones.
-        let top = f.bands.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+        let top = f
+            .bands
+            .iter()
+            .enumerate()
+            .max_by(|x, y| x.1.total_cmp(y.1))
+            .unwrap()
+            .0;
         assert!(top < 6, "loudest band {top}");
     }
 

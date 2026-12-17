@@ -279,7 +279,10 @@ pub async fn update_check(app: AppHandle, party: Pa<'_>) -> Result<(), String> {
 pub async fn update_install(app: AppHandle, party: Pa<'_>) -> Result<(), String> {
     party.require_host()?;
     if party.active() {
-        return Err("End the party before updating: installing restarts JukeBox and stops the music.".into());
+        return Err(
+            "End the party before updating: installing restarts JukeBox and stops the music."
+                .into(),
+        );
     }
     crate::updates::install(&app).await
 }

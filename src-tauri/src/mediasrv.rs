@@ -10,7 +10,12 @@ use tauri::http::{Request, Response, StatusCode};
 const MAX_CHUNK: u64 = 4 * 1024 * 1024;
 
 fn mime(path: &str) -> &'static str {
-    match path.rsplit('.').next().map(|e| e.to_ascii_lowercase()).as_deref() {
+    match path
+        .rsplit('.')
+        .next()
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
         Some("mp4" | "m4v") => "video/mp4",
         Some("webm") => "video/webm",
         Some("mov") => "video/quicktime",
@@ -29,7 +34,11 @@ fn parse_range(h: &str, len: u64) -> Option<(u64, u64)> {
         (len.saturating_sub(n), len.checked_sub(1)?)
     } else {
         let s: u64 = a.parse().ok()?;
-        let e = if b.is_empty() { len.checked_sub(1)? } else { b.parse::<u64>().ok()?.min(len.checked_sub(1)?) };
+        let e = if b.is_empty() {
+            len.checked_sub(1)?
+        } else {
+            b.parse::<u64>().ok()?.min(len.checked_sub(1)?)
+        };
         (s, e)
     };
     (start <= end && start < len).then_some((start, end))
@@ -62,7 +71,10 @@ pub fn serve(db: &Db, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         None => (0, len.saturating_sub(1).min(MAX_CHUNK - 1), len > MAX_CHUNK),
     };
     let mut buf = vec![0u8; (end + 1 - start) as usize];
-    if f.seek(SeekFrom::Start(start)).and_then(|_| f.read_exact(&mut buf)).is_err() {
+    if f.seek(SeekFrom::Start(start))
+        .and_then(|_| f.read_exact(&mut buf))
+        .is_err()
+    {
         return fail(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let mut r = Response::builder()

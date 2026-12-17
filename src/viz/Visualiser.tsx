@@ -62,6 +62,8 @@ export type VisualiserProps = {
   analysis?: Analysis | null;
   /** Dev preview: hold one look. */
   pin?: string;
+  /** Dev preview: use the WebGL2 backend, as PCs without WebGPU do. */
+  forceWebGL?: boolean;
 };
 
 /**
@@ -83,7 +85,11 @@ export default function Visualiser(props: VisualiserProps) {
     const el = box.current!;
     let dead = false;
     let ro: ResizeObserver | null = null;
-    const renderer = new THREE.WebGPURenderer({ antialias: false, powerPreference: "high-performance" });
+    const renderer = new THREE.WebGPURenderer({
+      antialias: false,
+      powerPreference: "high-performance",
+      forceWebGL: !!pr.current.forceWebGL,
+    });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     // Bright areas roll off smoothly instead of clipping to white.
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
