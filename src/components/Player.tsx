@@ -1,9 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronDown, MicVocal, Lock, LockOpen, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from "lucide-react";
-import { api, fmt } from "../lib/api";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { ChevronDown, MicVocal, RefreshCw, Sparkles, Lock, LockOpen, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from "lucide-react";
+import { api, artUrl, fmt } from "../lib/api";
 import { useLibrary } from "../state/library";
 import { usePlayer } from "../state/player";
-import { Cover } from "./Cover";
+import { albumColors, Cover } from "./Cover";
+import { useToast } from "./Toast";
+import { useLocked } from "../state/party";
+import { useIdle, VideoStage } from "../viz/VideoStage";
+import { SCENE_IDS } from "../viz/sceneList";
+
+// three.js loads only when visuals are first shown.
+const Visualiser = lazy(() => import("../viz/Visualiser"));
 import { useParty } from "../state/party";
 import { PartyQr } from "./Party";
 import { FitText } from "./FitText";
@@ -288,6 +295,31 @@ export function NowPlaying() {
   }, [lyrics, s.position]);
   const lyricsOn = !!lyrics && showLyrics;
 
+  // Stage: a music video's picture, or visuals for songs without one.
+  const locked = useLocked();
+  const toast = useToast();
+  const [visualsOn, setVisualsOn] = useState(() => {
+    const v = localStorage.getItem("jb-visuals");
+    return v ? v === "on" : !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  });
+  const toggleVisuals = () =>
+    setVisualsOn((v) => {
+      localStorage.setItem("jb-visuals", v ? "off" : "on");
+      return !v;
+    });
+  const [videoFailed, setVideoFailed] = useState<number | null>(null);
+  const [vizFailed, setVizFailed] = useState(false);
+  const [sceneShift, setSceneShift] = useState(0);
+  const mode: "video" | "visuals" | "classic" = !current
+    ? "classic"
+    : current.isVideo && videoFailed !== current.id
+      ? "video"
+      : visualsOn && !vizFailed
+        ? "visuals"
+        : "classic";
+  const idle = useIdle(4000, nowPlayingOpen && mode !== "classic");
+  const sceneId = SCENE_IDS[((current?.id ?? 0) + sceneShift) % SCENE_IDS.length];
+
   useEffect(() => {
     activeRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [active]);
@@ -302,11 +334,24 @@ export function NowPlaying() {
   if (!nowPlayingOpen) return null;
   const al = current ? album(current.albumId) : undefined;
   const next = queue[0]?.track;
-  return (
-    <div className="now-playing" role="dialog" aria-label="Now Playing">
-      <button className="icon-btn np-close" aria-label="Close Now Playing" onClick={() => setNowPlaying(false)}>
-        <ChevronDown size={32} />
-      </button>
+
+  const tools = (
+    <div className="np-tools">
+      {mode === "visuals" && !locked && (
+        <button className="lyrics-btn" onClick={() => setSceneShift((n) => n + 1)} title="Show a different scene">
+          <RefreshCw size={20} /> Next scene
+        </button>
+      )}
+      {current && !current.isVideo && !locked && (
+        <button
+          className={`lyrics-btn${visualsOn ? " on" : ""}`}
+          aria-pressed={visualsOn}
+          onClick={toggleVisuals}
+          title={visualsOn ? "Show the album cover instead" : "Show visuals"}
+        >
+          <Sparkles size={20} /> Visuals
+        </button>
+      )}
       {lyrics && (
         <button
           className={`lyrics-btn${showLyrics ? " on" : ""}`}
@@ -314,9 +359,85 @@ export function NowPlaying() {
           onClick={toggleLyrics}
           title={showLyrics ? "Hide lyrics" : "Show lyrics"}
         >
-          <MicVocal size={22} /> Lyrics
+          <MicVocal size={20} /> Lyrics
         </button>
       )}
+    </div>
+  );
+
+  if (mode !== "classic" && current) {
+    // Full-screen picture with controls that fade out after a few seconds.
+    const line = lyrics?.synced && showLyrics && active >= 0 ? lyrics.lines[active].text : "";
+    return (
+      <div className={`now-playing stage${idle ? " idle" : ""}`} role="dialog" aria-label="Now Playing">
+        <div className="stage-layer">
+          {mode === "video" ? (
+            <VideoStage
+              trackId={current.id}
+              onFail={() => {
+                setVideoFailed(current.id);
+                toast("This video's picture can't be shown, so JukeBox is playing its sound only.");
+              }}
+            />
+          ) : (
+            <Suspense fallback={null}>
+              <Visualiser
+                sceneId={sceneId}
+                colors={albumColors(al)}
+                coverUrl={al?.art ? artUrl(al.art) : undefined}
+                onFail={() => {
+                  setVizFailed(true);
+                  toast("Visuals aren't available on this graphics card, so JukeBox shows the album cover.");
+                }}
+              />
+            </Suspense>
+          )}
+        </div>
+        {line && (
+          <p className="stage-lyric" key={active}>
+            {line}
+          </p>
+        )}
+        <div className="stage-ui">
+          <div className="stage-top">
+            <button className="icon-btn np-close" aria-label="Close Now Playing" onClick={() => setNowPlaying(false)}>
+              <ChevronDown size={32} />
+            </button>
+            {tools}
+          </div>
+          <div className="stage-bottom">
+            <div className="stage-info">
+              <div className="stage-thumb">
+                <Cover album={al} radius={12} />
+              </div>
+              <div className="stage-text">
+                <FitText as="h2" className="stage-title" text={current.title} min={20} max={40} lines={1} />
+                <p className="np-artist">
+                  {current.artist}
+                  {al && <span className="muted">, {al.title}</span>}
+                </p>
+              </div>
+            </div>
+            <Seek />
+            <div className="stage-controls">
+              <Transport big />
+              <Volume />
+            </div>
+          </div>
+        </div>
+        <div className="np-qr">
+          <PartyQr size={150} />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="now-playing" role="dialog" aria-label="Now Playing">
+      <button className="icon-btn np-close" aria-label="Close Now Playing" onClick={() => setNowPlaying(false)}>
+        <ChevronDown size={32} />
+      </button>
+      {tools}
       <div className={`np-body${lyricsOn ? "" : " no-lyrics"}`}>
         <div className="np-left">
           <div className="np-art">

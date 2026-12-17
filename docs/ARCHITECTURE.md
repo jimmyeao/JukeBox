@@ -201,6 +201,27 @@ Original plan:
 - **Not done:** Authenticode code signing (SmartScreen warns on first install; needs a certificate decision), macOS
   `.pkg` and notarisation.
 
+## 8c. Music videos and visuals (as built)
+
+- **Videos:** the engine plays a video's sound like any song, so gapless playback, volume and the queue still apply.
+  Now Playing shows the picture in a muted `<video>` served by `media://localhost/<track id>` (`mediasrv.rs`: byte
+  ranges, library files only). `VideoStage` keeps it in step with the engine: drift under 0.35 s is corrected by
+  adjusting the playback rate (±5%); larger drift jumps. If WebView2 can't decode the container or codec, it falls
+  back to visuals or the cover, with a toast.
+- **Visuals:** shown for songs without video, toggled with the Visuals button (saved per device; off by default
+  under reduced motion). The scenes are original three.js/WebGL work: tunnel, galaxy, skyline and cover
+  kaleidoscope, coloured by the album. Each song gets one (track id + offset); "Next scene" cycles. three.js is
+  lazy-loaded (about 140 KB gzipped).
+- **Audio analysis:** `viz.rs` taps the engine's output (exactly what's heard). A lock-free ring is filled only
+  while visuals are on. A 2048-point FFT runs at about 60 Hz and emits `viz://frame`: bass, mid, high and energy,
+  each normalised to its recent peak, plus a kick pulse and 32 log bands.
+- **Cinema mode:** in video and visuals modes, the controls fade out after 4 s without input. Timed lyrics show as
+  a large subtitle.
+- **Dev:** `/viz-preview.html` runs every scene on synthetic music in a browser (`src/viz/preview.tsx`, not in the
+  app build).
+- **Flashing:** scenes avoid full-screen brightness flashes on kicks (WCAG 2.3.1). Kicks change scale and position,
+  not the brightness of the whole screen.
+
 ## 9. Open questions
 - Does a "product" include venue use? If so, streaming services are out for
   venues, and only local or properly licensed music can be played there.

@@ -91,6 +91,7 @@ export const api = {
   scanStatus: () => invoke<ScanStatus>("scan_status"),
   lyrics: (trackId: number) => invoke<string | null>("get_lyrics", { trackId }),
   lyricsOnline: () => invoke<boolean>("lyrics_online"),
+  vizEnable: (on: boolean) => invoke<void>("viz_enable", { on }),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<void>("update_check"),
   updateInstall: () => invoke<void>("update_install"),
