@@ -6,7 +6,7 @@ use crate::player::{Guest, Player, PlayerState};
 use crate::remote;
 use serde::Serialize;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 type Lib<'a> = State<'a, Arc<Library>>;
 type Pl<'a> = State<'a, Arc<Player>>;
@@ -67,9 +67,31 @@ pub fn scan_status(lib: Lib) -> ScanStatus {
 }
 
 #[tauri::command]
-pub async fn get_lyrics(lib: Lib<'_>, track_id: i64) -> Result<Option<String>, String> {
+pub async fn get_lyrics(app: AppHandle, lib: Lib<'_>, track_id: i64) -> Result<Option<String>, String> {
     let Some((path, _, _)) = lib.db.track_file(track_id).map_err(err)? else { return Ok(None) };
-    Ok(tauri::async_runtime::spawn_blocking(move || crate::library::lyrics(&path)).await.ok().flatten())
+    let online = lib.db.setting("lyrics_online").as_deref() == Some("1");
+    let info = lib.db.track_info(track_id);
+    let cache = app.path().app_data_dir().map_err(|e| e.to_string())?.join("lyrics");
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        let own = crate::library::lyrics(&path);
+        if own.as_deref().is_some_and(crate::lyrics_online::is_timed) || !online {
+            return own;
+        }
+        // No timed lyrics in the file: try LRCLIB, else fall back to the plain ones.
+        info.and_then(|t| crate::lyrics_online::timed_lyrics(&cache, &t)).or(own)
+    });
+    Ok(found.await.ok().flatten())
+}
+
+#[tauri::command]
+pub fn lyrics_online(lib: Lib<'_>) -> bool {
+    lib.db.setting("lyrics_online").as_deref() == Some("1")
+}
+#[tauri::command]
+pub fn set_lyrics_online(lib: Lib<'_>, party: Pa, on: bool) -> Result<(), String> {
+    party.require_host()?;
+    lib.db.set_setting("lyrics_online", if on { "1" } else { "0" });
+    Ok(())
 }
 
 #[tauri::command]

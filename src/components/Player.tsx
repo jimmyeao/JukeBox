@@ -263,9 +263,14 @@ export function NowPlaying() {
   const id = current?.id;
   useEffect(() => {
     setLyrics(null);
-    if (id == null || !current?.hasLyrics || INSTRUMENTAL.test(current.title)) return;
+    if (id == null || !current || INSTRUMENTAL.test(current.title)) return;
     let live = true;
-    api.lyrics(id).then((raw) => live && raw && setLyrics(parseLyrics(raw)));
+    // With online lyrics on, songs without their own lyrics may still get timed ones.
+    const want = current.hasLyrics ? Promise.resolve(true) : api.lyricsOnline();
+    want
+      .then((ok) => (ok ? api.lyrics(id) : null))
+      .then((raw) => live && raw && setLyrics(parseLyrics(raw)))
+      .catch(() => {});
     return () => {
       live = false;
     };
@@ -328,6 +333,11 @@ export function NowPlaying() {
         </div>
         {lyricsOn && (
           <div className={`lyrics${lyrics.synced ? "" : " plain"}`} aria-label="Lyrics">
+            {!lyrics.synced && (
+              <p className="lyrics-note">
+                These lyrics aren't timed to the song. Turn on timed lyrics in Music folders to look them up.
+              </p>
+            )}
             {lyrics.lines.map((l, i) =>
               l.text ? (
                 <p key={i} ref={i === active ? activeRef : undefined} className={i === active ? "on" : i < active ? "past" : ""}>

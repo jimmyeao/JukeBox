@@ -803,3 +803,4 @@ input[type="range"]::-webkit-slider-thumb {
 .hero-dot.on span { width: 20px; background: var(--text); }
 .hero-dot.on { width: 34px; }
 .hero-pause:focus-visible, .hero-dot:focus-visible { outline: 2px solid var(--text); outline-offset: -4px; border-radius: 999px; }
+.lyrics.plain .lyrics-note { font-family: var(--body); font-size: 14px; font-weight: 600; color: var(--muted); margin-bottom: 20px; letter-spacing: 0; }

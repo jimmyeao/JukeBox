@@ -78,6 +78,8 @@ export const api = {
   rescan: () => invoke<void>("rescan"),
   scanStatus: () => invoke<ScanStatus>("scan_status"),
   lyrics: (trackId: number) => invoke<string | null>("get_lyrics", { trackId }),
+  lyricsOnline: () => invoke<boolean>("lyrics_online"),
+  setLyricsOnline: (on: boolean) => invoke<void>("set_lyrics_online", { on }),
 
   state: () => invoke<PlayerState>("player_state"),
   play: (ids: number[]) => invoke<void>("player_play", { ids }),

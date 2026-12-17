@@ -333,7 +333,9 @@ function ScanBar() {
 function MissingDetails() {
   const run = useRun();
   const [s, setS] = useState<LookupStatus | null>(null);
+  const [timed, setTimed] = useState(false);
   useEffect(() => {
+    api.lyricsOnline().then(setTimed);
     api.lookup().then(setS);
     const u = on.lookup(setS);
     return () => {
@@ -361,6 +363,24 @@ function MissingDetails() {
         <span>
           <strong>Fill in missing genres and artwork online</strong>
           <span className="track-sub">Runs now and after every scan. It takes about a second per artist or album.</span>
+        </span>
+      </label>
+      <label className="toggle lookup-toggle">
+        <input
+          type="checkbox"
+          checked={timed}
+          onChange={(e) => {
+            const on = e.target.checked;
+            run(api.setLyricsOnline(on).then(() => setTimed(on)));
+          }}
+        />
+        <span className="toggle-ui" aria-hidden />
+        <span>
+          <strong>Find timed lyrics online</strong>
+          <span className="track-sub">
+            For songs without lyrics that follow the music, JukeBox asks LRCLIB, a free community lyrics database, as each
+            song plays. It sends the artist, title and length, and only uses lyrics made for the same version of the song.
+          </span>
         </span>
       </label>
       {s.running ? (

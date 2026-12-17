@@ -20,7 +20,7 @@ const MB: &str = "https://musicbrainz.org/ws/2";
 const CAA: &str = "https://coverartarchive.org";
 /// MusicBrainz wants an app name, version and a way to reach the project.
 /// Set `repository` in Cargo.toml once the project is public.
-fn user_agent() -> String {
+pub fn user_agent() -> String {
     let contact = match env!("CARGO_PKG_REPOSITORY") {
         "" => "open-source party music player",
         repo => repo,

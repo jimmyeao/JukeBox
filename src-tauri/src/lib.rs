@@ -3,6 +3,7 @@ mod commands;
 mod db;
 mod engine;
 mod library;
+mod lyrics_online;
 mod metadata;
 mod party;
 mod player;
@@ -105,6 +106,8 @@ pub fn run() {
             commands::player_seek,
             commands::player_volume,
             commands::player_auto_dj,
+            commands::lyrics_online,
+            commands::set_lyrics_online,
             commands::lookup_status,
             commands::lookup_enable,
             commands::lookup_run,
