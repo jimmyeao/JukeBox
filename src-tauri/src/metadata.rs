@@ -18,7 +18,28 @@ use tauri::{AppHandle, Emitter};
 
 const MB: &str = "https://musicbrainz.org/ws/2";
 const CAA: &str = "https://coverartarchive.org";
-const UA: &str = concat!("JukeBox/", env!("CARGO_PKG_VERSION"), " (open-source party music player)");
+/// MusicBrainz wants an app name, version and a way to reach the project.
+/// Set `repository` in Cargo.toml once the project is public.
+fn user_agent() -> String {
+    let contact = match env!("CARGO_PKG_REPOSITORY") {
+        "" => "open-source party music player",
+        repo => repo,
+    };
+    format!("JukeBox/{} ( {contact} )", env!("CARGO_PKG_VERSION"))
+}
+/// Pause when MusicBrainz keeps refusing, and how many pauses before giving up for this run.
+const BUSY_PAUSE_SECS: u64 = 120;
+const BUSY_PAUSES: u32 = 3;
+
+/// MusicBrainz is limiting requests (HTTP 503) even after backing off.
+#[derive(Debug)]
+struct Busy;
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("MusicBrainz is limiting requests")
+    }
+}
+impl std::error::Error for Busy {}
 /// Re-check misses after this many days (MusicBrainz keeps growing).
 const RECHECK_DAYS: i64 = 30;
 
@@ -97,13 +118,53 @@ impl Lookup {
             me.set(&app, |s| *s = LookupStatus { phase: "Getting ready".into(), ..Default::default() });
             if let Err(e) = me.run(&app) {
                 log::warn!("lookup stopped: {e:#}");
-                me.set(&app, |s| s.phase = format!("Stopped: {e}"));
+                let msg = if e.is::<Busy>() {
+                    "Stopped: MusicBrainz is limiting requests. What was found is saved; \
+                     the rest is tried again after the next scan, or press Look up again later."
+                        .to_string()
+                } else {
+                    format!("Stopped: {e}")
+                };
+                me.set(&app, |s| s.phase = msg);
             }
             let _ = me.db().normalise_genres(normalise_genre);
             me.running.store(false, Ordering::SeqCst);
             me.emit(&app);
             let _ = app.emit("library://changed", ());
         });
+    }
+
+    /// Sleep in small steps so turning the look-up off takes effect quickly.
+    /// Returns false if cancelled.
+    fn wait(&self, secs: u64) -> bool {
+        for _ in 0..secs * 4 {
+            if self.cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        true
+    }
+
+    /// Run one item's look-up; when MusicBrainz is busy, pause and retry it.
+    fn patiently<T>(&self, app: &AppHandle, mut f: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+        let mut pauses = 0;
+        loop {
+            match f() {
+                Err(e) if e.is::<Busy>() && pauses < BUSY_PAUSES => {
+                    pauses += 1;
+                    let phase = self.status.lock().unwrap().phase.clone();
+                    self.set(app, |s| {
+                        s.phase = format!("MusicBrainz is busy, so JukeBox is waiting {} minutes before carrying on", BUSY_PAUSE_SECS / 60)
+                    });
+                    if !self.wait(BUSY_PAUSE_SECS) {
+                        return Ok(None);
+                    }
+                    self.set(app, |s| s.phase = phase);
+                }
+                r => return r.map(Some),
+            }
+        }
     }
 
     fn run(&self, app: &AppHandle) -> anyhow::Result<()> {
@@ -128,17 +189,20 @@ impl Lookup {
             if key != *name && !key.is_empty() {
                 candidates.push(key.clone());
             }
-            let mut found = None;
-            for cand in &candidates {
-                if let Some(g) = self.db().cached_artist_genre(cand) {
-                    found = Some((None, g));
-                    break;
+            let Some(found) = self.patiently(app, || {
+                for cand in &candidates {
+                    if let Some(g) = self.db().cached_artist_genre(cand) {
+                        return Ok(Some((None, g)));
+                    }
+                    if let Some(f) = mb.artist_genre(cand)? {
+                        return Ok(Some(f));
+                    }
                 }
-                if let Some(f) = mb.artist_genre(cand)? {
-                    found = Some(f);
-                    break;
-                }
-            }
+                Ok(None)
+            })?
+            else {
+                return Ok(()); // cancelled
+            };
             let (mbid, genre) = match &found {
                 Some((id, g)) => (id.clone(), Some(normalise_genre(g))),
                 None => (None, None),
@@ -165,7 +229,9 @@ impl Lookup {
                 s.done = artists.len() + j;
                 s.phase = format!("Finding artwork: {title}");
             });
-            let rg = mb.release_group(title, &primary_artist(artist))?;
+            let Some(rg) = self.patiently(app, || mb.release_group(title, &primary_artist(artist)))? else {
+                return Ok(()); // cancelled
+            };
             let mut found = false;
             if let Some(rg) = &rg {
                 if let Some(bytes) = mb.front_cover(rg)? {
@@ -187,30 +253,35 @@ impl Lookup {
     }
 }
 
-/// HTTP client that keeps MusicBrainz's 1 request/second limit.
+/// HTTP client that keeps to MusicBrainz's rate limit: one request a
+/// second, slowing down for the rest of the run once it has been throttled.
 struct Client {
     agent: ureq::Agent,
     last: Mutex<Option<Instant>>,
+    interval: Mutex<Duration>,
 }
 
 impl Client {
     fn new() -> Self {
-        let agent = ureq::AgentBuilder::new().user_agent(UA).timeout(Duration::from_secs(20)).build();
-        Self { agent, last: Mutex::new(None) }
+        let agent = ureq::AgentBuilder::new().user_agent(&user_agent()).timeout(Duration::from_secs(20)).build();
+        Self { agent, last: Mutex::new(None), interval: Mutex::new(Duration::from_millis(1100)) }
     }
 
     fn pace(&self) {
+        let interval = *self.interval.lock().unwrap();
         let mut last = self.last.lock().unwrap();
         if let Some(t) = *last {
-            let wait = Duration::from_millis(1100).saturating_sub(t.elapsed());
-            std::thread::sleep(wait);
+            std::thread::sleep(interval.saturating_sub(t.elapsed()));
         }
         *last = Some(Instant::now());
     }
 
-    /// GET a MusicBrainz JSON resource. Ok(None) on 404; retries once when throttled.
+    /// GET a MusicBrainz JSON resource. Ok(None) on 404. When throttled (503)
+    /// it waits as asked (Retry-After) or backs off, and returns `Busy` if
+    /// MusicBrainz still refuses after about a minute and a half.
     fn mb(&self, path: &str, query: &[(&str, &str)]) -> anyhow::Result<Option<Value>> {
-        for attempt in 0..3 {
+        const BACKOFF: [u64; 4] = [5, 15, 30, 45];
+        for attempt in 0..=BACKOFF.len() {
             self.pace();
             let mut req = self.agent.get(&format!("{MB}/{path}")).query("fmt", "json");
             for (k, v) in query {
@@ -219,12 +290,20 @@ impl Client {
             match req.call() {
                 Ok(r) => return Ok(Some(r.into_json()?)),
                 Err(ureq::Error::Status(404, _)) => return Ok(None),
-                Err(ureq::Error::Status(503, _)) if attempt < 2 => std::thread::sleep(Duration::from_secs(5)),
-                Err(ureq::Error::Status(code, _)) => anyhow::bail!("MusicBrainz returned {code}"),
+                Err(ureq::Error::Status(503 | 429, r)) => {
+                    // Throttled: go slower from now on, then wait before retrying.
+                    let mut iv = self.interval.lock().unwrap();
+                    *iv = (*iv * 2).min(Duration::from_secs(4));
+                    drop(iv);
+                    let Some(&backoff) = BACKOFF.get(attempt) else { break };
+                    let asked = r.header("Retry-After").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+                    std::thread::sleep(Duration::from_secs(asked.clamp(backoff, 120)));
+                }
+                Err(ureq::Error::Status(code, _)) => anyhow::bail!("MusicBrainz returned error {code}"),
                 Err(e) => return Err(anyhow::anyhow!("Can't reach MusicBrainz ({e}). Check the internet connection.")),
             }
         }
-        anyhow::bail!("MusicBrainz is busy. Try again later.")
+        Err(Busy.into())
     }
 
     /// (artist MBID, top genre) for a confidently matched artist.
