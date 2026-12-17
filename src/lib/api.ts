@@ -132,6 +132,8 @@ export const api = {
   lyrics: (trackId: number) => invoke<string | null>("get_lyrics", { trackId }),
   lyricsOnline: () => invoke<boolean>("lyrics_online"),
   vizEnable: (on: boolean) => invoke<void>("viz_enable", { on }),
+  /** Visuals from the PC's whole output, for Spotify songs (opt-in). */
+  vizSystemAudio: (on: boolean) => invoke<void>("viz_system_audio", { on }),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<void>("update_check"),
   updateInstall: () => invoke<void>("update_install"),

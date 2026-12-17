@@ -64,6 +64,8 @@ export type VisualiserProps = {
   pin?: string;
   /** Dev preview: use the WebGL2 backend, as PCs without WebGPU do. */
   forceWebGL?: boolean;
+  /** React to everything the PC plays (Spotify songs) instead of the engine. */
+  systemAudio?: boolean;
 };
 
 /**
@@ -73,7 +75,7 @@ export type VisualiserProps = {
  */
 export default function Visualiser(props: VisualiserProps) {
   const box = useRef<HTMLDivElement>(null);
-  const live = useAudioFrames(!props.frames);
+  const live = useAudioFrames(!props.frames, !!props.systemAudio);
   const pr = useRef(props);
   pr.current = props;
   const st = useRef<State | null>(null);

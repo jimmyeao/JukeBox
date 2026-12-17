@@ -4,6 +4,7 @@ mod commands;
 mod db;
 mod engine;
 mod library;
+mod loopback;
 mod lyrics_online;
 mod media;
 mod mediasrv;
@@ -139,6 +140,7 @@ pub fn run() {
             app.manage(updates::Updates::new(app.handle()));
             updates::Updates::start(app.handle().clone());
             app.manage(lookup);
+            app.manage(loopback::Loopback::default());
             app.manage(Arc::new(spotify::Spotify::new(db.clone())));
             Ok(())
         })
@@ -162,6 +164,7 @@ pub fn run() {
             commands::player_volume,
             commands::player_auto_dj,
             commands::viz_enable,
+            commands::viz_system_audio,
             commands::update_status,
             commands::update_check,
             commands::update_install,

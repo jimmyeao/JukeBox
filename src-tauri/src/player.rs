@@ -107,7 +107,7 @@ impl Player {
                         let (a, rate) = (app.clone(), e.rate);
                         std::thread::Builder::new()
                             .name("visualiser".into())
-                            .spawn(move || crate::viz::run(a, tap, rate))
+                            .spawn(move || crate::viz::run(a, tap, rate, None))
                             .ok();
                     }
                     Some(e)

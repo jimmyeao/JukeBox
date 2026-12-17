@@ -284,8 +284,15 @@ queues: Policy III.5–7), and its data is fetched live and kept in memory only
 - Playlists: browse yours, play from any song, create, and add songs (only to
   playlists you own: Spotify's rule). Uses `/playlists/{id}/items` (2026 API).
 - Every Spotify song links back to Spotify (Policy II.4.2). Host-only.
-- Not allowed, so not built: Spotify songs in JukeBox playlists or the queue,
-  crossfades or visuals on Spotify audio, playing Spotify in a business.
+- Now Playing for Spotify songs: large cover, controls, link back.
+- Visuals for Spotify songs: the user's decision (2026-12-17), opt-in and off
+  by default. Spotify's audio is DRM-protected in the web view, so visuals
+  react to WASAPI loopback of the whole PC output (`loopback.rs`), with no
+  beat grid (looks change on a timer, the pulse follows the live kick). The
+  setting says plainly that Policy III.13 forbids analysing Spotify audio and
+  that Spotify could switch off the user's developer app.
+- Not built: Spotify songs in JukeBox playlists or the queue, crossfades on
+  Spotify audio, playing Spotify in a business.
 
 ## 9. Open questions
 - Does a "product" include venue use? If so, streaming services are out for

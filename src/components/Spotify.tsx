@@ -8,6 +8,7 @@ import { api, errText, fmt, type SpPlaylist, type SpTrack } from "../lib/api";
 import { IN_APP, useSpotify } from "../state/spotify";
 import { useLocked } from "../state/party";
 import { MenuButton, NameForm } from "./Menu";
+import { SPOTIFY_VISUALS } from "./Player";
 import { useRun, useToast } from "./Toast";
 
 const songs = (n: number) => `${n.toLocaleString()} ${n === 1 ? "song" : "songs"}`;
@@ -376,6 +377,31 @@ export function SpotifyNowPlaying() {
   );
 }
 
+/** Opt-in: visuals for Spotify songs, from everything the PC plays. */
+function SpotifyVisualsToggle() {
+  const [on, setOn] = useState(() => localStorage.getItem(SPOTIFY_VISUALS) === "on");
+  return (
+    <label className="toggle lookup-toggle sp-visuals">
+      <input
+        type="checkbox"
+        checked={on}
+        onChange={(e) => {
+          localStorage.setItem(SPOTIFY_VISUALS, e.target.checked ? "on" : "off");
+          setOn(e.target.checked);
+        }}
+      />
+      <span className="toggle-ui" aria-hidden />
+      <span>
+        <strong>Visuals for Spotify songs</strong>
+        <span className="track-sub">
+          The visuals react to everything this PC plays, Spotify included. Spotify's developer policy says apps mustn't
+          analyse Spotify's audio, so Spotify could switch off your developer app if it objects. Off unless you turn it on.
+        </span>
+      </span>
+    </label>
+  );
+}
+
 /** Spotify setup on the Music sources page. */
 export function SpotifySetup() {
   const sp = useSpotify();
@@ -408,6 +434,7 @@ export function SpotifySetup() {
             <Unplug size={18} /> Disconnect
           </button>
         </div>
+        <SpotifyVisualsToggle />
       </section>
     );
   }
