@@ -7,7 +7,7 @@
 //! send a descriptive User-Agent; both are honoured here.
 
 use crate::db::Db;
-use crate::library::{normalise_genre, Library, UNKNOWN_GENRE};
+use crate::library::{Library, UNKNOWN_GENRE, normalise_genre};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::Read;
@@ -66,7 +66,12 @@ pub struct Lookup {
 
 impl Lookup {
     pub fn new(lib: Arc<Library>) -> Arc<Self> {
-        Arc::new(Self { lib, running: AtomicBool::new(false), cancel: AtomicBool::new(false), status: Mutex::default() })
+        Arc::new(Self {
+            lib,
+            running: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+            status: Mutex::default(),
+        })
     }
 
     fn db(&self) -> &Db {
@@ -98,7 +103,8 @@ impl Lookup {
     }
 
     pub fn set_enabled(self: &Arc<Self>, app: AppHandle, on: bool) {
-        self.db().set_setting("lookup_enabled", if on { "1" } else { "0" });
+        self.db()
+            .set_setting("lookup_enabled", if on { "1" } else { "0" });
         if on {
             self.start(app);
         } else {
@@ -115,7 +121,12 @@ impl Lookup {
         self.cancel.store(false, Ordering::SeqCst);
         let me = self.clone();
         std::thread::spawn(move || {
-            me.set(&app, |s| *s = LookupStatus { phase: "Getting ready".into(), ..Default::default() });
+            me.set(&app, |s| {
+                *s = LookupStatus {
+                    phase: "Getting ready".into(),
+                    ..Default::default()
+                }
+            });
             if let Err(e) = me.run(&app) {
                 log::warn!("lookup stopped: {e:#}");
                 let msg = if e.is::<Busy>() {
@@ -147,7 +158,11 @@ impl Lookup {
     }
 
     /// Run one item's look-up; when MusicBrainz is busy, pause and retry it.
-    fn patiently<T>(&self, app: &AppHandle, mut f: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+    fn patiently<T>(
+        &self,
+        app: &AppHandle,
+        mut f: impl FnMut() -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
         let mut pauses = 0;
         loop {
             match f() {
@@ -208,9 +223,11 @@ impl Lookup {
                 None => (None, None),
             };
             let genre = genre.filter(|g| g != UNKNOWN_GENRE);
-            self.db().cache_artist(name, mbid.as_deref(), genre.as_deref())?;
+            self.db()
+                .cache_artist(name, mbid.as_deref(), genre.as_deref())?;
             if key != *name && genre.is_some() {
-                self.db().cache_artist(&key, mbid.as_deref(), genre.as_deref())?;
+                self.db()
+                    .cache_artist(&key, mbid.as_deref(), genre.as_deref())?;
             }
             if let Some(g) = genre {
                 let n = self.db().fill_artist_genre(name, &g)?;
@@ -229,7 +246,9 @@ impl Lookup {
                 s.done = artists.len() + j;
                 s.phase = format!("Finding artwork: {title}");
             });
-            let Some(rg) = self.patiently(app, || mb.release_group(title, &primary_artist(artist)))? else {
+            let Some(rg) =
+                self.patiently(app, || mb.release_group(title, &primary_artist(artist)))?
+            else {
                 return Ok(()); // cancelled
             };
             let mut found = false;
@@ -263,8 +282,15 @@ struct Client {
 
 impl Client {
     fn new() -> Self {
-        let agent = ureq::AgentBuilder::new().user_agent(&user_agent()).timeout(Duration::from_secs(20)).build();
-        Self { agent, last: Mutex::new(None), interval: Mutex::new(Duration::from_millis(1500)) }
+        let agent = ureq::AgentBuilder::new()
+            .user_agent(&user_agent())
+            .timeout(Duration::from_secs(20))
+            .build();
+        Self {
+            agent,
+            last: Mutex::new(None),
+            interval: Mutex::new(Duration::from_millis(1500)),
+        }
     }
 
     fn pace(&self) {
@@ -295,11 +321,18 @@ impl Client {
                     let mut iv = self.interval.lock().unwrap();
                     *iv = (*iv * 2).min(Duration::from_secs(4));
                     drop(iv);
-                    let Some(&backoff) = BACKOFF.get(attempt) else { break };
-                    let asked = r.header("Retry-After").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+                    let Some(&backoff) = BACKOFF.get(attempt) else {
+                        break;
+                    };
+                    let asked = r
+                        .header("Retry-After")
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
                     std::thread::sleep(Duration::from_secs(asked.clamp(backoff, 120)));
                 }
-                Err(ureq::Error::Status(code, _)) => anyhow::bail!("MusicBrainz returned error {code}"),
+                Err(ureq::Error::Status(code, _)) => {
+                    anyhow::bail!("MusicBrainz returned error {code}")
+                }
                 Err(ureq::Error::Transport(t)) => {
                     // When busy, MusicBrainz may drop the connection instead of
                     // answering 503: treat it the same. A failed name lookup
@@ -311,7 +344,9 @@ impl Client {
                     let mut iv = self.interval.lock().unwrap();
                     *iv = (*iv * 2).min(Duration::from_secs(4));
                     drop(iv);
-                    let Some(&backoff) = BACKOFF.get(attempt) else { break };
+                    let Some(&backoff) = BACKOFF.get(attempt) else {
+                        break;
+                    };
                     std::thread::sleep(Duration::from_secs(backoff));
                 }
             }
@@ -322,9 +357,15 @@ impl Client {
     /// (artist MBID, top genre) for a confidently matched artist.
     fn artist_genre(&self, name: &str) -> anyhow::Result<Option<(Option<String>, String)>> {
         let q = format!("artist:\"{}\"", escape(name));
-        let Some(res) = self.mb("artist", &[("query", &q), ("limit", "5")])? else { return Ok(None) };
-        let Some(id) = best_match(&res["artists"], name, |a| a["name"].as_str(), 95) else { return Ok(None) };
-        let Some(full) = self.mb(&format!("artist/{id}"), &[("inc", "genres")])? else { return Ok(None) };
+        let Some(res) = self.mb("artist", &[("query", &q), ("limit", "5")])? else {
+            return Ok(None);
+        };
+        let Some(id) = best_match(&res["artists"], name, |a| a["name"].as_str(), 95) else {
+            return Ok(None);
+        };
+        let Some(full) = self.mb(&format!("artist/{id}"), &[("inc", "genres")])? else {
+            return Ok(None);
+        };
         Ok(top_genre(&full["genres"]).map(|g| (Some(id), g)))
     }
 
@@ -334,9 +375,15 @@ impl Client {
             if t.is_empty() {
                 continue;
             }
-            let q = format!("releasegroup:\"{}\" AND artist:\"{}\"", escape(&t), escape(artist));
+            let q = format!(
+                "releasegroup:\"{}\" AND artist:\"{}\"",
+                escape(&t),
+                escape(artist)
+            );
             if let Some(res) = self.mb("release-group", &[("query", &q), ("limit", "5")])? {
-                if let Some(id) = best_match(&res["release-groups"], &t, |r| r["title"].as_str(), 90) {
+                if let Some(id) =
+                    best_match(&res["release-groups"], &t, |r| r["title"].as_str(), 90)
+                {
                     return Ok(Some(id));
                 }
             }
@@ -353,7 +400,9 @@ impl Client {
         match self.agent.get(&url).call() {
             Ok(r) => {
                 let mut buf = Vec::new();
-                r.into_reader().take(15 * 1024 * 1024).read_to_end(&mut buf)?;
+                r.into_reader()
+                    .take(15 * 1024 * 1024)
+                    .read_to_end(&mut buf)?;
                 Ok(Some(buf))
             }
             Err(ureq::Error::Status(404, _)) => Ok(None),
@@ -376,11 +425,19 @@ fn escape(s: &str) -> String {
 }
 
 fn simplify(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase()
 }
 
 /// First result with score >= `min` whose name matches ours (ignoring case/punctuation).
-fn best_match(list: &Value, want: &str, name: impl Fn(&Value) -> Option<&str>, min: i64) -> Option<String> {
+fn best_match(
+    list: &Value,
+    want: &str,
+    name: impl Fn(&Value) -> Option<&str>,
+    min: i64,
+) -> Option<String> {
     let want = simplify(want);
     list.as_array()?
         .iter()
@@ -403,7 +460,20 @@ fn top_genre(genres: &Value) -> Option<String> {
 pub fn primary_artist(name: &str) -> String {
     let lower = name.to_lowercase();
     let mut cut = name.len();
-    for sep in [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " & ", " x ", " vs. ", " vs ", " and ", ", ", " with "] {
+    for sep in [
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " & ",
+        " x ",
+        " vs. ",
+        " vs ",
+        " and ",
+        ", ",
+        " with ",
+    ] {
         if let Some(i) = lower.find(sep) {
             cut = cut.min(i);
         }
@@ -435,7 +505,10 @@ mod tests {
     fn primary_artist_drops_featured_credits() {
         assert_eq!(primary_artist("Chicane Feat. Bryan Adams"), "Chicane");
         assert_eq!(primary_artist("Calvin Harris & Dua Lipa"), "Calvin Harris");
-        assert_eq!(primary_artist("Armin van Buuren vs. Tiësto"), "Armin van Buuren");
+        assert_eq!(
+            primary_artist("Armin van Buuren vs. Tiësto"),
+            "Armin van Buuren"
+        );
         assert_eq!(primary_artist("Groove Armada"), "Groove Armada");
         // Only used as a fallback after the full credit fails to match.
         assert_eq!(primary_artist("Above & Beyond"), "Above");
@@ -449,7 +522,10 @@ mod tests {
 
     #[test]
     fn brackets_are_stripped() {
-        assert_eq!(strip_brackets("Ibiza Anthems (Deluxe Edition) [2CD]"), "Ibiza Anthems");
+        assert_eq!(
+            strip_brackets("Ibiza Anthems (Deluxe Edition) [2CD]"),
+            "Ibiza Anthems"
+        );
         assert_eq!(strip_brackets("Plain"), "Plain");
     }
 
@@ -459,11 +535,20 @@ mod tests {
             { "id": "a", "score": 100, "name": "Groove Armada" },
             { "id": "b", "score": 100, "name": "Groove Armada Tribute Band" },
         ]);
-        assert_eq!(best_match(&list, "groove armada", |x| x["name"].as_str(), 95).as_deref(), Some("a"));
+        assert_eq!(
+            best_match(&list, "groove armada", |x| x["name"].as_str(), 95).as_deref(),
+            Some("a")
+        );
         let weak = json!([{ "id": "c", "score": 80, "name": "Groove Armada" }]);
-        assert_eq!(best_match(&weak, "Groove Armada", |x| x["name"].as_str(), 95), None);
+        assert_eq!(
+            best_match(&weak, "Groove Armada", |x| x["name"].as_str(), 95),
+            None
+        );
         let other = json!([{ "id": "d", "score": 100, "name": "Basement Jaxx" }]);
-        assert_eq!(best_match(&other, "Groove Armada", |x| x["name"].as_str(), 95), None);
+        assert_eq!(
+            best_match(&other, "Groove Armada", |x| x["name"].as_str(), 95),
+            None
+        );
     }
 
     #[test]
@@ -485,7 +570,10 @@ mod tests {
         let (id, genre) = c.artist_genre("Daft Punk").unwrap().expect("found");
         eprintln!("Daft Punk -> {id:?} {genre}");
         assert!(id.is_some());
-        let rg = c.release_group("Discovery", "Daft Punk").unwrap().expect("release group");
+        let rg = c
+            .release_group("Discovery", "Daft Punk")
+            .unwrap()
+            .expect("release group");
         let cover = c.front_cover(&rg).unwrap().expect("cover");
         assert!(cover.len() > 10_000, "cover is {} bytes", cover.len());
     }

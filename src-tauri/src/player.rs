@@ -21,7 +21,11 @@ struct QItem {
 
 impl QItem {
     fn plain(id: i64) -> Self {
-        Self { id, guest: None, name: None }
+        Self {
+            id,
+            guest: None,
+            name: None,
+        }
     }
 }
 
@@ -71,7 +75,10 @@ pub struct Player {
 
 impl Player {
     pub fn start(app: AppHandle, db: Arc<Db>) -> Arc<Self> {
-        let volume = db.setting("volume").and_then(|v| v.parse().ok()).unwrap_or(0.7f32);
+        let volume = db
+            .setting("volume")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.7f32);
         let auto_dj = db.setting("auto_dj").map(|v| v != "0").unwrap_or(true);
         let player = Arc::new_cyclic(|weak: &Weak<Player>| {
             let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
@@ -87,7 +94,10 @@ impl Player {
                 }),
                 error: Box::new(move |id, msg| {
                     if let Some(p) = w3.upgrade() {
-                        let _ = p.app.emit("player://error", serde_json::json!({ "trackId": id, "message": msg }));
+                        let _ = p.app.emit(
+                            "player://error",
+                            serde_json::json!({ "trackId": id, "message": msg }),
+                        );
                     }
                 }),
             };
@@ -100,16 +110,22 @@ impl Player {
             };
             Player {
                 engine,
-                st: Mutex::new(PState { volume, auto_dj, ..Default::default() }),
+                st: Mutex::new(PState {
+                    volume,
+                    auto_dj,
+                    ..Default::default()
+                }),
                 db: db.clone(),
                 app: app.clone(),
             }
         });
         let w = Arc::downgrade(&player);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(250));
-            let Some(p) = w.upgrade() else { return };
-            p.tick();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let Some(p) = w.upgrade() else { return };
+                p.tick();
+            }
         });
         player
     }
@@ -120,7 +136,10 @@ impl Player {
 
     fn track_ref(&self, id: i64) -> Option<TrackRef> {
         let (path, _, _) = self.db.track_file(id).ok()??;
-        Some(TrackRef { id, path: PathBuf::from(path) })
+        Some(TrackRef {
+            id,
+            path: PathBuf::from(path),
+        })
     }
 
     /// Called by the engine when the decoder needs the next track.
@@ -129,11 +148,18 @@ impl Player {
         let id = match st.queue.pop_front() {
             Some(item) => item.id,
             None if st.auto_dj => {
-                let genre = st.tail.or(st.current).and_then(|t| self.db.track_file(t).ok().flatten()).map(|x| x.2);
+                let genre = st
+                    .tail
+                    .or(st.current)
+                    .and_then(|t| self.db.track_file(t).ok().flatten())
+                    .map(|x| x.2);
                 let mut avoid: Vec<i64> = st.history.iter().rev().take(50).copied().collect();
                 avoid.extend(st.current);
                 avoid.extend(st.tail);
-                self.db.random_track(genre.as_deref(), &avoid).ok().flatten()?
+                self.db
+                    .random_track(genre.as_deref(), &avoid)
+                    .ok()
+                    .flatten()?
             }
             None => return None,
         };
@@ -173,7 +199,10 @@ impl Player {
             Some(e) => (Some(e.status()), e.paused(), true),
             None => (None, true, false),
         };
-        let upcoming = status.as_ref().map(|s| s.upcoming.clone()).unwrap_or_default();
+        let upcoming = status
+            .as_ref()
+            .map(|s| s.upcoming.clone())
+            .unwrap_or_default();
         let locked = upcoming.len();
         let mut queued_by: Vec<Option<String>> = vec![None; upcoming.len()];
         let mut queue = upcoming;
@@ -193,7 +222,9 @@ impl Player {
     }
 
     fn engine(&self) -> Result<&Engine, String> {
-        self.engine.as_ref().ok_or_else(|| "No audio output device is available.".to_string())
+        self.engine
+            .as_ref()
+            .ok_or_else(|| "No audio output device is available.".to_string())
     }
 
     fn idle(&self) -> bool {
@@ -208,8 +239,12 @@ impl Player {
     /// Play the first id now; the rest go to the front of the queue.
     pub fn play_now(&self, ids: Vec<i64>) -> Result<(), String> {
         let e = self.engine()?;
-        let Some((&first, rest)) = ids.split_first() else { return Ok(()) };
-        let t = self.track_ref(first).ok_or("That song is no longer in the library.")?;
+        let Some((&first, rest)) = ids.split_first() else {
+            return Ok(());
+        };
+        let t = self
+            .track_ref(first)
+            .ok_or("That song is no longer in the library.")?;
         {
             let mut st = self.lock();
             for id in rest.iter().rev() {
@@ -243,7 +278,11 @@ impl Player {
 
     /// Guest id per queue entry, aligned with `state().queue`.
     pub fn queue_owners(&self) -> Vec<Option<String>> {
-        let locked = self.engine.as_ref().map(|e| e.status().upcoming.len()).unwrap_or(0);
+        let locked = self
+            .engine
+            .as_ref()
+            .map(|e| e.status().upcoming.len())
+            .unwrap_or(0);
         let st = self.lock();
         let mut v = vec![None; locked];
         v.extend(st.queue.iter().map(|q| q.guest.clone()));
@@ -266,14 +305,22 @@ impl Player {
                 return Err("That song is already in the queue.".into());
             }
             if let Some(limit) = guest.limit {
-                let mine = st.queue.iter().filter(|q| q.guest.as_deref() == Some(&guest.id)).count();
+                let mine = st
+                    .queue
+                    .iter()
+                    .filter(|q| q.guest.as_deref() == Some(&guest.id))
+                    .count();
                 if mine as u32 >= limit {
                     return Err(format!(
                         "You've got {mine} songs waiting. Add another when one of yours has played."
                     ));
                 }
             }
-            st.queue.push_back(QItem { id, guest: Some(guest.id), name: guest.name });
+            st.queue.push_back(QItem {
+                id,
+                guest: Some(guest.id),
+                name: guest.name,
+            });
         }
         if self.idle() {
             e.set_paused(false);
@@ -328,7 +375,9 @@ impl Player {
         st.skip_history_once = true;
         st.tail = Some(prev);
         drop(st);
-        let t = self.track_ref(prev).ok_or("That song is no longer in the library.")?;
+        let t = self
+            .track_ref(prev)
+            .ok_or("That song is no longer in the library.")?;
         e.load(t, 0.0, !e.paused(), true);
         Ok(())
     }

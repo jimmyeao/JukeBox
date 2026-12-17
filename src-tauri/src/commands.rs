@@ -24,7 +24,10 @@ pub struct Snapshot {
 
 #[tauri::command]
 pub fn library_snapshot(lib: Lib) -> Result<Snapshot, String> {
-    Ok(Snapshot { albums: lib.db.albums().map_err(err)?, tracks: lib.db.tracks().map_err(err)? })
+    Ok(Snapshot {
+        albums: lib.db.albums().map_err(err)?,
+        tracks: lib.db.tracks().map_err(err)?,
+    })
 }
 
 #[tauri::command]
@@ -38,7 +41,9 @@ pub fn add_source(app: AppHandle, lib: Lib, party: Pa, path: String) -> Result<(
     let path = path.trim().trim_end_matches(['\\', '/']).to_string();
     let p = std::path::Path::new(&path);
     if !p.is_dir() {
-        return Err(format!("Can't open {path}. Check that the folder exists and, for a network path, that you're signed in to the share."));
+        return Err(format!(
+            "Can't open {path}. Check that the folder exists and, for a network path, that you're signed in to the share."
+        ));
     }
     lib.db.add_source(&path).map_err(err)?;
     lib.scan(app);
@@ -67,18 +72,29 @@ pub fn scan_status(lib: Lib) -> ScanStatus {
 }
 
 #[tauri::command]
-pub async fn get_lyrics(app: AppHandle, lib: Lib<'_>, track_id: i64) -> Result<Option<String>, String> {
-    let Some((path, _, _)) = lib.db.track_file(track_id).map_err(err)? else { return Ok(None) };
+pub async fn get_lyrics(
+    app: AppHandle,
+    lib: Lib<'_>,
+    track_id: i64,
+) -> Result<Option<String>, String> {
+    let Some((path, _, _)) = lib.db.track_file(track_id).map_err(err)? else {
+        return Ok(None);
+    };
     let online = lib.db.setting("lyrics_online").as_deref() == Some("1");
     let info = lib.db.track_info(track_id);
-    let cache = app.path().app_data_dir().map_err(|e| e.to_string())?.join("lyrics");
+    let cache = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("lyrics");
     let found = tauri::async_runtime::spawn_blocking(move || {
         let own = crate::library::lyrics(&path);
         if own.as_deref().is_some_and(crate::lyrics_online::is_timed) || !online {
             return own;
         }
         // No timed lyrics in the file: try LRCLIB, else fall back to the plain ones.
-        info.and_then(|t| crate::lyrics_online::timed_lyrics(&cache, &t)).or(own)
+        info.and_then(|t| crate::lyrics_online::timed_lyrics(&cache, &t))
+            .or(own)
     });
     Ok(found.await.ok().flatten())
 }
@@ -90,7 +106,8 @@ pub fn lyrics_online(lib: Lib<'_>) -> bool {
 #[tauri::command]
 pub fn set_lyrics_online(lib: Lib<'_>, party: Pa, on: bool) -> Result<(), String> {
     party.require_host()?;
-    lib.db.set_setting("lyrics_online", if on { "1" } else { "0" });
+    lib.db
+        .set_setting("lyrics_online", if on { "1" } else { "0" });
     Ok(())
 }
 
@@ -112,7 +129,14 @@ pub fn player_enqueue(p: Pl, party: Pa, ids: Vec<i64>, next: bool) -> Result<(),
     if next || ids.len() != 1 {
         return Err(crate::party::HOST_ONLY.into());
     }
-    p.enqueue_guest(ids[0], Guest { id: "kiosk".into(), name: None, limit: None })
+    p.enqueue_guest(
+        ids[0],
+        Guest {
+            id: "kiosk".into(),
+            name: None,
+            limit: None,
+        },
+    )
 }
 #[tauri::command]
 pub fn player_remove(p: Pl, party: Pa, index: usize) -> Result<(), String> {
@@ -163,7 +187,12 @@ pub fn lookup_status(l: State<Arc<Lookup>>) -> LookupStatus {
     l.status()
 }
 #[tauri::command]
-pub fn lookup_enable(app: AppHandle, l: State<Arc<Lookup>>, party: Pa, on: bool) -> Result<(), String> {
+pub fn lookup_enable(
+    app: AppHandle,
+    l: State<Arc<Lookup>>,
+    party: Pa,
+    on: bool,
+) -> Result<(), String> {
     party.require_host()?;
     l.set_enabled(app, on);
     Ok(())

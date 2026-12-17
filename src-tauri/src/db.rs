@@ -2,7 +2,7 @@
 //! transactions by the scanner, reads are small and fast.
 
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -167,7 +167,9 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     fn c(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -183,7 +185,11 @@ impl Db {
              FROM sources s ORDER BY s.path",
         )?;
         let rows = st.query_map([], |r| {
-            Ok(SourceDto { id: r.get(0)?, path: r.get(1)?, track_count: r.get(2)? })
+            Ok(SourceDto {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                track_count: r.get(2)?,
+            })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -194,13 +200,20 @@ impl Db {
             "INSERT OR IGNORE INTO sources(path, added_at) VALUES(?1, ?2)",
             params![path, now()],
         )?;
-        Ok(c.query_row("SELECT id FROM sources WHERE path = ?1", [path], |r| r.get(0))?)
+        Ok(
+            c.query_row("SELECT id FROM sources WHERE path = ?1", [path], |r| {
+                r.get(0)
+            })?,
+        )
     }
 
     pub fn remove_source(&self, id: i64) -> Result<()> {
         let c = self.c();
         c.execute("DELETE FROM sources WHERE id = ?1", [id])?;
-        c.execute("DELETE FROM albums WHERE id NOT IN (SELECT DISTINCT album_id FROM tracks)", [])?;
+        c.execute(
+            "DELETE FROM albums WHERE id NOT IN (SELECT DISTINCT album_id FROM tracks)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -208,7 +221,9 @@ impl Db {
     pub fn track_index(&self, source_id: i64) -> Result<HashMap<String, (i64, i64, i64)>> {
         let c = self.c();
         let mut st = c.prepare("SELECT path, id, mtime, size FROM tracks WHERE source_id = ?1")?;
-        let rows = st.query_map([source_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
+        let rows = st.query_map([source_id], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -222,13 +237,18 @@ impl Db {
         }
         let ts = now();
         for r in recs {
-            let key = format!("{}\u{1}{}", r.album_artist.to_lowercase(), r.album.to_lowercase());
+            let key = format!(
+                "{}\u{1}{}",
+                r.album_artist.to_lowercase(),
+                r.album.to_lowercase()
+            );
             tx.execute(
                 "INSERT OR IGNORE INTO albums(key, title, artist, year, genre, added_at)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
                 params![key, r.album, r.album_artist, r.year, r.genre, ts],
             )?;
-            let album_id: i64 = tx.query_row("SELECT id FROM albums WHERE key = ?1", [&key], |x| x.get(0))?;
+            let album_id: i64 =
+                tx.query_row("SELECT id FROM albums WHERE key = ?1", [&key], |x| x.get(0))?;
             if let Some((hash, [a, b])) = &r.art {
                 tx.execute(
                     "UPDATE albums SET art = ?2, color_a = ?3, color_b = ?4 WHERE id = ?1 AND art IS NULL",
@@ -340,15 +360,26 @@ impl Db {
     /// Auto-DJ: a random track from the same genre, avoiding recent plays.
     pub fn random_track(&self, genre: Option<&str>, avoid: &[i64]) -> Result<Option<i64>> {
         let c = self.c();
-        let avoid_sql = avoid.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-        let not_in = if avoid_sql.is_empty() { String::new() } else { format!("AND id NOT IN ({avoid_sql})") };
+        let avoid_sql = avoid
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let not_in = if avoid_sql.is_empty() {
+            String::new()
+        } else {
+            format!("AND id NOT IN ({avoid_sql})")
+        };
         if let Some(g) = genre {
-            let q = format!("SELECT id FROM tracks WHERE genre = ?1 AND is_video = 0 {not_in} ORDER BY RANDOM() LIMIT 1");
+            let q = format!(
+                "SELECT id FROM tracks WHERE genre = ?1 AND is_video = 0 {not_in} ORDER BY RANDOM() LIMIT 1"
+            );
             if let Some(id) = c.query_row(&q, [g], |r| r.get(0)).optional()? {
                 return Ok(Some(id));
             }
         }
-        let q = format!("SELECT id FROM tracks WHERE is_video = 0 {not_in} ORDER BY RANDOM() LIMIT 1");
+        let q =
+            format!("SELECT id FROM tracks WHERE is_video = 0 {not_in} ORDER BY RANDOM() LIMIT 1");
         Ok(c.query_row(&q, [], |r| r.get(0)).optional()?)
     }
 
@@ -362,17 +393,30 @@ impl Db {
             let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<Result<_, _>>()?
         };
-        let key = |g: &str| g.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        let key = |g: &str| {
+            g.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_lowercase()
+        };
         // key -> spelling -> total count
         let mut groups: HashMap<String, HashMap<String, i64>> = HashMap::new();
         for (g, n) in &counts {
             let clean = f(g);
-            *groups.entry(key(&clean)).or_default().entry(clean).or_default() += n;
+            *groups
+                .entry(key(&clean))
+                .or_default()
+                .entry(clean)
+                .or_default() += n;
         }
         let canon: HashMap<String, String> = groups
             .into_iter()
             .map(|(k, spellings)| {
-                let best = spellings.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).unwrap().0;
+                let best = spellings
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+                    .unwrap()
+                    .0;
                 (k, best)
             })
             .collect();
@@ -381,7 +425,10 @@ impl Db {
         for (g, _) in counts {
             let target = &canon[&key(&f(&g))];
             if *target != g {
-                changed += tx.execute("UPDATE tracks SET genre = ?1 WHERE genre = ?2", params![target, g])?;
+                changed += tx.execute(
+                    "UPDATE tracks SET genre = ?1 WHERE genre = ?2",
+                    params![target, g],
+                )?;
             }
         }
         tx.commit()?;
@@ -390,7 +437,10 @@ impl Db {
 
     pub fn track_info(&self, id: i64) -> Option<TrackInfo> {
         let c = self.c();
-        c.query_row(&format!("{INFO_SELECT} WHERE t.id = ?1"), [id], info_row).optional().ok().flatten()
+        c.query_row(&format!("{INFO_SELECT} WHERE t.id = ?1"), [id], info_row)
+            .optional()
+            .ok()
+            .flatten()
     }
 
     /// Every word must match title, artist or album (case-insensitive).
@@ -439,8 +489,14 @@ impl Db {
     /// (songs with no genre, albums with no artwork)
     pub fn missing_counts(&self) -> Result<(i64, i64)> {
         let c = self.c();
-        let g = c.query_row("SELECT COUNT(*) FROM tracks WHERE genre = 'Unknown genre'", [], |r| r.get(0))?;
-        let a = c.query_row("SELECT COUNT(*) FROM albums WHERE art IS NULL", [], |r| r.get(0))?;
+        let g = c.query_row(
+            "SELECT COUNT(*) FROM tracks WHERE genre = 'Unknown genre'",
+            [],
+            |r| r.get(0),
+        )?;
+        let a = c.query_row("SELECT COUNT(*) FROM albums WHERE art IS NULL", [], |r| {
+            r.get(0)
+        })?;
         Ok((g, a))
     }
 
@@ -461,7 +517,11 @@ impl Db {
     /// Genre already found for an artist (also under a different spelling of the same name).
     pub fn cached_artist_genre(&self, name: &str) -> Option<String> {
         self.c()
-            .query_row("SELECT genre FROM mb_artist WHERE name = ?1 AND genre IS NOT NULL", [name], |r| r.get(0))
+            .query_row(
+                "SELECT genre FROM mb_artist WHERE name = ?1 AND genre IS NOT NULL",
+                [name],
+                |r| r.get(0),
+            )
             .optional()
             .ok()
             .flatten()
@@ -495,7 +555,9 @@ impl Db {
                AND (m.checked_at IS NULL OR m.checked_at < ?1)
              ORDER BY a.id DESC",
         )?;
-        let rows = st.query_map([now() - days * 86400], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = st.query_map([now() - days * 86400], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -523,7 +585,10 @@ impl Db {
         if self.setting("filename_rules").as_deref() == Some(version) {
             return Ok(());
         }
-        self.c().execute("UPDATE tracks SET mtime = -1 WHERE artist = 'Unknown artist'", [])?;
+        self.c().execute(
+            "UPDATE tracks SET mtime = -1 WHERE artist = 'Unknown artist'",
+            [],
+        )?;
         self.set_setting("filename_rules", version);
         Ok(())
     }
@@ -539,7 +604,10 @@ impl Db {
                 "UPDATE tracks SET mtime = -1 WHERE album_id IN (SELECT id FROM albums WHERE art = ?1)",
                 [h],
             )?;
-            n += tx.execute("UPDATE albums SET art = NULL, color_a = NULL, color_b = NULL WHERE art = ?1", [h])?;
+            n += tx.execute(
+                "UPDATE albums SET art = NULL, color_a = NULL, color_b = NULL WHERE art = ?1",
+                [h],
+            )?;
         }
         tx.commit()?;
         Ok(n)
@@ -555,7 +623,9 @@ impl Db {
 
     pub fn setting(&self, key: &str) -> Option<String> {
         self.c()
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
             .optional()
             .ok()
             .flatten()

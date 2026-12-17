@@ -3,7 +3,7 @@
 //! through the `art://` URI scheme so no image bytes cross the IPC bridge.
 
 use anyhow::Result;
-use image::{imageops::FilterType, DynamicImage, GenericImageView};
+use image::{DynamicImage, GenericImageView, imageops::FilterType};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -28,7 +28,10 @@ pub struct ArtCache {
 
 impl ArtCache {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, seen: Mutex::new(HashMap::new()) }
+        Self {
+            dir,
+            seen: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn path_for(&self, hash: &str) -> PathBuf {
@@ -62,7 +65,8 @@ impl ArtCache {
             }
             let t = img.resize(512, 512, FilterType::Triangle);
             let tmp = out.with_extension("tmp");
-            t.to_rgb8().save_with_format(&tmp, image::ImageFormat::Jpeg)?;
+            t.to_rgb8()
+                .save_with_format(&tmp, image::ImageFormat::Jpeg)?;
             std::fs::rename(&tmp, &out)?;
             t
         };
@@ -78,7 +82,13 @@ pub fn looks_truncated(img: &DynamicImage) -> bool {
     if w < 8 || h < 8 {
         return false;
     }
-    (h - h / 4..h).all(|y| (0..w).all(|x| img.get_pixel(x, y).0[..3].iter().all(|&c| c.abs_diff(128) <= 2)))
+    (h - h / 4..h).all(|y| {
+        (0..w).all(|x| {
+            img.get_pixel(x, y).0[..3]
+                .iter()
+                .all(|&c| c.abs_diff(128) <= 2)
+        })
+    })
 }
 
 /// Cached covers that are damaged (see `looks_truncated`). Deletes them and
@@ -184,11 +194,19 @@ pub fn folder_cover(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(usize, PathBuf)> = None;
     for e in entries.flatten() {
         let p = e.path();
-        let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+        let ext = p
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
             continue;
         }
-        let stem = p.file_stem().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+        let stem = p
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         if let Some(rank) = NAMES.iter().position(|n| stem == *n) {
             if best.as_ref().is_none_or(|(r, _)| rank < *r) {
                 best = Some((rank, p));

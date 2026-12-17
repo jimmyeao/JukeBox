@@ -7,13 +7,13 @@ use crate::library::Library;
 use crate::party::Party;
 use crate::player::{Guest, Player};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -30,14 +30,22 @@ pub fn ensure_started(ctx: Ctx) {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let Some(listener) = PORTS.clone().find_map(|p| std::net::TcpListener::bind(("0.0.0.0", p)).ok()) else {
+    let Some(listener) = PORTS
+        .clone()
+        .find_map(|p| std::net::TcpListener::bind(("0.0.0.0", p)).ok())
+    else {
         log::error!("remote: no free port in {PORTS:?}");
         STARTED.store(false, Ordering::SeqCst);
         return;
     };
-    let port = listener.local_addr().map(|a| a.port()).unwrap_or(PORTS.start);
+    let port = listener
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(PORTS.start);
     let _ = listener.set_nonblocking(true);
-    let ip = local_ip_address::local_ip().map(|i| i.to_string()).unwrap_or_else(|_| "localhost".into());
+    let ip = local_ip_address::local_ip()
+        .map(|i| i.to_string())
+        .unwrap_or_else(|_| "localhost".into());
     let url = format!("http://{ip}:{port}/");
     ctx.party.set_remote(url.clone(), qr_svg(&url));
     log::info!("remote listening on {url}");
@@ -76,7 +84,11 @@ fn qr_svg(url: &str) -> String {
 }
 
 fn bad(msg: impl Into<String>) -> Response {
-    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg.into() }))).into_response()
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": msg.into() })),
+    )
+        .into_response()
 }
 
 async fn index() -> impl IntoResponse {
@@ -123,7 +135,11 @@ async fn state(State(c): State<Ctx>, Query(q): Query<GuestQ>) -> Response {
         .take(30)
         .filter_map(|(i, (id, by))| {
             let mine = me.is_some() && owners.get(i).cloned().flatten() == me;
-            Some(QueueEntry { track: db.track_info(*id)?, by: by.clone(), mine })
+            Some(QueueEntry {
+                track: db.track_info(*id)?,
+                by: by.clone(),
+                mine,
+            })
         })
         .collect();
     Json(RemoteState {
@@ -144,7 +160,11 @@ struct SearchQ {
 
 async fn search(State(c): State<Ctx>, Query(q): Query<SearchQ>) -> Response {
     let q = q.q.unwrap_or_default();
-    let res = if q.trim().is_empty() { c.lib.db.suggest(24) } else { c.lib.db.search(&q, 60) };
+    let res = if q.trim().is_empty() {
+        c.lib.db.suggest(24)
+    } else {
+        c.lib.db.search(&q, 60)
+    };
     match res {
         Ok(list) => Json(list).into_response(),
         Err(e) => bad(format!("{e:#}")),
@@ -162,16 +182,34 @@ async fn queue(State(c): State<Ctx>, Json(r): Json<QueueReq>) -> Response {
     if !c.party.active() {
         return bad("The party has ended. Thanks for coming!");
     }
-    let guest = r.guest.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(40).collect::<String>();
+    let guest = r
+        .guest
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(40)
+        .collect::<String>();
     if guest.is_empty() {
         return bad("Missing guest id.");
     }
     let name = r
         .name
-        .map(|n| n.trim().chars().filter(|ch| !ch.is_control()).take(24).collect::<String>())
+        .map(|n| {
+            n.trim()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(24)
+                .collect::<String>()
+        })
         .filter(|n| !n.is_empty());
     let limit = Some(c.party.guest_limit());
-    match c.player.enqueue_guest(r.id, Guest { id: format!("phone-{guest}"), name, limit }) {
+    match c.player.enqueue_guest(
+        r.id,
+        Guest {
+            id: format!("phone-{guest}"),
+            name,
+            limit,
+        },
+    ) {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => bad(e),
     }
@@ -184,7 +222,10 @@ async fn art(State(c): State<Ctx>, Path(hash): Path<String>) -> Response {
     }
     match tokio::fs::read(c.lib.art.path_for(hash)).await {
         Ok(bytes) => (
-            [(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "max-age=31536000, immutable")],
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "max-age=31536000, immutable"),
+            ],
             bytes,
         )
             .into_response(),

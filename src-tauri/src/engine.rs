@@ -11,7 +11,7 @@
 //! "boundary" (output frame where each track starts), so the UI knows exactly
 //! which track is audible and its position.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender};
 use rubato::{FftFixedIn, Resampler};
@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
@@ -57,9 +57,17 @@ pub struct Hooks {
 
 #[allow(dead_code)]
 enum Cmd {
-    Load { track: TrackRef, start: f64, play: bool, requeue_current: bool },
+    Load {
+        track: TrackRef,
+        start: f64,
+        play: bool,
+        requeue_current: bool,
+    },
     Next,
-    Seek { track: TrackRef, secs: f64 },
+    Seek {
+        track: TrackRef,
+        secs: f64,
+    },
     Stop,
 }
 
@@ -124,7 +132,12 @@ impl Engine {
     }
 
     pub fn load(&self, track: TrackRef, start: f64, play: bool, requeue_current: bool) {
-        let _ = self.tx.send(Cmd::Load { track, start, play, requeue_current });
+        let _ = self.tx.send(Cmd::Load {
+            track,
+            start,
+            play,
+            requeue_current,
+        });
     }
     pub fn next(&self) {
         let _ = self.tx.send(Cmd::Next);
@@ -144,7 +157,9 @@ impl Engine {
         self.shared.paused.load(Ordering::SeqCst)
     }
     pub fn set_volume(&self, v: f32) {
-        self.shared.volume.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.shared
+            .volume
+            .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
     pub fn status(&self) -> Status {
@@ -155,10 +170,16 @@ impl Engine {
         }
         let ended = played >= self.shared.end_at.load(Ordering::Acquire);
         let cur = b.front().filter(|x| x.at <= played && !ended).copied();
-        let upcoming = b.iter().filter(|x| x.at > played).map(|x| x.track_id).collect();
+        let upcoming = b
+            .iter()
+            .filter(|x| x.at > played)
+            .map(|x| x.track_id)
+            .collect();
         Status {
             current: cur.map(|c| c.track_id),
-            position: cur.map(|c| c.offset + (played - c.at) as f64 / self.rate as f64).unwrap_or(0.0),
+            position: cur
+                .map(|c| c.offset + (played - c.at) as f64 / self.rate as f64)
+                .unwrap_or(0.0),
             upcoming,
         }
     }
@@ -168,7 +189,9 @@ type Producer = rtrb::Producer<f32>;
 
 fn open_output(sh: Arc<Shared>) -> Result<(cpal::Stream, Producer, u32, usize)> {
     let host = cpal::default_host();
-    let device = host.default_output_device().ok_or_else(|| anyhow!("no audio output device"))?;
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| anyhow!("no audio output device"))?;
     let cfg = device.default_output_config()?;
     let rate = cfg.sample_rate().0;
     let dev_ch = cfg.channels() as usize;
@@ -235,17 +258,36 @@ fn open_track(t: &TrackRef) -> Result<Active> {
     if let Some(ext) = t.path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
-    let fmt_opts = FormatOptions { enable_gapless: true, ..Default::default() };
-    let probed = symphonia::default::get_probe().format(&hint, mss, &fmt_opts, &MetadataOptions::default())?;
+    let fmt_opts = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+    let probed = symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &fmt_opts,
+        &MetadataOptions::default(),
+    )?;
     let format = probed.format;
     let track = format
         .tracks()
         .iter()
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| anyhow!("no audio track"))?;
-    let rate = track.codec_params.sample_rate.ok_or_else(|| anyhow!("unknown sample rate"))?;
-    let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
-    Ok(Active { id: t.id, track: track.id, format, decoder, rate, skip_frames: 0 })
+    let rate = track
+        .codec_params
+        .sample_rate
+        .ok_or_else(|| anyhow!("unknown sample rate"))?;
+    let decoder =
+        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    Ok(Active {
+        id: t.id,
+        track: track.id,
+        format,
+        decoder,
+        rate,
+        skip_frames: 0,
+    })
 }
 
 struct DecoderThread {
@@ -308,7 +350,12 @@ impl DecoderThread {
 
     fn handle(&mut self, c: Cmd) {
         match c {
-            Cmd::Load { track, start, play, requeue_current } => {
+            Cmd::Load {
+                track,
+                start,
+                play,
+                requeue_current,
+            } => {
                 self.flush(requeue_current);
                 self.cur = None;
                 self.sh.paused.store(!play, Ordering::SeqCst);
@@ -323,7 +370,12 @@ impl DecoderThread {
                 let secs = secs.max(0.0);
                 let upcoming = {
                     let played = self.sh.played.load(Ordering::Acquire);
-                    self.sh.boundaries.lock().unwrap().iter().any(|b| b.at > played)
+                    self.sh
+                        .boundaries
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|b| b.at > played)
                 };
                 let in_place = !upcoming && self.cur.as_ref().is_some_and(|c| c.id == track.id);
                 self.flush(false);
@@ -337,7 +389,10 @@ impl DecoderThread {
                     let id = cur.id;
                     let res = cur.format.seek(
                         SeekMode::Accurate,
-                        SeekTo::Time { time: Time::from(secs), track_id: Some(cur.track) },
+                        SeekTo::Time {
+                            time: Time::from(secs),
+                            track_id: Some(cur.track),
+                        },
                     );
                     cur.decoder.reset();
                     let offset = match res {
@@ -393,7 +448,11 @@ impl DecoderThread {
 
     fn push_boundary(&mut self, id: i64, offset: f64) {
         self.sh.end_at.store(u64::MAX, Ordering::Release);
-        self.sh.boundaries.lock().unwrap().push_back(Boundary { at: self.written, track_id: id, offset });
+        self.sh.boundaries.lock().unwrap().push_back(Boundary {
+            at: self.written,
+            track_id: id,
+            offset,
+        });
     }
 
     fn start_track(&mut self, t: TrackRef, start: f64) -> bool {
@@ -403,7 +462,10 @@ impl DecoderThread {
                 if start > 0.0 {
                     if let Ok(s) = a.format.seek(
                         SeekMode::Accurate,
-                        SeekTo::Time { time: Time::from(start), track_id: Some(a.track) },
+                        SeekTo::Time {
+                            time: Time::from(start),
+                            track_id: Some(a.track),
+                        },
                     ) {
                         a.decoder.reset();
                         a.skip_frames = s.required_ts.saturating_sub(s.actual_ts);
@@ -574,7 +636,9 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> Option<PathBuf> {
-        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
         p.exists().then_some(p)
     }
 
@@ -582,7 +646,10 @@ mod tests {
     fn render(files: &[&str], out_rate: u32) -> Option<Vec<f32>> {
         let mut refs: VecDeque<TrackRef> = VecDeque::new();
         for (i, f) in files.iter().enumerate() {
-            refs.push_back(TrackRef { id: i as i64, path: fixture(f)? });
+            refs.push_back(TrackRef {
+                id: i as i64,
+                path: fixture(f)?,
+            });
         }
         let first = refs.pop_front()?;
         let rest = Mutex::new(refs);
@@ -602,7 +669,12 @@ mod tests {
             error: Box::new(|_, m| panic!("decode error: {m}")),
         };
         let mut d = DecoderThread::new(sh.clone(), prod, out_rate, 2, hooks);
-        d.handle(Cmd::Load { track: first, start: 0.0, play: true, requeue_current: false });
+        d.handle(Cmd::Load {
+            track: first,
+            start: 0.0,
+            play: true,
+            requeue_current: false,
+        });
         while d.cur.is_some() {
             d.decode_step();
         }
@@ -617,19 +689,29 @@ mod tests {
 
     #[test]
     fn flac_split_is_sample_exact() {
-        let (Some(whole), Some(split)) = (render(&["whole.flac"], 44100), render(&["a.flac", "b.flac"], 44100)) else {
+        let (Some(whole), Some(split)) = (
+            render(&["whole.flac"], 44100),
+            render(&["a.flac", "b.flac"], 44100),
+        ) else {
             eprintln!("fixtures missing; run scripts/make-fixtures.sh");
             return;
         };
         assert_eq!(whole.len(), 264_600, "whole file length");
         assert_eq!(split.len(), whole.len(), "gap or overlap between tracks");
-        let max = whole.iter().zip(&split).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let max = whole
+            .iter()
+            .zip(&split)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
         assert!(max < 1e-6, "split playback differs from original by {max}");
     }
 
     #[test]
     fn mp3_split_is_gapless() {
-        let (Some(whole), Some(split)) = (render(&["whole.mp3"], 44100), render(&["a.mp3", "b.mp3"], 44100)) else {
+        let (Some(whole), Some(split)) = (
+            render(&["whole.mp3"], 44100),
+            render(&["a.mp3", "b.mp3"], 44100),
+        ) else {
             return;
         };
         eprintln!("mp3 whole={} split={}", whole.len(), split.len());
@@ -638,27 +720,50 @@ mod tests {
         assert_eq!(whole.len(), 264_600, "whole length");
         // No click or silence at the join (3s = sample 132300).
         let j = 132_300usize;
-        let max_step = split[j - 200..j + 200].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        let max_step = split[j - 200..j + 200]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0f32, f32::max);
         assert!(max_step < 0.03, "discontinuity at join: {max_step}");
     }
 
     #[test]
     fn resampled_join_is_continuous() {
-        let Some(out) = render(&["a.flac", "b.flac"], 48000) else { return };
+        let Some(out) = render(&["a.flac", "b.flac"], 48000) else {
+            return;
+        };
         let expected = 6 * 48000;
-        assert!((out.len() as i64 - expected).abs() < 2048, "length {} vs {expected}", out.len());
+        assert!(
+            (out.len() as i64 - expected).abs() < 2048,
+            "length {} vs {expected}",
+            out.len()
+        );
         // 441 Hz at amplitude 1/8 moves at most ~0.0072 per sample at 48 kHz.
-        let max_step = out[2048..out.len() - 2048].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
-        assert!(max_step < 0.012, "discontinuity in resampled stream: {max_step}");
+        let max_step = out[2048..out.len() - 2048]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_step < 0.012,
+            "discontinuity in resampled stream: {max_step}"
+        );
     }
 
     #[test]
     fn seek_lands_on_the_right_sample() {
-        let Some(path) = fixture("whole.flac") else { return };
+        let Some(path) = fixture("whole.flac") else {
+            return;
+        };
         let mut a = open_track(&TrackRef { id: 1, path }).unwrap();
         let s = a
             .format
-            .seek(SeekMode::Accurate, SeekTo::Time { time: Time::from(2.5), track_id: Some(a.track) })
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: Time::from(2.5),
+                    track_id: Some(a.track),
+                },
+            )
             .unwrap();
         assert_eq!(s.required_ts, 110_250);
         assert!(s.actual_ts <= s.required_ts);
@@ -669,7 +774,9 @@ mod tests {
     #[test]
     #[ignore]
     fn live_device_plays_through_queue() {
-        let (Some(a), Some(b)) = (fixture("a.flac"), fixture("b.flac")) else { return };
+        let (Some(a), Some(b)) = (fixture("a.flac"), fixture("b.flac")) else {
+            return;
+        };
         let next = Mutex::new(Some(TrackRef { id: 2, path: b }));
         let hooks = Hooks {
             next: Box::new(move || next.lock().unwrap().take()),
@@ -685,7 +792,13 @@ mod tests {
         while t0.elapsed() < Duration::from_secs(9) {
             let s = e.status();
             if seen.last() != Some(&s.current) {
-                eprintln!("{:>5.2}s: now {:?} at {:.2}s, upcoming {:?}", t0.elapsed().as_secs_f64(), s.current, s.position, s.upcoming);
+                eprintln!(
+                    "{:>5.2}s: now {:?} at {:.2}s, upcoming {:?}",
+                    t0.elapsed().as_secs_f64(),
+                    s.current,
+                    s.position,
+                    s.upcoming
+                );
                 seen.push(s.current);
                 last_pos = -1.0;
             }

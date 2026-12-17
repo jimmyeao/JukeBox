@@ -5,14 +5,22 @@
 use crate::db::Db;
 use crate::party::Party;
 use crate::player::Player;
-use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
+use souvlaki::{
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Start the media controls on their own thread. `hwnd` is the main window
 /// handle (required on Windows; ignored elsewhere).
-pub fn start(player: Arc<Player>, party: Arc<Party>, db: Arc<Db>, art_dir: PathBuf, hwnd: Option<usize>) {
+pub fn start(
+    player: Arc<Player>,
+    party: Arc<Party>,
+    db: Arc<Db>,
+    art_dir: PathBuf,
+    hwnd: Option<usize>,
+) {
     std::thread::Builder::new()
         .name("media-controls".into())
         .spawn(move || {
@@ -23,7 +31,13 @@ pub fn start(player: Arc<Player>, party: Arc<Party>, db: Arc<Db>, art_dir: PathB
         .ok();
 }
 
-fn run(player: Arc<Player>, party: Arc<Party>, db: Arc<Db>, art_dir: PathBuf, hwnd: Option<usize>) -> Result<(), String> {
+fn run(
+    player: Arc<Player>,
+    party: Arc<Party>,
+    db: Arc<Db>,
+    art_dir: PathBuf,
+    hwnd: Option<usize>,
+) -> Result<(), String> {
     let config = PlatformConfig {
         dbus_name: "jukebox",
         display_name: "JukeBox",
@@ -40,13 +54,19 @@ fn run(player: Arc<Player>, party: Arc<Party>, db: Arc<Db>, art_dir: PathBuf, hw
             let r = match ev {
                 MediaControlEvent::Toggle => p.toggle(),
                 MediaControlEvent::Play if !p.state().playing => p.toggle(),
-                MediaControlEvent::Pause | MediaControlEvent::Stop if p.state().playing => p.toggle(),
+                MediaControlEvent::Pause | MediaControlEvent::Stop if p.state().playing => {
+                    p.toggle()
+                }
                 MediaControlEvent::Next => p.next(),
                 MediaControlEvent::Previous => p.prev(),
                 MediaControlEvent::SetPosition(MediaPosition(d)) => p.seek(d.as_secs_f64()),
                 MediaControlEvent::SeekBy(dir, d) => {
                     let s = d.as_secs_f64();
-                    let delta = if matches!(dir, souvlaki::SeekDirection::Forward) { s } else { -s };
+                    let delta = if matches!(dir, souvlaki::SeekDirection::Forward) {
+                        s
+                    } else {
+                        -s
+                    };
                     p.seek((p.state().position + delta).max(0.0))
                 }
                 _ => Ok(()),

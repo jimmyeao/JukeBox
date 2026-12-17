@@ -26,7 +26,10 @@ pub fn is_timed(s: &str) -> bool {
     s.lines()
         .filter(|l| {
             let b = l.trim_start().as_bytes();
-            b.len() > 6 && b[0] == b'[' && b[1].is_ascii_digit() && b.iter().skip(1).take(3).any(|&c| c == b':')
+            b.len() > 6
+                && b[0] == b'['
+                && b[1].is_ascii_digit()
+                && b.iter().skip(1).take(3).any(|&c| c == b':')
         })
         .count()
         >= 3
@@ -35,7 +38,15 @@ pub fn is_timed(s: &str) -> bool {
 /// Cached or freshly fetched timed lyrics for this song, if LRCLIB has them.
 pub fn timed_lyrics(cache_dir: &Path, t: &TrackInfo) -> Option<String> {
     let artist = crate::metadata::primary_artist(&t.artist);
-    let key = crate::art::hash(format!("{}\u{1}{}\u{1}{}", artist.to_lowercase(), t.title.to_lowercase(), t.duration.round()).as_bytes());
+    let key = crate::art::hash(
+        format!(
+            "{}\u{1}{}\u{1}{}",
+            artist.to_lowercase(),
+            t.title.to_lowercase(),
+            t.duration.round()
+        )
+        .as_bytes(),
+    );
     let hit = cache_dir.join(format!("{key}.lrc"));
     let miss = cache_dir.join(format!("{key}.none"));
     if let Ok(s) = std::fs::read_to_string(&hit) {
@@ -76,7 +87,9 @@ fn fetch(artist: &str, title: &str, secs: f64) -> anyhow::Result<Option<String>>
         if h.instrumental == Some(true) {
             return None;
         }
-        let close = h.duration.is_some_and(|d| (d - secs).abs() <= MAX_LENGTH_DIFF);
+        let close = h
+            .duration
+            .is_some_and(|d| (d - secs).abs() <= MAX_LENGTH_DIFF);
         h.synced_lyrics.filter(|s| close && is_timed(s))
     };
     // Exact match first (LRCLIB matches the length itself, within a couple of seconds).
@@ -114,7 +127,9 @@ mod tests {
     #[test]
     fn spots_timed_lyrics() {
         assert!(is_timed("[00:12.34] a\n[00:15.00] b\n[01:02.10] c"));
-        assert!(!is_timed("Something's got a hold of me lately\nNo, I don't know myself anymore"));
+        assert!(!is_timed(
+            "Something's got a hold of me lately\nNo, I don't know myself anymore"
+        ));
         assert!(!is_timed("[ar:Someone]\n[ti:Song]\nplain"));
     }
 

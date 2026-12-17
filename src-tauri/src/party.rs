@@ -14,7 +14,8 @@ use tauri::{AppHandle, Emitter};
 
 const UNLOCK_FOR: Duration = Duration::from_secs(120);
 
-pub const HOST_ONLY: &str = "Only the host can do that during a party. Tap the lock to enter the PIN.";
+pub const HOST_ONLY: &str =
+    "Only the host can do that during a party. Tap the lock to enter the PIN.";
 
 struct St {
     active: bool,
@@ -34,7 +35,9 @@ impl St {
         if let Some(t) = self.cooldown_until {
             let left = t.saturating_duration_since(Instant::now()).as_secs();
             if left > 0 {
-                return Err(format!("Too many wrong tries. Try again in {left} seconds."));
+                return Err(format!(
+                    "Too many wrong tries. Try again in {left} seconds."
+                ));
             }
         }
         if self.pin_hash.as_deref() == Some(&hash_pin(pin)) {
@@ -85,15 +88,25 @@ impl Party {
         let st = St {
             active: db.setting("party_active").as_deref() == Some("1"),
             pin_hash: db.setting("party_pin"),
-            guest_limit: db.setting("party_guest_limit").and_then(|v| v.parse().ok()).unwrap_or(3),
-            idle_secs: db.setting("party_idle_secs").and_then(|v| v.parse().ok()).unwrap_or(60),
+            guest_limit: db
+                .setting("party_guest_limit")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3),
+            idle_secs: db
+                .setting("party_idle_secs")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
             unlocked_until: None,
             remote_url: None,
             qr_svg: None,
             failed: 0,
             cooldown_until: None,
         };
-        Arc::new(Self { st: Mutex::new(st), db, app })
+        Arc::new(Self {
+            st: Mutex::new(st),
+            db,
+            app,
+        })
     }
 
     fn lock_st(&self) -> std::sync::MutexGuard<'_, St> {
@@ -137,7 +150,11 @@ impl Party {
     }
 
     pub fn require_host(&self) -> Result<(), String> {
-        if self.host_ok() { Ok(()) } else { Err(HOST_ONLY.into()) }
+        if self.host_ok() {
+            Ok(())
+        } else {
+            Err(HOST_ONLY.into())
+        }
     }
 
     pub fn set_remote(&self, url: String, qr_svg: String) {
@@ -200,8 +217,10 @@ impl Party {
         let mut st = self.lock_st();
         st.guest_limit = guest_limit.clamp(1, 20);
         st.idle_secs = idle_secs.clamp(15, 600);
-        self.db.set_setting("party_guest_limit", &st.guest_limit.to_string());
-        self.db.set_setting("party_idle_secs", &st.idle_secs.to_string());
+        self.db
+            .set_setting("party_guest_limit", &st.guest_limit.to_string());
+        self.db
+            .set_setting("party_idle_secs", &st.idle_secs.to_string());
         drop(st);
         self.changed();
         Ok(())
