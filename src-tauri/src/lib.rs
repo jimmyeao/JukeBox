@@ -3,6 +3,7 @@ mod commands;
 mod db;
 mod engine;
 mod library;
+mod media;
 mod lyrics_online;
 mod metadata;
 mod party;
@@ -60,6 +61,14 @@ pub fn run() {
                 });
             }
             let player = player::Player::start(app.handle().clone(), db.clone());
+            {
+                // Media keys, the Windows media flyout and the lock screen.
+                #[cfg(windows)]
+                let hwnd = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as usize);
+                #[cfg(not(windows))]
+                let hwnd = None;
+                media::start(player.clone(), party.clone(), db.clone(), dir.join("art"), hwnd);
+            }
             // Pick up changes made while we were closed.
             lib.scan(app.handle().clone());
             if db.setting("art_checked").as_deref() != Some("1") {
