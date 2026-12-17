@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronDown, MicVocal, RefreshCw, Sparkles, Lock, LockOpen, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from "lucide-react";
-import { api, artUrl, fmt } from "../lib/api";
+import { ChevronDown, ExternalLink, MicVocal, RefreshCw, Sparkles, Lock, LockOpen, Pause, Play, SkipBack, SkipForward, Volume1, Volume2, VolumeX, X } from "lucide-react";
+import { api, artUrl, fmt, type SpTrack } from "../lib/api";
 import { useLibrary } from "../state/library";
 import { usePlayer } from "../state/player";
 import { albumColors, Cover } from "./Cover";
@@ -143,9 +143,8 @@ export function PlayerBar() {
       {st ? (
         <button
           className="np-mini"
-          onClick={() => st.url && void openUrl(st.url)}
-          aria-label={`${st.name} by ${st.artists}, playing from Spotify. Open in Spotify`}
-          title="Open in Spotify"
+          onClick={() => setNowPlaying(true)}
+          aria-label={`${st.name} by ${st.artists}, from Spotify. Open Now Playing`}
         >
           {st.image ? (
             <img src={st.image} alt="" width={64} height={64} style={{ borderRadius: 10, objectFit: "cover", flexShrink: 0 }} />
@@ -304,8 +303,48 @@ function parseLyrics(raw: string): Lyrics {
 /** Versions without vocals often carry the vocal version's lyrics tag. */
 const INSTRUMENTAL = /\b(instrumental|karaoke|backing track)\b|\(inst\.?\)/i;
 
+/**
+ * Now Playing for a Spotify song playing in JukeBox: cover, title, controls
+ * and a link back to Spotify. No visuals or lyrics: Spotify's terms forbid
+ * syncing visuals to its songs.
+ */
+function SpotifyNowPlayingView({ track: t, album, onClose }: { track: SpTrack; album: string; onClose: () => void }) {
+  return (
+    <div className="now-playing" role="dialog" aria-label="Now Playing">
+      <button className="icon-btn np-close" aria-label="Close Now Playing" onClick={onClose}>
+        <ChevronDown size={32} />
+      </button>
+      <div className="np-body no-lyrics">
+        <div className="np-left">
+          <div className="np-art">
+            {t.image ? (
+              <img src={t.image.replace(/ab67616d0000(1e02|4851)/, "ab67616d0000b273")} alt={`${album} by ${t.artists}`} style={{ width: "100%", borderRadius: 24, display: "block", aspectRatio: "1", objectFit: "cover" }} />
+            ) : (
+              <Cover radius={24} />
+            )}
+          </div>
+          <FitText className="np-title" text={t.name} min={22} max={52} lines={2} />
+          <p className="np-artist">
+            {t.artists}
+            {album && <span className="muted">, {album}</span>}
+          </p>
+          <Seek />
+          <Transport big />
+          <Volume />
+          {t.url && (
+            <button className="btn btn-ghost np-spotify-link" onClick={() => void openUrl(t.url!)}>
+              <ExternalLink size={18} /> Open in Spotify
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function NowPlaying() {
   const { s, current, queue, nowPlayingOpen, setNowPlaying } = usePlayer();
+  const sp = useSpotify();
   const { album } = useLibrary();
   const [lyrics, setLyrics] = useState<Lyrics | null>(null);
   const [showLyrics, setShowLyrics] = useState(() => localStorage.getItem("jb-lyrics") !== "off");
@@ -381,6 +420,7 @@ export function NowPlaying() {
   }, [nowPlayingOpen, setNowPlaying]);
 
   if (!nowPlayingOpen) return null;
+  if (sp.active?.track) return <SpotifyNowPlayingView track={sp.active.track} album={sp.active.track.album} onClose={() => setNowPlaying(false)} />;
   const al = current ? album(current.albumId) : undefined;
   const next = queue[0]?.track;
 
