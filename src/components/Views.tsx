@@ -6,6 +6,7 @@ import { UNKNOWN, useLibrary, type Genre } from "../state/library";
 import { useCurrentId } from "../state/player";
 import { useLocked } from "../state/party";
 import { PartyView } from "./Party";
+import { AddToPlaylist, PlaylistDetail, PlaylistsView } from "./Playlists";
 import { albumColors, Cover } from "./Cover";
 import { TrackRow } from "./TrackRow";
 import { FitText } from "./FitText";
@@ -21,6 +22,8 @@ export type Route =
   | { view: "songs" }
   | { view: "sources" }
   | { view: "party" }
+  | { view: "playlists" }
+  | { view: "playlist"; id: number }
   | { view: "album"; id: number }
   | { view: "genre"; name: string }
   | { view: "artist"; name: string }
@@ -92,7 +95,7 @@ function GenreTile({ g, nav }: { g: Genre; nav: Nav }) {
   );
 }
 
-function PlayButtons({ ids, queueLabel = "Queue album" }: { ids: number[]; queueLabel?: string }) {
+function PlayButtons({ ids, queueLabel = "Queue album", what = "this album" }: { ids: number[]; queueLabel?: string; what?: string }) {
   const run = useRun();
   const toast = useToast();
   if (useLocked()) return <p className="muted guest-hint">Tap a song to add it to the queue.</p>;
@@ -107,6 +110,7 @@ function PlayButtons({ ids, queueLabel = "Queue album" }: { ids: number[]; queue
       >
         <ListPlus size={20} /> {queueLabel}
       </button>
+      <AddToPlaylist ids={ids} label={`Add ${what} to a playlist`} big />
     </div>
   );
 }
@@ -571,6 +575,10 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
       return <Sources />;
     case "party":
       return <PartyView nav={nav} />;
+    case "playlists":
+      return <PlaylistsView onOpen={(id) => nav({ view: "playlist", id })} />;
+    case "playlist":
+      return <PlaylistDetail id={route.id} onBack={() => nav({ view: "playlists" })} />;
     case "albums": {
       const sorted = [...lib.albums].sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
       return (

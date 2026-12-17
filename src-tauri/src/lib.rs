@@ -176,6 +176,14 @@ pub fn run() {
             commands::party_lock,
             commands::party_options,
             commands::party_change_pin,
+            commands::playlists,
+            commands::playlist_create,
+            commands::playlist_rename,
+            commands::playlist_delete,
+            commands::playlist_add,
+            commands::playlist_set,
+            commands::playlist_export,
+            commands::playlist_import,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

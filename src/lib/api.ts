@@ -30,6 +30,16 @@ export type Track = {
   addedAt: number;
 };
 
+export type Playlist = {
+  id: number;
+  name: string;
+  updatedAt: number;
+  /** Songs available now, in order. */
+  trackIds: number[];
+  /** Songs whose files can't be found right now (offline share, moved). */
+  missing: number;
+};
+
 export type Source = { id: number; path: string; trackCount: number };
 export type ScanStatus = { running: boolean; done: number; total: number; phase: string };
 
@@ -116,6 +126,17 @@ export const api = {
   lookupEnable: (on: boolean) => invoke<void>("lookup_enable", { on }),
   lookupRun: () => invoke<void>("lookup_run"),
 
+  playlists: () => invoke<Playlist[]>("playlists"),
+  playlistCreate: (name: string, ids: number[] = []) => invoke<number>("playlist_create", { name, ids }),
+  playlistRename: (id: number, name: string) => invoke<void>("playlist_rename", { id, name }),
+  playlistDelete: (id: number) => invoke<void>("playlist_delete", { id }),
+  /** Appends songs not already in the playlist; resolves to how many were added. */
+  playlistAdd: (id: number, ids: number[]) => invoke<number>("playlist_add", { id, ids }),
+  /** Sets the order of the playlist's available songs (moves and removals). */
+  playlistSet: (id: number, ids: number[]) => invoke<void>("playlist_set", { id, ids }),
+  playlistExport: (id: number, path: string) => invoke<void>("playlist_export", { id, path }),
+  playlistImport: (path: string) => invoke<[number, number]>("playlist_import", { path }),
+
   party: () => invoke<PartyState>("party_state"),
   partyStart: (pin?: string) => invoke<void>("party_start", { pin: pin ?? null }),
   partyStop: (pin: string) => invoke<void>("party_stop", { pin }),
@@ -134,6 +155,7 @@ export const on = {
   scan: (f: (s: ScanStatus) => void) => listen<ScanStatus>("library://scan", (e) => f(e.payload)),
   update: (f: (s: UpdateStatus) => void) => listen<UpdateStatus>("update://status", (e) => f(e.payload)),
   lookup: (f: (s: LookupStatus) => void) => listen<LookupStatus>("lookup://status", (e) => f(e.payload)),
+  playlists: (f: () => void) => listen("playlists://changed", () => f()),
   party: (f: (s: PartyState) => void) => listen<PartyState>("party://state", (e) => f(e.payload)),
 };
 

@@ -7,6 +7,7 @@ import { albumColors, Cover } from "./Cover";
 import { useToast } from "./Toast";
 import { useLocked } from "../state/party";
 import { useIdle, VideoStage } from "../viz/VideoStage";
+import { SaveQueue } from "./Playlists";
 import { usePlaybackClock } from "../viz/clock";
 
 // three.js loads only when visuals are first shown.
@@ -209,6 +210,7 @@ export function QueueRail() {
           </li>
         ))}
       </ol>
+      <SaveQueue ids={[...(current ? [current.id] : []), ...queue.map((q) => q.track.id)]} />
       {party.active && (
         <div className="rail-qr">
           <PartyQr size={150} />

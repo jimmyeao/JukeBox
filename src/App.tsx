@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Disc3, FolderOpen, Home, Mic2, Music, PartyPopper, Search, Shapes } from "lucide-react";
+import { Disc3, FolderOpen, Home, ListMusic, Mic2, Music, PartyPopper, Search, Shapes } from "lucide-react";
 import "@fontsource-variable/unbounded";
 import "@fontsource-variable/manrope";
 import "./App.css";
@@ -18,6 +18,7 @@ const navItems = [
   { view: "artists", label: "Artists", icon: Mic2 },
   { view: "songs", label: "Songs", icon: Music },
   { view: "genres", label: "Genres", icon: Shapes },
+  { view: "playlists", label: "Playlists", icon: ListMusic },
 ] as const;
 
 function Shell() {
@@ -58,7 +59,7 @@ function Shell() {
   };
 
   const top =
-    route.view === "album" ? "albums" : route.view === "genre" ? "genres" : route.view === "artist" ? "artists" : route.view;
+    route.view === "album" ? "albums" : route.view === "genre" ? "genres" : route.view === "artist" ? "artists" : route.view === "playlist" ? "playlists" : route.view;
 
   return (
     <div className="app">

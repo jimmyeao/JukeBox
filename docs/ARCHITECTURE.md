@@ -165,6 +165,7 @@ Original plan:
    follow the music's phrasing. *(done; see §8c)*
 6b. **DJ mixing**: transitions placed on phrase boundaries from the song
    analysis (next).
+6b2. **Playlists**: *(done; see §8d)*
 6c. **Visuals settings**: hide or favourite looks, change rate, captions.
 7. **Packaging**: MSI, updater *(done)*, code signing (Azure Trusted Signing;
    later).
@@ -242,6 +243,21 @@ Original plan:
   analysis.
 - **Flashing:** scenes avoid full-screen brightness flashes on kicks (WCAG 2.3.1). Kicks change scale and position,
   not the brightness of the whole screen.
+
+## 8d. Playlists (as built)
+
+- JukeBox's own playlists, for songs from owned sources (local folders now;
+  Plex, Jellyfin and Subsonic later). Spotify songs go in the user's Spotify
+  playlists instead (see §3): its terms forbid keeping Spotify tracks in our
+  database or mixing them with other audio.
+- Stored by file path (`playlists`, `playlist_items` in db.rs), not track id,
+  so a song keeps its place through a rescan or while its NAS is offline; it is
+  hidden and counted as "offline or moved" until it returns.
+- Add from any song, album or hero (plus-circle menu), save the queue from the
+  Up next rail, drag (or arrow keys on the grip) to reorder, rename, delete
+  with a confirm step, export and import M3U. All edits are host-only.
+- Dev: `ui-preview.html` runs the real UI in a browser on a made-up library
+  through Tauri's IPC mock (`src/dev/uiPreview.tsx`); not in the app build.
 
 ## 9. Open questions
 - Does a "product" include venue use? If so, streaming services are out for

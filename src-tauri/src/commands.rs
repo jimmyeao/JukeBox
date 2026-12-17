@@ -1,4 +1,4 @@
-use crate::db::{AlbumDto, SourceDto, TrackDto};
+use crate::db::{AlbumDto, PlaylistDto, SourceDto, TrackDto};
 use crate::library::{Library, ScanStatus};
 use crate::metadata::{Lookup, LookupStatus};
 use crate::party::{Party, PartyState};
@@ -6,7 +6,7 @@ use crate::player::{Guest, Player, PlayerState};
 use crate::remote;
 use serde::Serialize;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 type Lib<'a> = State<'a, Arc<Library>>;
 type Pl<'a> = State<'a, Arc<Player>>;
@@ -290,4 +290,149 @@ pub async fn update_install(app: AppHandle, party: Pa<'_>) -> Result<(), String>
 #[tauri::command]
 pub fn viz_enable(p: Pl, on: bool) {
     p.set_viz(on);
+}
+
+// ---------- playlists ----------
+
+fn playlists_changed(app: &AppHandle) {
+    let _ = app.emit("playlists://changed", ());
+}
+
+fn playlist_name(name: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("Give the playlist a name.".into());
+    }
+    Ok(n.chars().take(100).collect())
+}
+
+#[tauri::command]
+pub fn playlists(lib: Lib) -> Result<Vec<PlaylistDto>, String> {
+    lib.db.playlists().map_err(err)
+}
+#[tauri::command]
+pub fn playlist_create(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    name: String,
+    ids: Vec<i64>,
+) -> Result<i64, String> {
+    party.require_host()?;
+    let id = lib
+        .db
+        .create_playlist(&playlist_name(&name)?)
+        .map_err(err)?;
+    lib.db.add_to_playlist(id, &ids).map_err(err)?;
+    playlists_changed(&app);
+    Ok(id)
+}
+#[tauri::command]
+pub fn playlist_rename(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    id: i64,
+    name: String,
+) -> Result<(), String> {
+    party.require_host()?;
+    lib.db
+        .rename_playlist(id, &playlist_name(&name)?)
+        .map_err(err)?;
+    playlists_changed(&app);
+    Ok(())
+}
+#[tauri::command]
+pub fn playlist_delete(app: AppHandle, lib: Lib, party: Pa, id: i64) -> Result<(), String> {
+    party.require_host()?;
+    lib.db.delete_playlist(id).map_err(err)?;
+    playlists_changed(&app);
+    Ok(())
+}
+#[tauri::command]
+pub fn playlist_add(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    id: i64,
+    ids: Vec<i64>,
+) -> Result<usize, String> {
+    party.require_host()?;
+    let n = lib.db.add_to_playlist(id, &ids).map_err(err)?;
+    playlists_changed(&app);
+    Ok(n)
+}
+#[tauri::command]
+pub fn playlist_set(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    id: i64,
+    ids: Vec<i64>,
+) -> Result<(), String> {
+    party.require_host()?;
+    lib.db.set_playlist(id, &ids).map_err(err)?;
+    playlists_changed(&app);
+    Ok(())
+}
+
+/// Saves a playlist as an extended M3U file (UTF-8), which most players open.
+#[tauri::command]
+pub fn playlist_export(lib: Lib, party: Pa, id: i64, path: String) -> Result<(), String> {
+    party.require_host()?;
+    let mut out = String::from("#EXTM3U\n");
+    for (file, artist, title, secs) in lib.db.playlist_paths(id).map_err(err)? {
+        if !title.is_empty() {
+            out += &format!("#EXTINF:{},{} - {}\n", secs.round() as i64, artist, title);
+        }
+        out += &file;
+        out += "\n";
+    }
+    std::fs::write(&path, out).map_err(|e| format!("Couldn't save the playlist: {e}"))
+}
+
+/// Makes a playlist from an M3U file. Songs must already be in the library.
+/// Returns the new playlist's id and how many entries weren't found.
+#[tauri::command]
+pub fn playlist_import(
+    app: AppHandle,
+    lib: Lib,
+    party: Pa,
+    path: String,
+) -> Result<(i64, usize), String> {
+    party.require_host()?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("Couldn't open the playlist: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let file = std::path::Path::new(&path);
+    let dir = file.parent().unwrap_or(std::path::Path::new(""));
+    let (mut ids, mut missing) = (Vec::new(), 0);
+    for line in text
+        .lines()
+        .map(|l| l.trim().trim_start_matches('\u{feff}'))
+    {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let p = std::path::Path::new(line);
+        let full = if p.is_absolute() || line.starts_with("\\\\") {
+            p.to_path_buf()
+        } else {
+            dir.join(p)
+        };
+        match lib.db.track_by_path(&full.to_string_lossy()) {
+            Some(id) => ids.push(id),
+            None => missing += 1,
+        }
+    }
+    let name = file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Imported".into());
+    let id = lib
+        .db
+        .create_playlist(&playlist_name(&name)?)
+        .map_err(err)?;
+    lib.db.add_to_playlist(id, &ids).map_err(err)?;
+    playlists_changed(&app);
+    Ok((id, missing))
 }
