@@ -155,6 +155,12 @@ Original plan:
 4. **Party mode**: kiosk, host PIN, LAN web remote with QR code. *(done;
    see §6)*
 5. **Metadata lookup**: MusicBrainz and Cover Art Archive for missing tags.
+   *(done: opt-in, gaps only. Genres are looked up per artist, trying the full
+   credit and then the main artist. Artwork per album via the release group.
+   Hits and misses are cached in `mb_artist`/`mb_album`, and misses are
+   re-checked after 30 days. At most 1 request a second with a generic
+   User-Agent. Songs with no artist tag need audio fingerprinting (AcoustID),
+   which is not built.)*
 6. **Videos**: local music videos in the queue.
 7. **Packaging**: MSI, updater, code signing (Azure Trusted Signing).
 8. **Sources wave 2**: Jellyfin/Subsonic and radio, then Spotify (controller, bring your own client ID) and Tidal (previews).

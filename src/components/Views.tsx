@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { ArrowLeft, FolderPlus, ListPlus, Play, RefreshCw, Shuffle, Trash2 } from "lucide-react";
+import { ArrowLeft, FolderPlus, Globe, ListPlus, Play, RefreshCw, Shuffle, Trash2 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type Album, type Track } from "../lib/api";
+import { api, on, type Album, type LookupStatus, type Track } from "../lib/api";
 import { UNKNOWN, useLibrary, type Genre } from "../state/library";
 import { useCurrentId } from "../state/player";
 import { useLocked } from "../state/party";
@@ -270,6 +270,76 @@ function ScanBar() {
   );
 }
 
+/** Opt-in: fill missing genres and artwork from MusicBrainz. */
+function MissingDetails() {
+  const run = useRun();
+  const [s, setS] = useState<LookupStatus | null>(null);
+  useEffect(() => {
+    api.lookup().then(setS);
+    const u = on.lookup(setS);
+    return () => {
+      u.then((f) => f());
+    };
+  }, []);
+  if (!s) return null;
+  const nothingMissing = s.missingGenre === 0 && s.missingArt === 0;
+  const pct = s.total ? (s.done / s.total) * 100 : 0;
+  return (
+    <section className="section lookup">
+      <div className="section-head">
+        <h2>Missing details</h2>
+      </div>
+      <p className="lede">
+        {nothingMissing
+          ? "Every song has a genre and every album has artwork."
+          : `${plural(s.missingGenre, "song")} without a genre and ${plural(s.missingArt, "album")} without artwork.`}{" "}
+        JukeBox can fill these gaps from MusicBrainz and the Cover Art Archive. It sends artist and album names,
+        never touches your files, and never replaces tags you already have.
+      </p>
+      <label className="toggle lookup-toggle">
+        <input type="checkbox" checked={s.enabled} onChange={(e) => run(api.lookupEnable(e.target.checked))} />
+        <span className="toggle-ui" aria-hidden />
+        <span>
+          <strong>Fill in missing genres and artwork online</strong>
+          <span className="track-sub">Runs now and after every scan. It takes about a second per artist or album.</span>
+        </span>
+      </label>
+      {s.running ? (
+        <div className="scan-bar" role="status">
+          <div className="scan-text">
+            <span>{s.phase}</span>
+            <span className="muted">
+              {s.done.toLocaleString()} of {s.total.toLocaleString()}
+            </span>
+          </div>
+          <div className="scan-track">
+            <div className="scan-fill" style={{ width: `${pct}%` }} />
+          </div>
+          <p className="muted small found">
+            Found so far: genres for {plural(s.foundGenres, "song")}, artwork for {plural(s.foundArt, "album")}.
+          </p>
+        </div>
+      ) : (
+        s.enabled &&
+        !nothingMissing && (
+          <div className="hero-actions">
+            <button className="btn btn-ghost" onClick={() => run(api.lookupRun())}>
+              <Globe size={18} /> Look up again
+            </button>
+            {s.phase === "Done" && (
+              <span className="muted small lookup-result">
+                Last run found genres for {plural(s.foundGenres, "song")} and artwork for {plural(s.foundArt, "album")}.
+                What's left isn't in MusicBrainz yet, so it will be checked again in 30 days.
+              </span>
+            )}
+            {s.phase.startsWith("Stopped") && <span className="form-error small">{s.phase}</span>}
+          </div>
+        )
+      )}
+    </section>
+  );
+}
+
 function Sources() {
   const lib = useLibrary();
   const run = useRun();
@@ -339,6 +409,7 @@ function Sources() {
           </button>
         )}
       </div>
+      {lib.sources.length > 0 && <MissingDetails />}
     </>
   );
 }

@@ -3,13 +3,14 @@ mod commands;
 mod db;
 mod engine;
 mod library;
+mod metadata;
 mod party;
 mod player;
 mod remote;
 
 use std::sync::Arc;
 use tauri::http::{Response, StatusCode};
-use tauri::Manager;
+use tauri::{Listener, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -43,6 +44,16 @@ pub fn run() {
             let art = Arc::new(art::ArtCache::new(dir.join("art")));
             let lib = Arc::new(library::Library::new(db.clone(), art));
             let party = party::Party::new(db.clone(), app.handle().clone());
+            let lookup = metadata::Lookup::new(lib.clone());
+            {
+                // After each scan, fill gaps online if the host opted in.
+                let (lookup, handle) = (lookup.clone(), app.handle().clone());
+                app.listen("library://scan-done", move |_| {
+                    if lookup.enabled() {
+                        lookup.start(handle.clone());
+                    }
+                });
+            }
             let player = player::Player::start(app.handle().clone(), db);
             // Pick up changes made while we were closed.
             lib.scan(app.handle().clone());
@@ -53,6 +64,7 @@ pub fn run() {
             app.manage(lib);
             app.manage(player);
             app.manage(party);
+            app.manage(lookup);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -74,6 +86,9 @@ pub fn run() {
             commands::player_seek,
             commands::player_volume,
             commands::player_auto_dj,
+            commands::lookup_status,
+            commands::lookup_enable,
+            commands::lookup_run,
             commands::party_state,
             commands::party_start,
             commands::party_stop,

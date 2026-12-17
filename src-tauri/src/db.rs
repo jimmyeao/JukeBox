@@ -148,6 +148,19 @@ CREATE INDEX IF NOT EXISTS tracks_album ON tracks(album_id);
 CREATE INDEX IF NOT EXISTS tracks_genre ON tracks(genre);
 CREATE INDEX IF NOT EXISTS tracks_source ON tracks(source_id);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- MusicBrainz look-ups already made (hits and misses), so re-runs are cheap.
+CREATE TABLE IF NOT EXISTS mb_artist(
+  name TEXT PRIMARY KEY,
+  mbid TEXT,
+  genre TEXT,
+  checked_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mb_album(
+  album_id INTEGER PRIMARY KEY,
+  mbid TEXT,
+  found_art INTEGER NOT NULL DEFAULT 0,
+  checked_at INTEGER NOT NULL
+);
 "#;
 
 impl Db {
@@ -419,6 +432,89 @@ impl Db {
         let mut st = c.prepare(&sql)?;
         let rows = st.query_map([], info_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ---------- online look-up (metadata.rs) ----------
+
+    /// (songs with no genre, albums with no artwork)
+    pub fn missing_counts(&self) -> Result<(i64, i64)> {
+        let c = self.c();
+        let g = c.query_row("SELECT COUNT(*) FROM tracks WHERE genre = 'Unknown genre'", [], |r| r.get(0))?;
+        let a = c.query_row("SELECT COUNT(*) FROM albums WHERE art IS NULL", [], |r| r.get(0))?;
+        Ok((g, a))
+    }
+
+    /// Artists with genre-less songs not checked in the last `days`.
+    pub fn artists_missing_genre(&self, days: i64) -> Result<Vec<String>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT t.artist FROM tracks t
+             LEFT JOIN mb_artist m ON m.name = t.artist
+             WHERE t.genre = 'Unknown genre' AND t.artist <> 'Unknown artist'
+               AND (m.checked_at IS NULL OR m.checked_at < ?1 OR m.genre IS NOT NULL)
+             GROUP BY t.artist ORDER BY COUNT(*) DESC",
+        )?;
+        let rows = st.query_map([now() - days * 86400], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Genre already found for an artist (also under a different spelling of the same name).
+    pub fn cached_artist_genre(&self, name: &str) -> Option<String> {
+        self.c()
+            .query_row("SELECT genre FROM mb_artist WHERE name = ?1 AND genre IS NOT NULL", [name], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn cache_artist(&self, name: &str, mbid: Option<&str>, genre: Option<&str>) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO mb_artist(name, mbid, genre, checked_at) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET mbid = excluded.mbid, genre = excluded.genre,
+               checked_at = excluded.checked_at",
+            params![name, mbid, genre, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Fill the genre of this artist's genre-less songs. Never overwrites a tag.
+    pub fn fill_artist_genre(&self, name: &str, genre: &str) -> Result<usize> {
+        Ok(self.c().execute(
+            "UPDATE tracks SET genre = ?2 WHERE artist = ?1 AND genre = 'Unknown genre'",
+            params![name, genre],
+        )?)
+    }
+
+    /// Albums with no artwork not checked in the last `days`: (id, title, artist).
+    pub fn albums_missing_art(&self, days: i64) -> Result<Vec<(i64, String, String)>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT a.id, a.title, a.artist FROM albums a
+             LEFT JOIN mb_album m ON m.album_id = a.id
+             WHERE a.art IS NULL AND a.title <> 'Unknown album' AND a.artist <> 'Unknown artist'
+               AND (m.checked_at IS NULL OR m.checked_at < ?1)
+             ORDER BY a.id DESC",
+        )?;
+        let rows = st.query_map([now() - days * 86400], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn cache_album(&self, album_id: i64, mbid: Option<&str>, found_art: bool) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO mb_album(album_id, mbid, found_art, checked_at) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(album_id) DO UPDATE SET mbid = excluded.mbid, found_art = excluded.found_art,
+               checked_at = excluded.checked_at",
+            params![album_id, mbid, found_art, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn fill_album_art(&self, album_id: i64, hash: &str, colors: &[String; 2]) -> Result<()> {
+        self.c().execute(
+            "UPDATE albums SET art = ?2, color_a = ?3, color_b = ?4 WHERE id = ?1 AND art IS NULL",
+            params![album_id, hash, colors[0], colors[1]],
+        )?;
+        Ok(())
     }
 
     pub fn mark_played(&self, id: i64) -> Result<()> {

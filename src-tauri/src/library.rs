@@ -67,6 +67,7 @@ impl Library {
                 me.running.store(false, Ordering::SeqCst);
                 me.set_status(&app, ScanStatus::default());
                 let _ = app.emit("library://changed", ());
+                let _ = app.emit("library://scan-done", ());
                 break;
             }
         });

@@ -58,6 +58,18 @@ export type PartyState = {
   qrSvg: string | null;
 };
 
+export type LookupStatus = {
+  enabled: boolean;
+  running: boolean;
+  done: number;
+  total: number;
+  phase: string;
+  missingGenre: number;
+  missingArt: number;
+  foundGenres: number;
+  foundArt: number;
+};
+
 export const api = {
   snapshot: () => invoke<{ albums: Album[]; tracks: Track[] }>("library_snapshot"),
   sources: () => invoke<Source[]>("list_sources"),
@@ -79,6 +91,10 @@ export const api = {
   volume: (volume: number) => invoke<void>("player_volume", { volume }),
   autoDj: (on: boolean) => invoke<void>("player_auto_dj", { on }),
 
+  lookup: () => invoke<LookupStatus>("lookup_status"),
+  lookupEnable: (on: boolean) => invoke<void>("lookup_enable", { on }),
+  lookupRun: () => invoke<void>("lookup_run"),
+
   party: () => invoke<PartyState>("party_state"),
   partyStart: (pin?: string) => invoke<void>("party_start", { pin: pin ?? null }),
   partyStop: (pin: string) => invoke<void>("party_stop", { pin }),
@@ -95,6 +111,7 @@ export const on = {
     listen<{ trackId: number; message: string }>("player://error", (e) => f(e.payload)),
   libraryChanged: (f: () => void) => listen("library://changed", () => f()),
   scan: (f: (s: ScanStatus) => void) => listen<ScanStatus>("library://scan", (e) => f(e.payload)),
+  lookup: (f: (s: LookupStatus) => void) => listen<LookupStatus>("lookup://status", (e) => f(e.payload)),
   party: (f: (s: PartyState) => void) => listen<PartyState>("party://state", (e) => f(e.payload)),
 };
 

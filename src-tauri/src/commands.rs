@@ -1,5 +1,6 @@
 use crate::db::{AlbumDto, SourceDto, TrackDto};
 use crate::library::{Library, ScanStatus};
+use crate::metadata::{Lookup, LookupStatus};
 use crate::party::{Party, PartyState};
 use crate::player::{Guest, Player, PlayerState};
 use crate::remote;
@@ -130,6 +131,25 @@ pub fn player_volume(p: Pl, party: Pa, volume: f32) -> Result<(), String> {
 pub fn player_auto_dj(p: Pl, party: Pa, on: bool) -> Result<(), String> {
     party.require_host()?;
     p.set_auto_dj(on);
+    Ok(())
+}
+
+// ---------- online look-up ----------
+
+#[tauri::command]
+pub fn lookup_status(l: State<Arc<Lookup>>) -> LookupStatus {
+    l.status()
+}
+#[tauri::command]
+pub fn lookup_enable(app: AppHandle, l: State<Arc<Lookup>>, party: Pa, on: bool) -> Result<(), String> {
+    party.require_host()?;
+    l.set_enabled(app, on);
+    Ok(())
+}
+#[tauri::command]
+pub fn lookup_run(app: AppHandle, l: State<Arc<Lookup>>, party: Pa) -> Result<(), String> {
+    party.require_host()?;
+    l.start(app);
     Ok(())
 }
 
