@@ -99,6 +99,29 @@ pub async fn get_lyrics(
     Ok(found.await.ok().flatten())
 }
 
+/// Beat grid and sections for a track: cached, else analysed now (under a
+/// second for a song). JSON as stored, so the cache path costs nothing.
+#[tauri::command]
+pub async fn track_analysis(lib: Lib<'_>, track_id: i64) -> Result<Option<String>, String> {
+    use crate::analysis;
+    if let Some(j) = lib.db.analysis(track_id, analysis::VERSION) {
+        return Ok(Some(j));
+    }
+    let Some((path, _, _)) = lib.db.track_file(track_id).map_err(err)? else {
+        return Ok(None);
+    };
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        analysis::analyse_file(std::path::Path::new(&path)).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(a) = found else { return Ok(None) };
+    let json = serde_json::to_string(&a).map_err(|e| e.to_string())?;
+    let _ = lib.db.save_analysis(track_id, analysis::VERSION, &json);
+    Ok(Some(json))
+}
+
 #[tauri::command]
 pub fn lyrics_online(lib: Lib<'_>) -> bool {
     lib.db.setting("lyrics_online").as_deref() == Some("1")

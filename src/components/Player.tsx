@@ -7,7 +7,7 @@ import { albumColors, Cover } from "./Cover";
 import { useToast } from "./Toast";
 import { useLocked } from "../state/party";
 import { useIdle, VideoStage } from "../viz/VideoStage";
-import { SCENE_IDS } from "../viz/sceneList";
+import { usePlaybackClock } from "../viz/clock";
 
 // three.js loads only when visuals are first shown.
 const Visualiser = lazy(() => import("../viz/Visualiser"));
@@ -309,7 +309,8 @@ export function NowPlaying() {
     });
   const [videoFailed, setVideoFailed] = useState<number | null>(null);
   const [vizFailed, setVizFailed] = useState(false);
-  const [sceneShift, setSceneShift] = useState(0);
+  const [nudge, setNudge] = useState(0);
+  const clock = usePlaybackClock();
   const mode: "video" | "visuals" | "classic" = !current
     ? "classic"
     : current.isVideo && videoFailed !== current.id
@@ -318,7 +319,6 @@ export function NowPlaying() {
         ? "visuals"
         : "classic";
   const idle = useIdle(4000, nowPlayingOpen && mode !== "classic");
-  const sceneId = SCENE_IDS[((current?.id ?? 0) + sceneShift) % SCENE_IDS.length];
 
   useEffect(() => {
     activeRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -338,7 +338,7 @@ export function NowPlaying() {
   const tools = (
     <div className="np-tools">
       {mode === "visuals" && !locked && (
-        <button className="lyrics-btn" onClick={() => setSceneShift((n) => n + 1)} title="Show a different scene">
+        <button className="lyrics-btn" onClick={() => setNudge((n) => n + 1)} title="Show a different scene now">
           <RefreshCw size={20} /> Next scene
         </button>
       )}
@@ -382,7 +382,10 @@ export function NowPlaying() {
           ) : (
             <Suspense fallback={null}>
               <Visualiser
-                sceneId={sceneId}
+                trackId={current.id}
+                duration={current.duration}
+                nudge={nudge}
+                clock={clock.current}
                 colors={albumColors(al)}
                 coverUrl={al?.art ? artUrl(al.art) : undefined}
                 onFail={() => {

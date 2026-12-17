@@ -155,6 +155,13 @@ CREATE TABLE IF NOT EXISTS mb_artist(
   genre TEXT,
   checked_at INTEGER NOT NULL
 );
+-- Beat grid and sections per track (analysis.rs), redone if the file's length changes.
+CREATE TABLE IF NOT EXISTS analysis(
+  track_id INTEGER PRIMARY KEY,
+  version INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS mb_album(
   album_id INTEGER PRIMARY KEY,
   mbid TEXT,
@@ -611,6 +618,29 @@ impl Db {
         }
         tx.commit()?;
         Ok(n)
+    }
+
+    /// Cached analysis JSON, if it's current for this version and file.
+    pub fn analysis(&self, id: i64, version: u32) -> Option<String> {
+        self.c()
+            .query_row(
+                "SELECT a.json FROM analysis a JOIN tracks t ON t.id = a.track_id
+                 WHERE a.track_id = ?1 AND a.version = ?2 AND a.duration_ms = t.duration_ms",
+                rusqlite::params![id, version],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn save_analysis(&self, id: i64, version: u32, json: &str) -> Result<()> {
+        self.c().execute(
+            "INSERT OR REPLACE INTO analysis(track_id, version, duration_ms, json)
+             SELECT ?1, ?2, duration_ms, ?3 FROM tracks WHERE id = ?1",
+            rusqlite::params![id, version, json],
+        )?;
+        Ok(())
     }
 
     pub fn mark_played(&self, id: i64) -> Result<()> {

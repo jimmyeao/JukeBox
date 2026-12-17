@@ -83,6 +83,9 @@ export type LookupStatus = {
 };
 
 export const api = {
+  /** Beat grid and sections (analysed once per track, then cached). */
+  trackAnalysis: (trackId: number) =>
+    invoke<string | null>("track_analysis", { trackId }).then((j) => (j ? JSON.parse(j) : null)),
   snapshot: () => invoke<{ albums: Album[]; tracks: Track[] }>("library_snapshot"),
   sources: () => invoke<Source[]>("list_sources"),
   addSource: (path: string) => invoke<void>("add_source", { path }),

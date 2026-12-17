@@ -209,16 +209,28 @@ Original plan:
   adjusting the playback rate (±5%); larger drift jumps. If WebView2 can't decode the container or codec, it falls
   back to visuals or the cover, with a toast.
 - **Visuals:** shown for songs without video, toggled with the Visuals button (saved per device; off by default
-  under reduced motion). The scenes are original three.js/WebGL work: tunnel, galaxy, skyline and cover
-  kaleidoscope, coloured by the album. Each song gets one (track id + offset); "Next scene" cycles. three.js is
-  lazy-loaded (about 140 KB gzipped).
-- **Audio analysis:** `viz.rs` taps the engine's output (exactly what's heard). A lock-free ring is filled only
-  while visuals are on. A 2048-point FFT runs at about 60 Hz and emits `viz://frame`: bass, mid, high and energy,
-  each normalised to its recent peak, plus a kick pulse and 32 log bands.
+  under reduced motion). three.js `WebGPURenderer` with TSL shaders (WebGPU, automatic WebGL2 fallback), lazy-loaded.
+  `src/viz/engine/`: 16 engines (`shaders.ts`: full-screen TSL shaders such as plasma, polar tunnel, cover mandala,
+  Voronoi cells, Julia sets, ray-marched fields, domain-warped smoke, retro horizon; `objects.ts`: ring tunnels,
+  galaxy and particle shapes as instanced sprites, spectrogram city) and 102 named presets (`presets.ts`), each an
+  engine plus parameters, an energy tier (calm, steady, intense), motion trails and glow. Album colours are tamed
+  (`stageColor`) so pale or grey covers can't blow out to white or turn red. Effects chain: two scene passes
+  crossfaded, after-image trails, bloom, ACES tone mapping.
+- **Phrasing:** `analysis.rs` analyses each song once (about 0.3 s, cached in the `analysis` table, keyed by
+  version and duration): log-band onset envelope; tempo by weighted autocorrelation; beats by dynamic programming
+  (Ellis 2007); downbeats where bass and harmonic change line up; sections by Foote novelty on bar features,
+  snapped to the song's own 8-bar phrase grid, each with an energy relative to the song's median loudness.
+  `director.ts` plans the show: one look per section, matched to its energy tier, no repeats of recent looks or
+  engines; a hard cut on the downbeat into a lift (the drop), a crossfade that finishes on the downbeat elsewhere
+  (one bar into calm parts); a change every 32 bars in long sections. The next look is built and its shaders
+  compiled four seconds ahead, so changes don't stutter. Shaders also get the beat and bar phase, for pulses locked
+  to the grid (at most +15% brightness: no flashing).
 - **Cinema mode:** in video and visuals modes, the controls fade out after 4 s without input. Timed lyrics show as
   a large subtitle.
-- **Dev:** `/viz-preview.html` runs every scene on synthetic music in a browser (`src/viz/preview.tsx`, not in the
-  app build).
+- **Dev:** `/viz-preview.html` runs every look on a synthetic 124 BPM song with 16-bar sections, in a browser
+  (`src/viz/preview.tsx`, not in the app build): step through presets, or watch the director in auto mode.
+  `JB_ANALYSE="a.mp3|b.flac" cargo test --release analyses_files -- --ignored --nocapture` prints real songs'
+  analysis.
 - **Flashing:** scenes avoid full-screen brightness flashes on kicks (WCAG 2.3.1). Kicks change scale and position,
   not the brightness of the whole screen.
 

@@ -1,3 +1,4 @@
+mod analysis;
 mod art;
 mod commands;
 mod db;
@@ -159,6 +160,7 @@ pub fn run() {
             commands::update_check,
             commands::update_install,
             commands::lyrics_online,
+            commands::track_analysis,
             commands::set_lyrics_online,
             commands::lookup_status,
             commands::lookup_enable,

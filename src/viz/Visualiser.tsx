@@ -1,12 +1,14 @@
 import { useEffect, useRef } from "react";
-import * as THREE from "three";
-import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
-import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
-import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
-import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
+import * as THREE from "three/webgpu";
+import { mix, pass, uniform } from "three/tsl";
+import { afterImage } from "three/examples/jsm/tsl/display/AfterImageNode.js";
+import { bloom } from "three/examples/jsm/tsl/display/BloomNode.js";
+import { api } from "../lib/api";
 import { useAudioFrames, type AudioFrame } from "./audio";
-import { SCENES } from "./scenes";
-import type { Scene } from "./scenes/types";
+import type { Clock } from "./clock";
+import { BG, setAudio, type Ctx, type Instance, type N } from "./engine/core";
+import { cueAt, musicAt, plan, type Analysis, type Cue } from "./engine/director";
+import { ENGINES, PRESETS, presetById, type Preset } from "./engine/presets";
 
 /**
  * Album colours tamed for the stage: same hue, but mid lightness and real
@@ -26,164 +28,306 @@ export function stageColor(hex: string, fallback = "#3be0f0"): THREE.Color {
   return c;
 }
 
-/**
- * Full-size WebGL visualiser. One renderer for its lifetime; the scene is
- * rebuilt when the scene, colours or cover change (each new song).
- * Loaded lazily, so three.js only downloads when visuals are first shown.
- */
-export default function Visualiser({
-  sceneId,
-  colors,
-  coverUrl,
-  onFail,
-  frames,
-}: {
-  sceneId: string;
+type Live = { inst: Instance; preset: Preset; born: number };
+
+type State = {
+  renderer: THREE.WebGPURenderer;
+  pipeline: THREE.RenderPipeline;
+  shown: Live | null;
+  fade: { to: Live; start: number; dur: number } | null;
+  /** Looks built and compiled ahead of their cue, so the change doesn't stutter. */
+  prepared: Map<string, Live>;
+  cues: Cue[];
+  cueIdx: number;
+  analysis: Analysis | null;
+  ctx: Ctx | null;
+  aspect: number;
+  show(preset: Preset, durMs: number): void;
+};
+
+export type VisualiserProps = {
+  trackId: number;
+  duration: number;
   colors: [string, string];
   coverUrl?: string;
   onFail: () => void;
-  /** Supply levels directly (the dev preview); otherwise they come from the engine. */
+  /** Bump to change look now (the "Next scene" button). */
+  nudge?: number;
+  /** Called when a new look starts (for a caption). */
+  onPreset?: (p: Preset) => void;
+  /** The song's playing position. */
+  clock: Clock;
+  /** Dev preview: synthetic levels and analysis instead of the engine's. */
   frames?: { current: AudioFrame };
-}) {
-  const box = useRef<HTMLDivElement>(null);
-  const live = useAudioFrames(!frames);
-  const audio = frames ?? live;
-  const gl = useRef<{
-    renderer: THREE.WebGLRenderer;
-    composer: EffectComposer;
-    pass: RenderPass;
-    bloom: UnrealBloomPass;
-    scene: THREE.Scene;
-    camera: THREE.PerspectiveCamera;
-    current: Scene | null;
-    started: number;
-    aspect: number;
-  } | null>(null);
+  analysis?: Analysis | null;
+  /** Dev preview: hold one look. */
+  pin?: string;
+};
 
-  // Renderer, composer and the render loop: once.
+/**
+ * Full-size visualiser on three.js's WebGPU renderer (WebGL2 where WebGPU
+ * isn't available). Looks change with the song's phrasing: see director.ts.
+ * Loaded lazily, so three.js only downloads when visuals are first shown.
+ */
+export default function Visualiser(props: VisualiserProps) {
+  const box = useRef<HTMLDivElement>(null);
+  const live = useAudioFrames(!props.frames);
+  const pr = useRef(props);
+  pr.current = props;
+  const st = useRef<State | null>(null);
+  const gentle = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const clockNow = () => pr.current.clock.now();
+
+  // Renderer, effects chain and render loop: once.
   useEffect(() => {
     const el = box.current!;
-    let renderer: THREE.WebGLRenderer;
-    try {
-      renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
-    } catch {
-      onFail();
-      return;
-    }
+    let dead = false;
+    let ro: ResizeObserver | null = null;
+    const renderer = new THREE.WebGPURenderer({ antialias: false, powerPreference: "high-performance" });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     // Bright areas roll off smoothly instead of clipping to white.
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.0;
-    el.appendChild(renderer.domElement);
-    const scene = new THREE.Scene();
-    // Set through the scene so it's colour-managed (a raw clear colour comes out washed-out grey).
-    scene.background = new THREE.Color(0x050616);
-    const camera = new THREE.PerspectiveCamera(70, 1, 0.1, 200);
-    const composer = new EffectComposer(renderer);
-    const pass = new RenderPass(scene, camera);
-    const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.6, 0.2, 0.6);
-    composer.addPass(pass);
-    composer.addPass(bloom);
-    composer.addPass(new OutputPass());
-    const g: NonNullable<typeof gl.current> = {
-      renderer,
-      composer,
-      pass,
-      bloom,
-      scene,
-      camera,
-      current: null,
-      started: performance.now(),
-      aspect: 1,
-    };
-    gl.current = g;
+    renderer.onDeviceLost = () => pr.current.onFail();
 
-    const resize = () => {
-      const w = Math.max(1, el.clientWidth);
-      const h = Math.max(1, el.clientHeight);
-      renderer.setSize(w, h);
-      composer.setSize(w, h);
-      camera.aspect = g.aspect = w / h;
-      camera.updateProjectionMatrix();
-    };
-    resize();
-    const ro = new ResizeObserver(resize);
-    ro.observe(el);
-
-    const lost = (e: Event) => {
-      e.preventDefault();
-      onFail();
-    };
-    renderer.domElement.addEventListener("webglcontextlost", lost);
-
-    let last = performance.now();
-    renderer.setAnimationLoop(() => {
-      const now = performance.now();
-      const dt = Math.min(0.1, (now - last) / 1000);
-      last = now;
-      if (g.current) {
-        g.current.update((now - g.started) / 1000, dt, audio.current);
-        pass.camera = g.current.camera ?? camera;
+    (async () => {
+      try {
+        await renderer.init();
+      } catch {
+        if (!dead) pr.current.onFail();
+        return;
       }
-      composer.render(dt);
-    });
+      if (dead) return renderer.dispose();
+      el.appendChild(renderer.domElement);
+      const empty = new THREE.Scene();
+      empty.background = BG;
+      const emptyCam = new THREE.PerspectiveCamera();
+      // Two scene passes, crossfaded; then motion trails; then glow.
+      const passA = pass(empty, emptyCam);
+      const passB = pass(empty, emptyCam);
+      const mixU = uniform(0);
+      const damp = uniform(0);
+      const trailed: N = afterImage(mix(passA, passB, mixU), damp);
+      const glow = bloom(trailed, 0.6, 0.2, 0.6);
+      const pipeline = new THREE.RenderPipeline(renderer);
+      pipeline.outputNode = trailed.add(glow);
+
+      const build = (preset: Preset): Live | null => {
+        if (!s.ctx) return null;
+        const pre = s.prepared.get(preset.id);
+        if (pre) {
+          s.prepared.delete(preset.id);
+          return pre;
+        }
+        return { inst: ENGINES[preset.engine].create(s.ctx, preset.params), preset, born: performance.now() };
+      };
+      const prepare = (preset: Preset) => {
+        if (s.prepared.has(preset.id) || !s.ctx) return;
+        const l = build(preset);
+        if (!l) return;
+        s.prepared.set(preset.id, l);
+        renderer.compileAsync(l.inst.scene, l.inst.camera).catch(() => {});
+      };
+      const setLook = (l: Live) => {
+        passA.scene = l.inst.scene;
+        passA.camera = l.inst.camera;
+        passB.scene = empty;
+        passB.camera = emptyCam;
+        mixU.value = 0;
+        damp.value = l.preset.trails;
+        glow.strength.value = l.preset.bloom;
+      };
+      const settle = () => {
+        if (!s.fade) return;
+        s.shown?.inst.dispose();
+        s.shown = s.fade.to;
+        s.fade = null;
+        setLook(s.shown);
+      };
+      const s: State = {
+        renderer,
+        pipeline,
+        shown: null,
+        fade: null,
+        prepared: new Map(),
+        cues: [],
+        cueIdx: -1,
+        analysis: null,
+        ctx: null,
+        aspect: 1,
+        show(preset, durMs) {
+          settle();
+          const to = build(preset);
+          if (!to) return;
+          to.born = performance.now();
+          pr.current.onPreset?.(preset);
+          if (!s.shown || durMs <= 0) {
+            s.shown?.inst.dispose();
+            s.shown = to;
+            setLook(to);
+            return;
+          }
+          s.fade = { to, start: performance.now(), dur: durMs };
+          passB.scene = to.inst.scene;
+          passB.camera = to.inst.camera;
+        },
+      };
+      st.current = s;
+
+      const resize = () => {
+        const w = Math.max(1, el.clientWidth);
+        const h = Math.max(1, el.clientHeight);
+        renderer.setSize(w, h);
+        s.aspect = w / h;
+      };
+      resize();
+      ro = new ResizeObserver(resize);
+      ro.observe(el);
+
+      let last = performance.now();
+      renderer.setAnimationLoop(() => {
+        const now = performance.now();
+        const dt = Math.min(0.1, (now - last) / 1000);
+        last = now;
+        const P = pr.current;
+        const T = clockNow();
+
+        // The director: change on cue, prepare the next look ahead of time.
+        if (s.ctx) {
+          const pinned = P.pin ? presetById(P.pin) : undefined;
+          if (pinned) {
+            if (s.shown?.preset.id !== pinned.id && s.fade?.to.preset.id !== pinned.id) s.show(pinned, 600);
+          } else if (s.cues.length) {
+            const k = cueAt(s.cues, T);
+            if (k !== s.cueIdx) {
+              const cue = s.cues[k];
+              const forward = k === s.cueIdx + 1;
+              // On cue: finish exactly on the downbeat. A new song: crossfade. A seek: quickly.
+              const dur =
+                s.cueIdx === -1 && s.shown ? 1200 : forward ? (cue.fade === 0 ? 0 : Math.max(0, cue.at - T) * 1000) : 400;
+              s.cueIdx = k;
+              s.show(cue.preset, dur);
+            }
+            const nx = s.cues[s.cueIdx + 1];
+            if (nx && T > nx.at - nx.fade - 4) prepare(nx.preset);
+          }
+        }
+
+        // Crossfade progress, blending trails and glow too.
+        if (s.fade) {
+          const p = Math.min(1, (now - s.fade.start) / s.fade.dur);
+          mixU.value = p * p * (3 - 2 * p);
+          const from = s.shown?.preset;
+          damp.value = (from?.trails ?? 0) * (1 - p) + s.fade.to.preset.trails * p;
+          glow.strength.value = (from?.bloom ?? 0.6) * (1 - p) + s.fade.to.preset.bloom * p;
+          if (p >= 1) settle();
+        }
+
+        const cue = s.cues[s.cueIdx];
+        const music = musicAt(s.analysis, T, cue?.energy ?? 0.5);
+        const a = P.frames ? P.frames.current : live.current;
+        if (!s.analysis) music.pulse = a.kick; // no beat grid yet: follow the live kick
+        setAudio(a, music, s.aspect);
+        for (const l of [s.shown, s.fade?.to]) {
+          if (!l) continue;
+          const cam = l.inst.camera as THREE.PerspectiveCamera;
+          if (cam.isPerspectiveCamera && cam.aspect !== s.aspect) {
+            cam.aspect = s.aspect;
+            cam.updateProjectionMatrix();
+          }
+          l.inst.update((now - l.born) / 1000, dt, a, music);
+        }
+        pipeline.render();
+      });
+    })();
 
     return () => {
+      dead = true;
+      ro?.disconnect();
+      const s = st.current;
       renderer.setAnimationLoop(null);
-      ro.disconnect();
-      renderer.domElement.removeEventListener("webglcontextlost", lost);
-      g.current?.dispose();
-      composer.dispose();
+      if (s) {
+        s.shown?.inst.dispose();
+        s.fade?.to.inst.dispose();
+        s.prepared.forEach((l) => l.inst.dispose());
+        s.pipeline.dispose();
+      }
       renderer.dispose();
       renderer.domElement.remove();
-      gl.current = null;
+      st.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // The scene: rebuilt for a new scene, new colours or a new cover.
+  // A new song (or new colours/cover): load the cover, then plan the show.
+  const { trackId, duration, coverUrl, colors } = props;
   useEffect(() => {
-    const g = gl.current;
-    if (!g) return;
-    let live = true;
-    const motion = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0.35 : 1;
-    const build = (cover: THREE.Texture | null) => {
-      if (!live || !gl.current) return;
-      g.current?.dispose();
-      g.camera.position.set(0, 0, 5);
-      g.camera.rotation.set(0, 0, 0);
-      const def = SCENES.find((s) => s.id === sceneId) ?? SCENES[0];
-      g.current = def.create({
-        scene: g.scene,
-        camera: g.camera,
-        colors: [stageColor(colors[0], "#3be0f0"), stageColor(colors[1], "#8b5cf6")],
-        cover,
-        motion,
-        aspect: () => g.aspect,
-      });
-      g.bloom.strength = g.current.bloom ?? 0.6;
-      g.started = performance.now();
-    };
+    let alive = true;
     let tex: THREE.Texture | null = null;
-    if (coverUrl) {
-      new THREE.TextureLoader().setCrossOrigin("anonymous").load(
-        coverUrl,
-        (t) => {
-          t.colorSpace = THREE.SRGBColorSpace;
-          tex = t;
-          build(t);
-        },
-        undefined,
-        () => build(null),
-      );
-    } else {
-      build(null);
-    }
+    const wait = setInterval(() => {
+      const s = st.current;
+      if (!s) return; // renderer still starting
+      clearInterval(wait);
+      s.prepared.forEach((l) => l.inst.dispose());
+      s.prepared.clear();
+      s.ctx = null;
+      const start = (cover: THREE.Texture | null) => {
+        if (!alive) return;
+        s.ctx = {
+          colors: [stageColor(colors[0], "#3be0f0"), stageColor(colors[1], "#8b5cf6")],
+          cover,
+          motion: gentle ? 0.35 : 1,
+          aspect: () => s.aspect,
+        };
+        const setPlan = (a: Analysis | null) => {
+          s.analysis = a;
+          s.cues = plan(a, duration, trackId, PRESETS, gentle);
+        };
+        setPlan(pr.current.analysis ?? null);
+        s.cueIdx = -1;
+        if (pr.current.analysis === undefined) {
+          api
+            .trackAnalysis(trackId)
+            .then((a) => {
+              if (!alive || !a) return;
+              // Keep what's showing; follow the new plan from its next cue.
+              setPlan(a);
+              s.cueIdx = cueAt(s.cues, clockNow());
+            })
+            .catch(() => {});
+        }
+      };
+      if (coverUrl) {
+        new THREE.TextureLoader().setCrossOrigin("anonymous").load(
+          coverUrl,
+          (t) => {
+            t.colorSpace = THREE.SRGBColorSpace;
+            tex = t;
+            start(t);
+          },
+          undefined,
+          () => start(null),
+        );
+      } else start(null);
+    }, 30);
     return () => {
-      live = false;
-      tex?.dispose();
+      alive = false;
+      clearInterval(wait);
+      // The old song's look may still be on screen; free its cover once it's gone.
+      if (tex) setTimeout(() => tex?.dispose(), 4000);
     };
-  }, [sceneId, colors[0], colors[1], coverUrl]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trackId, colors[0], colors[1], coverUrl, props.analysis]);
+
+  // "Next scene": a different look now, at a similar energy.
+  useEffect(() => {
+    if (!props.nudge) return;
+    const s = st.current;
+    if (!s) return;
+    const cur = s.shown?.preset;
+    const tier = s.cues[s.cueIdx]?.preset.tier ?? 1;
+    const pool = PRESETS.filter((p) => p.id !== cur?.id && p.engine !== cur?.engine && Math.abs(p.tier - tier) <= 1);
+    s.show(pool[Math.floor(Math.random() * pool.length)], 800);
+  }, [props.nudge]);
 
   return <div ref={box} className="viz" style={{ width: "100%", height: "100%", overflow: "hidden" }} aria-hidden />;
 }
