@@ -73,6 +73,20 @@ declare global {
   }
 }
 
+/** The page's one Spotify player, kept on window so dev reloads reuse it. */
+type Shared = {
+  player: SdkPlayer | null;
+  connected: boolean;
+  deviceId: string | null;
+  on: Record<string, ((x: any) => void) | undefined>; // eslint-disable-line @typescript-eslint/no-explicit-any
+};
+const shared: Shared = ((window as unknown as { __jbSpotify?: Shared }).__jbSpotify ??= {
+  player: null,
+  connected: false,
+  deviceId: null,
+  on: {},
+});
+
 let sdkLoading: Promise<void> | null = null;
 function loadSdk(): Promise<void> {
   if (window.Spotify) return Promise.resolve();
@@ -127,45 +141,75 @@ export function SpotifyProvider({ children }: { children: ReactNode }) {
 
   const loadPlaylists = useCallback(() => api.spotify.playlists().then((p) => (setPlaylists(p), p)), []);
 
-  // The in-app player: a Spotify Connect device inside JukeBox.
+  // The in-app player: a Spotify Connect device inside JukeBox. Exactly one
+  // per page, ever: two players share Spotify's device id in this web view,
+  // so both would play the same song (an echo). Re-renders, sign-outs and
+  // dev reloads reuse it and only swap the handlers below.
   useEffect(() => {
-    if (!canStream) return;
-    let p: SdkPlayer | null = null;
+    const fail = (why: string) => (e: { message: string }) =>
+      setInApp({ ready: false, deviceId: null, error: `${why} (${e.message})` });
+    shared.on = {
+      ready: ({ device_id }) => setInApp({ ready: true, deviceId: device_id, error: null }),
+      not_ready: () => setInApp((x) => ({ ...x, ready: false })),
+      initialization_error: fail("This PC can't play Spotify in JukeBox: its web view lacks the copy protection Spotify needs"),
+      authentication_error: fail("Spotify sign-in for playback failed. Disconnect and connect again"),
+      account_error: fail("Playing Spotify in JukeBox needs Spotify Premium"),
+      playback_error: (e: { message: string }) => setInApp((x) => ({ ...x, error: `Spotify couldn't play that (${e.message})` })),
+      player_state_changed: (st: SdkState) => {
+        const t = st?.track_window.current_track;
+        at.current = { pos: (st?.position ?? 0) / 1000, when: performance.now(), playing: !!st && !st.paused };
+        if (st && !st.paused) setSource("spotify");
+        setMine(t ? { playing: !st!.paused, device: "JukeBox", track: sdkTrack(t), position: st!.position / 1000 } : null);
+      },
+      tokenError: (e: unknown) => setInApp((x) => ({ ...x, error: String(e) })),
+    };
+    if (shared.deviceId) setInApp({ ready: true, deviceId: shared.deviceId, error: null });
+  }, []);
+
+  useEffect(() => {
+    if (!canStream) {
+      // Signed out: take the device away, but keep the one player for later.
+      if (shared.connected) {
+        shared.player?.disconnect();
+        shared.connected = false;
+        shared.deviceId = null;
+      }
+      setInApp({ ready: false, deviceId: null, error: null });
+      setMine(null);
+      player.current = null;
+      return;
+    }
     let live = true;
     loadSdk()
       .then(() => {
         if (!live || !window.Spotify) return;
-        p = new window.Spotify.Player({
-          name: "JukeBox",
-          volume: 0.7,
-          getOAuthToken: (cb) => {
-            api.spotify.token().then(cb).catch((e) => setInApp((x) => ({ ...x, error: String(e) })));
-          },
-        });
-        const fail = (why: string) => (e: { message: string }) =>
-          setInApp({ ready: false, deviceId: null, error: `${why} (${e.message})` });
-        p.addListener("ready", ({ device_id }) => setInApp({ ready: true, deviceId: device_id, error: null }));
-        p.addListener("not_ready", () => setInApp((x) => ({ ...x, ready: false })));
-        p.addListener("initialization_error", fail("This PC can't play Spotify in JukeBox: its web view lacks the copy protection Spotify needs"));
-        p.addListener("authentication_error", fail("Spotify sign-in for playback failed. Disconnect and connect again"));
-        p.addListener("account_error", fail("Playing Spotify in JukeBox needs Spotify Premium"));
-        p.addListener("playback_error", (e: { message: string }) => setInApp((x) => ({ ...x, error: `Spotify couldn't play that (${e.message})` })));
-        p.addListener("player_state_changed", (st: SdkState) => {
-          const t = st?.track_window.current_track;
-          at.current = { pos: (st?.position ?? 0) / 1000, when: performance.now(), playing: !!st && !st.paused };
-          if (st && !st.paused) setSource("spotify");
-          setMine(t ? { playing: !st!.paused, device: "JukeBox", track: sdkTrack(t), position: st!.position / 1000 } : null);
-        });
-        player.current = p;
-        void p.connect();
+        if (!shared.player) {
+          const p = new window.Spotify.Player({
+            name: "JukeBox",
+            volume: 0.7,
+            getOAuthToken: (cb) => {
+              api.spotify.token().then(cb).catch((e) => shared.on.tokenError?.(e));
+            },
+          });
+          for (const ev of ["ready", "not_ready", "initialization_error", "authentication_error", "account_error", "playback_error", "player_state_changed"]) {
+            p.addListener(ev, (x) => {
+              if (ev === "ready") shared.deviceId = x.device_id;
+              if (ev === "not_ready") shared.deviceId = null;
+              shared.on[ev]?.(x);
+            });
+          }
+          shared.player = p;
+          window.addEventListener("beforeunload", () => p.disconnect());
+        }
+        player.current = shared.player;
+        if (!shared.connected) {
+          shared.connected = true;
+          void shared.player.connect();
+        }
       })
       .catch((e) => setInApp({ ready: false, deviceId: null, error: String(e) }));
     return () => {
       live = false;
-      p?.disconnect();
-      player.current = null;
-      setInApp({ ready: false, deviceId: null, error: null });
-      setMine(null);
     };
   }, [canStream]);
 
