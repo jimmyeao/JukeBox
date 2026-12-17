@@ -11,6 +11,7 @@ mod metadata;
 mod party;
 mod player;
 mod remote;
+mod spotify;
 mod updates;
 mod viz;
 
@@ -138,6 +139,7 @@ pub fn run() {
             app.manage(updates::Updates::new(app.handle()));
             updates::Updates::start(app.handle().clone());
             app.manage(lookup);
+            app.manage(Arc::new(spotify::Spotify::new(db.clone())));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -184,6 +186,18 @@ pub fn run() {
             commands::playlist_set,
             commands::playlist_export,
             commands::playlist_import,
+            commands::spotify_status,
+            commands::spotify_connect,
+            commands::spotify_disconnect,
+            commands::spotify_search,
+            commands::spotify_playlists,
+            commands::spotify_playlist_items,
+            commands::spotify_playlist_create,
+            commands::spotify_playlist_add,
+            commands::spotify_devices,
+            commands::spotify_play,
+            commands::spotify_control,
+            commands::spotify_playback,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

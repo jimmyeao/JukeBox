@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ArrowLeft, FolderPlus, Globe, ListPlus, Pause, Play, RefreshCw, Shuffle, Trash2 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, on, type Album, type LookupStatus, type Track } from "../lib/api";
+import { api, on, type Album, type LookupStatus, type SpPlaylist, type Track } from "../lib/api";
 import { UNKNOWN, useLibrary, type Genre } from "../state/library";
 import { useCurrentId } from "../state/player";
 import { useLocked } from "../state/party";
 import { PartyView } from "./Party";
 import { AddToPlaylist, PlaylistDetail, PlaylistsView } from "./Playlists";
+import { SpotifyPlaylistView, SpotifyResults, SpotifySetup, SpotifyView } from "./Spotify";
 import { albumColors, Cover } from "./Cover";
 import { TrackRow } from "./TrackRow";
 import { FitText } from "./FitText";
@@ -24,6 +25,8 @@ export type Route =
   | { view: "party" }
   | { view: "playlists" }
   | { view: "playlist"; id: number }
+  | { view: "spotify" }
+  | { view: "spotify-playlist"; playlist: SpPlaylist }
   | { view: "album"; id: number }
   | { view: "genre"; name: string }
   | { view: "artist"; name: string }
@@ -504,7 +507,7 @@ function Sources() {
     }));
   return (
     <>
-      <h1 className="page-title">Music folders</h1>
+      <h1 className="page-title">Music sources</h1>
       <p className="lede">
         JukeBox plays music from these folders and network shares. It checks them for changes every time it starts,
         or when you rescan.
@@ -560,6 +563,7 @@ function Sources() {
           </button>
         )}
       </div>
+      <SpotifySetup />
       {lib.sources.length > 0 && <MissingDetails />}
       <AboutUpdates />
     </>
@@ -579,6 +583,10 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
       return <PlaylistsView onOpen={(id) => nav({ view: "playlist", id })} />;
     case "playlist":
       return <PlaylistDetail id={route.id} onBack={() => nav({ view: "playlists" })} />;
+    case "spotify":
+      return <SpotifyView onOpen={(playlist) => nav({ view: "spotify-playlist", playlist })} />;
+    case "spotify-playlist":
+      return <SpotifyPlaylistView playlist={route.playlist} onBack={() => nav({ view: "spotify" })} />;
     case "albums": {
       const sorted = [...lib.albums].sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
       return (
@@ -686,6 +694,7 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
             </div>
             {list.length ? <TrackList tracks={list} /> : <p className="empty">No songs match. Try an artist, album or song name.</p>}
           </section>
+          <SpotifyResults q={route.q} />
         </>
       );
     }

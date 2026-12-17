@@ -977,3 +977,62 @@ input[type="range"]::-webkit-slider-thumb {
 .save-queue .pl-new { flex: 1; }
 .save-queue .pl-new input { flex-basis: 100%; }
 .save-queue .pl-new .btn { flex: 1; justify-content: center; }
+
+/* ---------- Spotify ---------- */
+.sp-art { display: block; flex-shrink: 0; object-fit: cover; background: var(--surface); aspect-ratio: 1; }
+.sp-art-empty { background: linear-gradient(135deg, var(--raised), var(--surface)); border: 1px solid var(--line); }
+.album-tile .sp-art { transition: transform 0.2s, box-shadow 0.2s; }
+.album-tile:hover .sp-art { transform: translateY(-3px); box-shadow: 0 18px 30px -16px rgb(0 0 0 / 0.7); }
+.explicit {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  margin-left: 8px;
+  border-radius: 3px;
+  background: var(--muted);
+  color: var(--night);
+  font-size: 10px;
+  font-weight: 800;
+  vertical-align: 2px;
+}
+.sp-more { margin-top: 12px; }
+.pl-menu-head { padding: 6px 14px 4px; color: var(--muted); font-size: 13px; font-weight: 700; }
+.pl-menu-note { padding: 8px 14px; color: var(--muted); }
+
+.sp-devices { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: -8px; }
+.sp-devices .chip { display: inline-flex; align-items: center; }
+
+.sp-steps { margin: 0 0 20px; padding-left: 22px; max-width: 70ch; display: flex; flex-direction: column; gap: 10px; }
+.sp-steps .link { padding: 0; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.sp-steps .chip { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; margin-left: 4px; }
+.sp-code {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 0.08);
+  font-size: 14px;
+  user-select: all;
+}
+.sp-connect { max-width: 640px; }
+.sp-note { max-width: 70ch; margin-top: 14px; font-size: 14px; }
+
+/* What Spotify is playing: floats above the player bar. */
+.sp-now {
+  position: fixed;
+  z-index: 20;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 120px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(520px, calc(100vw - 32px));
+  padding: 8px 8px 8px 8px;
+  border-radius: var(--r-md);
+  background: color-mix(in oklab, var(--raised) 92%, transparent);
+  border: 1px solid var(--line);
+  box-shadow: 0 18px 40px -14px rgb(0 0 0 / 0.75);
+  backdrop-filter: blur(14px);
+}
+.sp-now-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.sp-now-text .track-title, .sp-now-text .track-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

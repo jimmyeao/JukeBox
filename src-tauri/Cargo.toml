@@ -45,6 +45,10 @@ ureq = { version = "2", features = ["json"] }
 souvlaki = "0.9.3"
 tauri-plugin-process = "2"
 rustfft = "6.4.1"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
 
 
 # Decoding/resampling in an unoptimised build can glitch; optimise deps even in dev.

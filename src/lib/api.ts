@@ -40,6 +40,31 @@ export type Playlist = {
   missing: number;
 };
 
+// Spotify: a separate source played through the user's own Spotify app
+// (Connect). Its data is fetched live and never stored by JukeBox.
+export type SpotifyStatus = {
+  clientId: string | null;
+  connected: boolean;
+  user: string | null;
+  userId: string | null;
+  redirectUri: string;
+};
+export type SpTrack = {
+  uri: string;
+  name: string;
+  artists: string;
+  album: string;
+  image: string | null;
+  duration: number;
+  /** Link back to Spotify, shown with its songs. */
+  url: string | null;
+  explicit: boolean;
+};
+export type SpPlaylist = { id: string; uri: string; name: string; image: string | null; total: number; ownerId: string; url: string | null };
+export type SpDevice = { id: string | null; name: string; kind: string; active: boolean };
+export type SpPlayback = { playing: boolean; device: string | null; track: SpTrack | null; position: number };
+export type Page<T> = { items: T[]; total: number; next: number | null };
+
 export type Source = { id: number; path: string; trackCount: number };
 export type ScanStatus = { running: boolean; done: number; total: number; phase: string };
 
@@ -136,6 +161,27 @@ export const api = {
   playlistSet: (id: number, ids: number[]) => invoke<void>("playlist_set", { id, ids }),
   playlistExport: (id: number, path: string) => invoke<void>("playlist_export", { id, path }),
   playlistImport: (path: string) => invoke<[number, number]>("playlist_import", { path }),
+
+  spotify: {
+    status: () => invoke<SpotifyStatus>("spotify_status"),
+    connect: (clientId: string) => invoke<SpotifyStatus>("spotify_connect", { clientId }),
+    disconnect: () => invoke<void>("spotify_disconnect"),
+    search: (q: string, offset = 0) => invoke<Page<SpTrack>>("spotify_search", { q, offset }),
+    playlists: () => invoke<SpPlaylist[]>("spotify_playlists"),
+    playlistItems: (id: string, offset = 0) => invoke<Page<SpTrack>>("spotify_playlist_items", { id, offset }),
+    playlistCreate: (name: string, uris: string[] = []) => invoke<SpPlaylist>("spotify_playlist_create", { name, uris }),
+    playlistAdd: (id: string, uris: string[]) => invoke<void>("spotify_playlist_add", { id, uris }),
+    devices: () => invoke<SpDevice[]>("spotify_devices"),
+    play: (opts: { device?: string | null; uris?: string[]; context?: string; position?: number }) =>
+      invoke<void>("spotify_play", {
+        device: opts.device ?? null,
+        uris: opts.uris ?? [],
+        context: opts.context ?? null,
+        position: opts.position ?? null,
+      }),
+    control: (action: "pause" | "resume" | "next" | "previous") => invoke<void>("spotify_control", { action }),
+    playback: () => invoke<SpPlayback | null>("spotify_playback"),
+  },
 
   party: () => invoke<PartyState>("party_state"),
   partyStart: (pin?: string) => invoke<void>("party_start", { pin: pin ?? null }),

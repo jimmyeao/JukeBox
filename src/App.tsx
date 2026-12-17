@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Disc3, FolderOpen, Home, ListMusic, Mic2, Music, PartyPopper, Search, Shapes } from "lucide-react";
+import { AudioLines, Disc3, FolderOpen, Home, ListMusic, Mic2, Music, PartyPopper, Search, Shapes } from "lucide-react";
 import "@fontsource-variable/unbounded";
 import "@fontsource-variable/manrope";
 import "./App.css";
@@ -8,6 +8,8 @@ import { PlayerProvider, usePlayer } from "./state/player";
 import { PartyProvider, useParty } from "./state/party";
 import { useUpdates } from "./state/updates";
 import { ToastProvider } from "./components/Toast";
+import { SpotifyProvider, useSpotify } from "./state/spotify";
+import { SpotifyNowPlaying } from "./components/Spotify";
 import { NowPlaying, PlayerBar, QueueRail } from "./components/Player";
 import { View, type Route } from "./components/Views";
 import { albumColors } from "./components/Cover";
@@ -26,6 +28,7 @@ function Shell() {
   const { album, scan } = useLibrary();
   const { party, locked } = useParty();
   const updates = useUpdates();
+  const spotify = useSpotify();
   const [route, setRoute] = useState<Route>({ view: "browse" });
   const [q, setQ] = useState("");
 
@@ -59,7 +62,7 @@ function Shell() {
   };
 
   const top =
-    route.view === "album" ? "albums" : route.view === "genre" ? "genres" : route.view === "artist" ? "artists" : route.view === "playlist" ? "playlists" : route.view;
+    route.view === "album" ? "albums" : route.view === "genre" ? "genres" : route.view === "artist" ? "artists" : route.view === "playlist" ? "playlists" : route.view === "spotify-playlist" ? "spotify" : route.view;
 
   return (
     <div className="app">
@@ -80,6 +83,16 @@ function Shell() {
             <span>{label}</span>
           </button>
         ))}
+        {spotify.connected && (
+          <button
+            className={`nav-item${top === "spotify" ? " active" : ""}`}
+            aria-current={top === "spotify" ? "page" : undefined}
+            onClick={() => nav({ view: "spotify" })}
+          >
+            <AudioLines size={22} />
+            <span>Spotify</span>
+          </button>
+        )}
         <div className="nav-spacer" />
         {updates?.available && !locked && (
           <button className="update-pill" onClick={() => nav({ view: "sources" })}>
@@ -101,7 +114,7 @@ function Shell() {
             onClick={() => nav({ view: "sources" })}
           >
             <FolderOpen size={22} />
-            <span>{scan.running ? "Scanning…" : "Music folders"}</span>
+            <span>{scan.running ? "Scanning…" : "Music sources"}</span>
           </button>
         )}
       </nav>
@@ -124,6 +137,7 @@ function Shell() {
         <View route={route} nav={nav} />
       </main>
       <QueueRail />
+      <SpotifyNowPlaying />
       <PlayerBar />
       <NowPlaying />
     </div>
@@ -150,7 +164,9 @@ export default function App() {
       <LibraryProvider>
         <PlayerProvider>
           <WithParty>
-            <Shell />
+            <SpotifyProvider>
+              <Shell />
+            </SpotifyProvider>
           </WithParty>
         </PlayerProvider>
       </LibraryProvider>

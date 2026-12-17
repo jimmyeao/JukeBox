@@ -259,6 +259,28 @@ Original plan:
 - Dev: `ui-preview.html` runs the real UI in a browser on a made-up library
   through Tauri's IPC mock (`src/dev/uiPreview.tsx`); not in the app build.
 
+## 8e. Spotify (as built)
+
+A separate source, kept within Spotify's Developer Policy and Terms (read
+2026-12-17): its audio never enters our engine (no mixing, visuals or mixed
+queues: Policy III.5–7), and its data is fetched live and kept in memory only
+(Terms IV.3: no databases of Spotify Content, which includes playlists).
+
+- Sign-in: OAuth PKCE in the browser with the user's own Client ID (Personal
+  tier: the owner plus 5 users, non-commercial, owner needs Premium). Redirect
+  `http://127.0.0.1:43821/callback`, caught by a one-shot loopback listener.
+  Refresh token in the OS credential store (`keyring`), Client ID in settings.
+- Search: the search page adds "On Spotify" (10 results a request, the tier's
+  limit; "More from Spotify" pages on).
+- Play: Spotify Connect on a chosen device (this PC, phone, speaker);
+  JukeBox's own playback pauses first. Premium needed. A small card above the
+  player bar shows what Spotify plays, with pause, next and a link back.
+- Playlists: browse yours, play from any song, create, and add songs (only to
+  playlists you own: Spotify's rule). Uses `/playlists/{id}/items` (2026 API).
+- Every Spotify song links back to Spotify (Policy II.4.2). Host-only.
+- Not allowed, so not built: Spotify songs in JukeBox playlists or the queue,
+  crossfades or visuals on Spotify audio, playing Spotify in a business.
+
 ## 9. Open questions
 - Does a "product" include venue use? If so, streaming services are out for
   venues, and only local or properly licensed music can be played there.

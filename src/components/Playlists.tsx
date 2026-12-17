@@ -1,10 +1,10 @@
 // JukeBox's own playlists: songs from the library (local folders now, other
 // owned sources such as Plex later). Spotify playlists live in Spotify.
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type PointerEvent as RPointerEvent } from "react";
-import { createPortal } from "react-dom";
+import { useRef, useState, type PointerEvent as RPointerEvent } from "react";
 import { ArrowLeft, CirclePlus, Download, GripVertical, ListMusic, ListPlus, Pencil, Play, Plus, Shuffle, Trash2, Upload, X } from "lucide-react";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { api, errText, type Playlist, type Track } from "../lib/api";
+import { api, type Playlist, type Track } from "../lib/api";
+import { MenuButton, NameForm } from "./Menu";
 import { useLibrary } from "../state/library";
 import { useCurrentId } from "../state/player";
 import { useLocked } from "../state/party";
@@ -52,146 +52,56 @@ export function PlaylistTile({ playlist, onOpen }: { playlist: Playlist; onOpen:
 }
 
 /** Creates a playlist from a typed name; used in the menu and the Playlists page. */
-function NewPlaylistForm({ ids, onDone, autoFocus = true }: { ids: number[]; onDone: (id: number, name: string) => void; autoFocus?: boolean }) {
-  const [name, setName] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    api
-      .playlistCreate(name, ids)
-      .then((id) => onDone(id, name.trim()))
-      .catch((x) => setError(errText(x)));
-  };
-  return (
-    <form className="pl-new" onSubmit={submit}>
-      <input
-        value={name}
-        autoFocus={autoFocus}
-        maxLength={100}
-        placeholder="Playlist name"
-        aria-label="New playlist name"
-        onChange={(e) => {
-          setName(e.target.value);
-          setError(null);
-        }}
-      />
-      <button className="btn btn-light" type="submit" disabled={!name.trim()}>
-        Create
-      </button>
-      {error && <p className="form-error">{error}</p>}
-    </form>
-  );
+function NewPlaylistForm({ ids, onDone }: { ids: number[]; onDone: (id: number, name: string) => void }) {
+  return <NameForm onSubmit={(name) => api.playlistCreate(name, ids).then((id) => onDone(id, name))} />;
 }
 
-/**
- * "Add to playlist" button with a menu of playlists. The menu is placed in a
- * portal at the button, opening upwards when there's no room below.
- */
+/** "Add to playlist" button with a menu of the playlists and a "New playlist" entry. */
 export function AddToPlaylist({ ids, label, big = false }: { ids: number[]; label: string; big?: boolean }) {
   const { playlists } = useLibrary();
   const run = useRun();
   const toast = useToast();
-  const btn = useRef<HTMLButtonElement>(null);
-  const menu = useRef<HTMLDivElement>(null);
-  const [at, setAt] = useState<{ x: number; y: number; up: boolean } | null>(null);
   const [creating, setCreating] = useState(false);
-
-  const close = () => {
-    setAt(null);
-    setCreating(false);
-  };
-  const toggle = () => {
-    if (at) return close();
-    const r = btn.current!.getBoundingClientRect();
-    const up = r.bottom + 360 > window.innerHeight;
-    setAt({ x: Math.min(r.right, window.innerWidth - 8), y: up ? r.top : r.bottom, up });
-  };
-  useEffect(() => {
-    if (!at) return;
-    const down = (e: PointerEvent) => {
-      if (!menu.current?.contains(e.target as Node) && !btn.current?.contains(e.target as Node)) close();
-    };
-    const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        close();
-        btn.current?.focus();
-      }
-    };
-    const scroll = (e: Event) => {
-      if (!menu.current?.contains(e.target as Node)) close();
-    };
-    document.addEventListener("pointerdown", down);
-    document.addEventListener("keydown", key);
-    document.addEventListener("scroll", scroll, true);
-    return () => {
-      document.removeEventListener("pointerdown", down);
-      document.removeEventListener("keydown", key);
-      document.removeEventListener("scroll", scroll, true);
-    };
-  }, [at]);
-  // Keep the menu on screen at its measured size.
-  useLayoutEffect(() => {
-    const m = menu.current;
-    if (!m || !at) return;
-    const w = m.offsetWidth;
-    m.style.left = `${Math.max(8, at.x - w)}px`;
-  });
-
-  const addTo = (p: Playlist) => {
-    close();
-    run(
-      api.playlistAdd(p.id, ids).then((n) =>
-        toast(n === 0 ? `Already in “${p.name}”` : n === 1 ? `Added to “${p.name}”` : `Added ${songs(n)} to “${p.name}”`),
-      ),
-    );
-  };
-
   return (
-    <>
-      <button
-        ref={btn}
-        className={big ? "btn btn-primary" : "icon-btn"}
-        title="Add to playlist"
-        aria-label={label}
-        aria-haspopup="menu"
-        aria-expanded={!!at}
-        onClick={toggle}
-      >
-        <CirclePlus size={20} />
-        {big && "Add to playlist"}
-      </button>
-      {at &&
-        createPortal(
-          <div
-            ref={menu}
-            className="pl-menu"
-            role="menu"
-            aria-label="Add to playlist"
-            style={at.up ? { bottom: window.innerHeight - at.y + 6 } : { top: at.y + 6 }}
-          >
-            {creating ? (
-              <NewPlaylistForm
-                ids={ids}
-                onDone={(_, name) => {
-                  close();
-                  toast(`Created “${name}”`);
-                }}
-              />
-            ) : (
-              <button role="menuitem" className="pl-menu-item new" autoFocus onClick={() => setCreating(true)}>
-                <Plus size={18} /> New playlist
-              </button>
-            )}
-            {playlists.map((p) => (
-              <button key={p.id} role="menuitem" className="pl-menu-item" onClick={() => addTo(p)}>
-                <span className="pl-menu-name">{p.name}</span>
-                <span className="muted">{p.trackIds.length}</span>
-              </button>
-            ))}
-          </div>,
-          document.body,
-        )}
-    </>
+    <MenuButton label={label} title="Add to playlist" icon={<CirclePlus size={20} />} text="Add to playlist" big={big} menuLabel="Add to playlist">
+      {(close) => (
+        <>
+          {creating ? (
+            <NewPlaylistForm
+              ids={ids}
+              onDone={(_, name) => {
+                close();
+                setCreating(false);
+                toast(`Created “${name}”`);
+              }}
+            />
+          ) : (
+            <button role="menuitem" className="pl-menu-item new" autoFocus onClick={() => setCreating(true)}>
+              <Plus size={18} /> New playlist
+            </button>
+          )}
+          {playlists.map((p: Playlist) => (
+            <button
+              key={p.id}
+              role="menuitem"
+              className="pl-menu-item"
+              onClick={() => {
+                close();
+                setCreating(false);
+                run(
+                  api.playlistAdd(p.id, ids).then((n) =>
+                    toast(n === 0 ? `Already in “${p.name}”` : n === 1 ? `Added to “${p.name}”` : `Added ${songs(n)} to “${p.name}”`),
+                  ),
+                );
+              }}
+            >
+              <span className="pl-menu-name">{p.name}</span>
+              <span className="muted">{p.trackIds.length}</span>
+            </button>
+          ))}
+        </>
+      )}
+    </MenuButton>
   );
 }
 

@@ -870,13 +870,28 @@ mod tests {
     fn playlists_keep_songs_through_rescans_and_outages() {
         let db = Db::open(Path::new(":memory:")).unwrap();
         let src = db.add_source("C:/music").unwrap();
-        let recs = [rec("C:/music/a.mp3", "A"), rec("C:/music/b.mp3", "B"), rec("C:/music/c.mp3", "C")];
+        let recs = [
+            rec("C:/music/a.mp3", "A"),
+            rec("C:/music/b.mp3", "B"),
+            rec("C:/music/c.mp3", "C"),
+        ];
         db.write_batch(src, &recs, &[]).unwrap();
-        let id_of = |t: &str| db.tracks().unwrap().into_iter().find(|x| x.title == t).unwrap().id;
+        let id_of = |t: &str| {
+            db.tracks()
+                .unwrap()
+                .into_iter()
+                .find(|x| x.title == t)
+                .unwrap()
+                .id
+        };
         let (a, b, c) = (id_of("A"), id_of("B"), id_of("C"));
 
         let pl = db.create_playlist("Party").unwrap();
-        assert_eq!(db.add_to_playlist(pl, &[a, b, a]).unwrap(), 2, "duplicates are skipped");
+        assert_eq!(
+            db.add_to_playlist(pl, &[a, b, a]).unwrap(),
+            2,
+            "duplicates are skipped"
+        );
         assert_eq!(db.add_to_playlist(pl, &[c]).unwrap(), 1);
         assert_eq!(db.playlists().unwrap()[0].track_ids, vec![a, b, c]);
 
@@ -887,7 +902,8 @@ mod tests {
         db.set_playlist(pl, &[c, a]).unwrap();
 
         // B comes back under a new id and reappears.
-        db.write_batch(src, &[rec("C:/music/b.mp3", "B")], &[]).unwrap();
+        db.write_batch(src, &[rec("C:/music/b.mp3", "B")], &[])
+            .unwrap();
         let b2 = id_of("B");
         assert_ne!(b, b2);
         let l = &db.playlists().unwrap()[0];

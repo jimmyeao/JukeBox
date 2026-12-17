@@ -4,6 +4,7 @@ use crate::metadata::{Lookup, LookupStatus};
 use crate::party::{Party, PartyState};
 use crate::player::{Guest, Player, PlayerState};
 use crate::remote;
+use crate::spotify::{Page, SpDevice, SpPlayback, SpPlaylist, SpTrack, Spotify, SpotifyStatus};
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -435,4 +436,141 @@ pub fn playlist_import(
     lib.db.add_to_playlist(id, &ids).map_err(err)?;
     playlists_changed(&app);
     Ok((id, missing))
+}
+
+// ---------- Spotify (a separate source; see spotify.rs) ----------
+
+type Sp<'a> = State<'a, Arc<Spotify>>;
+
+/// Spotify calls block on the network: keep them off the main thread.
+async fn sp<T: Send + 'static>(
+    s: &Arc<Spotify>,
+    f: impl FnOnce(&Spotify) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    let s = s.clone();
+    tauri::async_runtime::spawn_blocking(move || f(&s))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn spotify_status(s: Sp<'_>) -> Result<SpotifyStatus, String> {
+    sp(&s, |s| Ok(s.status())).await
+}
+#[tauri::command]
+pub async fn spotify_connect(
+    app: AppHandle,
+    s: Sp<'_>,
+    party: Pa<'_>,
+    client_id: String,
+) -> Result<SpotifyStatus, String> {
+    party.require_host()?;
+    sp(&s, move |s| {
+        s.connect(&client_id, |url| {
+            use tauri_plugin_opener::OpenerExt;
+            app.opener()
+                .open_url(url, None::<&str>)
+                .map_err(|e| anyhow::anyhow!("Couldn't open the browser: {e}"))
+        })?;
+        Ok(s.status())
+    })
+    .await
+}
+#[tauri::command]
+pub async fn spotify_disconnect(s: Sp<'_>, party: Pa<'_>) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, |s| {
+        s.disconnect();
+        Ok(())
+    })
+    .await
+}
+#[tauri::command]
+pub async fn spotify_search(s: Sp<'_>, q: String, offset: u64) -> Result<Page<SpTrack>, String> {
+    sp(&s, move |s| s.search(&q, offset)).await
+}
+#[tauri::command]
+pub async fn spotify_playlists(s: Sp<'_>) -> Result<Vec<SpPlaylist>, String> {
+    sp(&s, |s| s.playlists()).await
+}
+#[tauri::command]
+pub async fn spotify_playlist_items(
+    s: Sp<'_>,
+    id: String,
+    offset: u64,
+) -> Result<Page<SpTrack>, String> {
+    sp(&s, move |s| s.playlist_items(&id, offset)).await
+}
+#[tauri::command]
+pub async fn spotify_playlist_create(
+    s: Sp<'_>,
+    party: Pa<'_>,
+    name: String,
+    uris: Vec<String>,
+) -> Result<SpPlaylist, String> {
+    party.require_host()?;
+    let name = playlist_name(&name)?;
+    sp(&s, move |s| {
+        let p = s.create_playlist(&name)?;
+        s.add_to_playlist(&p.id, &uris)?;
+        Ok(p)
+    })
+    .await
+}
+#[tauri::command]
+pub async fn spotify_playlist_add(
+    s: Sp<'_>,
+    party: Pa<'_>,
+    id: String,
+    uris: Vec<String>,
+) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, move |s| s.add_to_playlist(&id, &uris)).await
+}
+#[tauri::command]
+pub async fn spotify_devices(s: Sp<'_>) -> Result<Vec<SpDevice>, String> {
+    sp(&s, |s| s.devices()).await
+}
+/// Plays on the user's Spotify app. JukeBox's own playback pauses first:
+/// the two never play over each other.
+#[tauri::command]
+pub async fn spotify_play(
+    s: Sp<'_>,
+    p: Pl<'_>,
+    party: Pa<'_>,
+    device: Option<String>,
+    uris: Vec<String>,
+    context: Option<String>,
+    position: Option<u64>,
+) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, move |s| {
+        s.play(
+            device.as_deref(),
+            uris,
+            context.map(|c| (c, position.unwrap_or(0))),
+        )
+    })
+    .await?;
+    if p.state().playing {
+        p.toggle()?;
+    }
+    Ok(())
+}
+#[tauri::command]
+pub async fn spotify_control(s: Sp<'_>, party: Pa<'_>, action: String) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, move |s| match action.as_str() {
+        "pause" => s.pause(),
+        "resume" => s.resume(),
+        "next" => s.skip(true),
+        "previous" => s.skip(false),
+        _ => anyhow::bail!("unknown action"),
+    })
+    .await
+}
+#[tauri::command]
+pub async fn spotify_playback(s: Sp<'_>) -> Result<Option<SpPlayback>, String> {
+    sp(&s, |s| s.playback()).await
 }

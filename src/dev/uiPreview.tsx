@@ -57,6 +57,24 @@ const player: PlayerState = {
   audioOk: true,
 };
 
+const spotifyOn = new URLSearchParams(location.search).get("spotify") !== "0";
+const spTrack = (name: string, i: number) => ({
+  uri: `spotify:track:${name}-${i}`,
+  name,
+  artists: ARTISTS[i % ARTISTS.length],
+  album: albums[i % albums.length].title,
+  image: null,
+  duration: 150 + ((i * 41) % 150),
+  url: "https://open.spotify.com/",
+  explicit: i % 5 === 2,
+});
+const spPlaylists = [
+  { id: "p1", uri: "spotify:playlist:1", name: "Summer 2026", image: null, total: 48, ownerId: "me", url: null },
+  { id: "p2", uri: "spotify:playlist:2", name: "Discover Weekly", image: null, total: 30, ownerId: "spotify", url: null },
+  { id: "p3", uri: "spotify:playlist:3", name: "Wedding dancefloor", image: null, total: 112, ownerId: "me", url: null },
+];
+let spPlayback: { playing: boolean; [k: string]: unknown } | null = null;
+
 const changed = () => void emit("playlists://changed");
 const playerChanged = () => void emit("player://state", { ...player });
 const find = (id: number) => {
@@ -127,6 +145,44 @@ mockIPC(
       case "playlist_set":
         find(a.id).trackIds = [...a.ids];
         return changed();
+      // Spotify, connected (add ?spotify=0 to see the setup screen).
+      case "spotify_status":
+        return {
+          clientId: spotifyOn ? "0123456789abcdef0123456789abcdef" : null,
+          connected: spotifyOn,
+          user: "Jamie",
+          userId: "me",
+          redirectUri: "http://127.0.0.1:43821/callback",
+        };
+      case "spotify_search": {
+        const items = Array.from({ length: 10 }, (_, i) => spTrack(`${a.q} ${["(Radio Edit)", "Remix", "Live", ""][i % 4]}`.trim(), a.offset + i));
+        return { items, total: 40, next: a.offset + 10 < 40 ? a.offset + 10 : null };
+      }
+      case "spotify_playlists":
+        return spPlaylists;
+      case "spotify_playlist_items":
+        return { items: Array.from({ length: 12 }, (_, i) => spTrack(WORDS[i % WORDS.length] + " Night", i)), total: 12, next: null };
+      case "spotify_playlist_create": {
+        const p = { id: `p${spPlaylists.length}`, uri: "spotify:playlist:x", name: a.name, image: null, total: a.uris.length, ownerId: "me", url: null };
+        spPlaylists.unshift(p);
+        return p;
+      }
+      case "spotify_playlist_add":
+        spPlaylists.find((p) => p.id === a.id)!.total += a.uris.length;
+        return null;
+      case "spotify_devices":
+        return [
+          { id: "pc", name: "Living room PC", kind: "Computer", active: true },
+          { id: "phone", name: "Jamie's phone", kind: "Smartphone", active: false },
+        ];
+      case "spotify_play":
+        spPlayback = { playing: true, device: "Living room PC", track: spTrack(a.uris[0] ? "Picked song" : "Playlist song", 3), position: 0 };
+        return null;
+      case "spotify_control":
+        if (spPlayback) spPlayback.playing = a.action !== "pause";
+        return null;
+      case "spotify_playback":
+        return spPlayback;
       default:
         return null;
     }
