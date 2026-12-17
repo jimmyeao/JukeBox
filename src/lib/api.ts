@@ -83,6 +83,9 @@ export type LookupStatus = {
 };
 
 export const api = {
+  /** Beat grid and sections (analysed once per track, then cached). */
+  trackAnalysis: (trackId: number) =>
+    invoke<string | null>("track_analysis", { trackId }).then((j) => (j ? JSON.parse(j) : null)),
   snapshot: () => invoke<{ albums: Album[]; tracks: Track[] }>("library_snapshot"),
   sources: () => invoke<Source[]>("list_sources"),
   addSource: (path: string) => invoke<void>("add_source", { path }),
@@ -91,6 +94,7 @@ export const api = {
   scanStatus: () => invoke<ScanStatus>("scan_status"),
   lyrics: (trackId: number) => invoke<string | null>("get_lyrics", { trackId }),
   lyricsOnline: () => invoke<boolean>("lyrics_online"),
+  vizEnable: (on: boolean) => invoke<void>("viz_enable", { on }),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<void>("update_check"),
   updateInstall: () => invoke<void>("update_install"),

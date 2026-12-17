@@ -1,3 +1,4 @@
+mod analysis;
 mod art;
 mod commands;
 mod db;
@@ -5,11 +6,13 @@ mod engine;
 mod library;
 mod lyrics_online;
 mod media;
+mod mediasrv;
 mod metadata;
 mod party;
 mod player;
 mod remote;
 mod updates;
+mod viz;
 
 use std::sync::Arc;
 use tauri::http::{Response, StatusCode};
@@ -37,6 +40,8 @@ pub fn run() {
                     Some(Ok(bytes)) => Response::builder()
                         .header("Content-Type", "image/jpeg")
                         .header("Cache-Control", "max-age=31536000, immutable")
+                        // Album covers are used as WebGL textures by the visualiser.
+                        .header("Access-Control-Allow-Origin", "*")
                         .body(bytes),
                     _ => Response::builder()
                         .status(StatusCode::NOT_FOUND)
@@ -44,6 +49,14 @@ pub fn run() {
                 };
                 responder.respond(resp.unwrap());
             });
+        })
+        .register_asynchronous_uri_scheme_protocol("media", |ctx, request, responder| {
+            let lib = ctx
+                .app_handle()
+                .state::<Arc<library::Library>>()
+                .inner()
+                .clone();
+            std::thread::spawn(move || responder.respond(mediasrv::serve(&lib.db, &request)));
         })
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
@@ -146,10 +159,12 @@ pub fn run() {
             commands::player_seek,
             commands::player_volume,
             commands::player_auto_dj,
+            commands::viz_enable,
             commands::update_status,
             commands::update_check,
             commands::update_install,
             commands::lyrics_online,
+            commands::track_analysis,
             commands::set_lyrics_online,
             commands::lookup_status,
             commands::lookup_enable,

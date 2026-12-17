@@ -161,9 +161,18 @@ Original plan:
    re-checked after 30 days. At most 1 request a second with a generic
    User-Agent. Songs with no artist tag need audio fingerprinting (AcoustID),
    which is not built.)*
-6. **Videos**: local music videos in the queue.
-7. **Packaging**: MSI, updater, code signing (Azure Trusted Signing).
-8. **Sources wave 2**: Jellyfin/Subsonic and radio, then Spotify (controller, bring your own client ID) and Tidal (previews).
+6. **Videos and visuals**: local music videos in the queue, and visuals that
+   follow the music's phrasing. *(done; see §8c)*
+6b. **DJ mixing**: transitions placed on phrase boundaries from the song
+   analysis (next).
+6c. **Visuals settings**: hide or favourite looks, change rate, captions.
+7. **Packaging**: MSI, updater *(done)*, code signing (Azure Trusted Signing;
+   later).
+8. **Sources wave 2 (promised to the user; don't drop)**: Plex, Jellyfin and
+   Subsonic/Navidrome (the user's own servers: streamed through our engine, so
+   gapless, mixing and visuals all work), internet radio, then Spotify
+   (controller of the official app via Connect, bring your own client ID) and
+   Tidal (previews).
 9. **Integrations**: Home Assistant and Music Assistant; macOS build (PKG).
 
 ## 8. Audio engine notes (as built)
@@ -200,6 +209,39 @@ Original plan:
   lock screen control JukeBox. It's subject to the party lock.
 - **Not done:** Authenticode code signing (SmartScreen warns on first install; needs a certificate decision), macOS
   `.pkg` and notarisation.
+
+## 8c. Music videos and visuals (as built)
+
+- **Videos:** the engine plays a video's sound like any song, so gapless playback, volume and the queue still apply.
+  Now Playing shows the picture in a muted `<video>` served by `media://localhost/<track id>` (`mediasrv.rs`: byte
+  ranges, library files only). `VideoStage` keeps it in step with the engine: drift under 0.35 s is corrected by
+  adjusting the playback rate (±5%); larger drift jumps. If WebView2 can't decode the container or codec, it falls
+  back to visuals or the cover, with a toast.
+- **Visuals:** shown for songs without video, toggled with the Visuals button (saved per device; off by default
+  under reduced motion). three.js `WebGPURenderer` with TSL shaders (WebGPU, automatic WebGL2 fallback), lazy-loaded.
+  `src/viz/engine/`: 16 engines (`shaders.ts`: full-screen TSL shaders such as plasma, polar tunnel, cover mandala,
+  Voronoi cells, Julia sets, ray-marched fields, domain-warped smoke, retro horizon; `objects.ts`: ring tunnels,
+  galaxy and particle shapes as instanced sprites, spectrogram city) and 102 named presets (`presets.ts`), each an
+  engine plus parameters, an energy tier (calm, steady, intense), motion trails and glow. Album colours are tamed
+  (`stageColor`) so pale or grey covers can't blow out to white or turn red. Effects chain: two scene passes
+  crossfaded, after-image trails, bloom, ACES tone mapping.
+- **Phrasing:** `analysis.rs` analyses each song once (about 0.3 s, cached in the `analysis` table, keyed by
+  version and duration): log-band onset envelope; tempo by weighted autocorrelation; beats by dynamic programming
+  (Ellis 2007); downbeats where bass and harmonic change line up; sections by Foote novelty on bar features,
+  snapped to the song's own 8-bar phrase grid, each with an energy relative to the song's median loudness.
+  `director.ts` plans the show: one look per section, matched to its energy tier, no repeats of recent looks or
+  engines; a hard cut on the downbeat into a lift (the drop), a crossfade that finishes on the downbeat elsewhere
+  (one bar into calm parts); a change every 32 bars in long sections. The next look is built and its shaders
+  compiled four seconds ahead, so changes don't stutter. Shaders also get the beat and bar phase, for pulses locked
+  to the grid (at most +15% brightness: no flashing).
+- **Cinema mode:** in video and visuals modes, the controls fade out after 4 s without input. Timed lyrics show as
+  a large subtitle.
+- **Dev:** `/viz-preview.html` runs every look on a synthetic 124 BPM song with 16-bar sections, in a browser
+  (`src/viz/preview.tsx`, not in the app build): step through presets, or watch the director in auto mode.
+  `JB_ANALYSE="a.mp3|b.flac" cargo test --release analyses_files -- --ignored --nocapture` prints real songs'
+  analysis.
+- **Flashing:** scenes avoid full-screen brightness flashes on kicks (WCAG 2.3.1). Kicks change scale and position,
+  not the brightness of the whole screen.
 
 ## 9. Open questions
 - Does a "product" include venue use? If so, streaming services are out for

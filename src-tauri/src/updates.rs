@@ -89,11 +89,24 @@ pub async fn check(app: &AppHandle) -> Result<(), String> {
         s.checking = true;
         s.error = None;
     });
-    let res = async { app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string()) }.await;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).ok();
+    let res = async {
+        app.updater()
+            .map_err(|e| e.to_string())?
+            .check()
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .ok();
     match res {
         Ok(found) => {
-            let (v, notes) = found.as_ref().map(|u| (Some(u.version.clone()), u.body.clone())).unwrap_or((None, None));
+            let (v, notes) = found
+                .as_ref()
+                .map(|u| (Some(u.version.clone()), u.body.clone()))
+                .unwrap_or((None, None));
             *me.pending.lock().unwrap() = found;
             me.set(app, |s| {
                 s.checking = false;
@@ -134,7 +147,9 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
                 got += chunk;
                 if let Some(t) = total.filter(|t| *t > 0) {
                     let p = got as f32 / t as f32;
-                    progress_app.state::<Updates>().set(&progress_app, |s| s.progress = p.min(1.0));
+                    progress_app
+                        .state::<Updates>()
+                        .set(&progress_app, |s| s.progress = p.min(1.0));
                 }
             },
             || {},

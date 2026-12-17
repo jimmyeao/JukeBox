@@ -80,6 +80,9 @@ struct Shared {
     boundaries: Mutex<VecDeque<Boundary>>,
     /// Output frame where the stream ends (no next track). u64::MAX = not ended.
     end_at: AtomicU64,
+    /// Copy of what's heard (mono, before volume) for the visualiser, while it's on.
+    tap_on: AtomicBool,
+    tap: Mutex<Option<rtrb::Consumer<f32>>>,
 }
 
 pub struct Engine {
@@ -107,6 +110,8 @@ impl Engine {
             flush_ack: AtomicU64::new(0),
             boundaries: Mutex::new(VecDeque::new()),
             end_at: AtomicU64::new(u64::MAX),
+            tap_on: AtomicBool::new(false),
+            tap: Mutex::new(None),
         });
         let (tx, rx) = crossbeam_channel::unbounded();
         let (rate_tx, rate_rx) = crossbeam_channel::bounded(1);
@@ -156,6 +161,23 @@ impl Engine {
     pub fn paused(&self) -> bool {
         self.shared.paused.load(Ordering::SeqCst)
     }
+    /// Start or stop copying audio to the visualiser.
+    pub fn set_tap(&self, on: bool) {
+        self.shared.tap_on.store(on, Ordering::Relaxed);
+    }
+
+    /// The visualiser's end of the tap (once).
+    pub fn take_tap(&self) -> Option<rtrb::Consumer<f32>> {
+        // The output thread fills this in as it starts; give it a moment.
+        for _ in 0..50 {
+            if let Some(t) = self.shared.tap.lock().unwrap().take() {
+                return Some(t);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.shared
             .volume
@@ -198,6 +220,10 @@ fn open_output(sh: Arc<Shared>) -> Result<(cpal::Stream, Producer, u32, usize)> 
     let config: cpal::StreamConfig = cfg.into();
     // ~1s of buffered stereo audio: enough to ride out NAS hiccups.
     let (producer, mut consumer) = rtrb::RingBuffer::<f32>::new(rate as usize * OUT_CH);
+    // Visualiser tap: ~170 ms of mono audio. Written only when there's room,
+    // so a slow reader can never hold up playback.
+    let (mut tap, tap_rx) = rtrb::RingBuffer::<f32>::new(8192);
+    *sh.tap.lock().unwrap() = Some(tap_rx);
     let stream = device.build_output_stream(
         &config,
         move |data: &mut [f32], _| {
@@ -222,6 +248,14 @@ fn open_output(sh: Arc<Shared>) -> Result<(cpal::Stream, Producer, u32, usize)> 
             }
             if let Ok(chunk) = consumer.read_chunk(frames * OUT_CH) {
                 let (a, b) = chunk.as_slices();
+                if sh.tap_on.load(Ordering::Relaxed) && tap.slots() >= frames {
+                    let mut it = a.iter().chain(b.iter());
+                    for _ in 0..frames {
+                        let l = it.next().copied().unwrap_or(0.0);
+                        let r = it.next().copied().unwrap_or(0.0);
+                        let _ = tap.push((l + r) * 0.5);
+                    }
+                }
                 for (i, s) in a.iter().chain(b.iter()).enumerate() {
                     let f = i / OUT_CH;
                     let ch = i % OUT_CH;
@@ -662,6 +696,8 @@ mod tests {
             flush_ack: AtomicU64::new(0),
             boundaries: Mutex::new(VecDeque::new()),
             end_at: AtomicU64::new(u64::MAX),
+            tap_on: AtomicBool::new(false),
+            tap: Mutex::new(None),
         });
         let hooks = Hooks {
             next: Box::new(move || rest.lock().unwrap().pop_front()),
@@ -685,6 +721,18 @@ mod tests {
         // One boundary per track, at the exact frame where the previous one ended.
         assert_eq!(sh.boundaries.lock().unwrap().len(), files.len());
         Some(left)
+    }
+
+    #[test]
+    fn music_video_sound_plays() {
+        let Some(out) = render(&["video.mp4"], 44100) else {
+            return;
+        };
+        // render() returns one channel. 4 s of 44.1 kHz from the MP4's AAC track
+        // (AAC's encoder delay and padding allow a little slack).
+        let frames = out.len();
+        assert!((frames as i64 - 176400).abs() < 4096, "{frames} frames");
+        assert!(out.iter().any(|s| s.abs() > 0.1), "silent");
     }
 
     #[test]
