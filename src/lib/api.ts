@@ -86,6 +86,8 @@ export type PlayerState = {
   autoDj: boolean;
   mix: boolean;
   mixStyle: "blend" | "filter";
+  /** Songs further apart than this many BPM fade instead of beat-matching. */
+  mixBpm: number;
   audioOk: boolean;
 };
 
@@ -157,7 +159,9 @@ export const api = {
   seek: (secs: number) => invoke<void>("player_seek", { secs }),
   volume: (volume: number) => invoke<void>("player_volume", { volume }),
   autoDj: (on: boolean) => invoke<void>("player_auto_dj", { on }),
-  mix: (on: boolean, style: "blend" | "filter") => invoke<void>("player_mix", { on, style }),
+  mix: (on: boolean, style: "blend" | "filter", bpm: number) => invoke<void>("player_mix", { on, style, bpm }),
+  /** Shuffle-play; with DJ mixing on, the songs go in BPM order. */
+  shuffle: (ids: number[], limit?: number) => invoke<void>("player_shuffle", { ids, limit: limit ?? null }),
 
   lookup: () => invoke<LookupStatus>("lookup_status"),
   lookupEnable: (on: boolean) => invoke<void>("lookup_enable", { on }),

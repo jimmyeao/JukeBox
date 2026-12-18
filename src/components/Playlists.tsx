@@ -181,15 +181,6 @@ export function PlaylistsView({ onOpen }: { onOpen: (id: number) => void }) {
   );
 }
 
-const shuffle = <T,>(xs: T[]) => {
-  const a = [...xs];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-};
-
 export function PlaylistDetail({ id, onBack }: { id: number; onBack: () => void }) {
   const lib = useLibrary();
   const playlist = lib.playlist(id);
@@ -295,7 +286,7 @@ export function PlaylistDetail({ id, onBack }: { id: number; onBack: () => void 
               <button className="btn btn-light" onClick={() => run(api.play(all))}>
                 <Play size={20} fill="currentColor" /> Play
               </button>
-              <button className="btn btn-primary" onClick={() => run(api.play(shuffle(all)))}>
+              <button className="btn btn-primary" onClick={() => run(api.shuffle(all))}>
                 <Shuffle size={20} /> Shuffle
               </button>
               <button

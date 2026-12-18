@@ -413,6 +413,32 @@ fn seek_to(a: &mut Active, start: f64) -> f64 {
     offset
 }
 
+/// `secs` of a song from `start`, as mono at its own rate (for lining up kicks).
+pub fn decode_clip(path: &std::path::Path, start: f64, secs: f64) -> Option<(u32, Vec<f32>)> {
+    let mut a = open_track(&TrackRef { id: 0, path: path.to_path_buf() }).ok()?;
+    let from = start.max(0.0);
+    seek_to(&mut a, from);
+    let rate = a.rate;
+    // Before the start of the song: silence.
+    let mut mono = vec![0.0f32; ((from - start) * rate as f64) as usize];
+    let want = (secs * rate as f64) as usize;
+    let mut misses = 0;
+    while mono.len() < want && misses < 50 {
+        match read(&mut a) {
+            Got::Audio(_, l, r, end) => {
+                mono.extend(l.iter().zip(&r).map(|(x, y)| 0.5 * (x + y)));
+                if end {
+                    break;
+                }
+            }
+            Got::Nothing => misses += 1,
+            Got::End => break,
+        }
+    }
+    mono.truncate(want);
+    Some((rate, mono))
+}
+
 /// A transition in progress: both songs decode, the mixer joins them.
 struct MixState {
     inc: Active,
@@ -427,10 +453,6 @@ struct MixState {
     switched: bool,
     /// Incoming output frames still to drop (the resampler's start-up delay).
     skip_b: usize,
-    /// Outgoing position where the overlap began (it plays at normal speed).
-    heard0: f64,
-    base_speed: f64,
-    lock: Option<crate::mix::BeatLock>,
 }
 
 fn open_track(t: &TrackRef) -> Result<Active> {
@@ -797,7 +819,8 @@ impl DecoderThread {
         let Some(t) = (self.hooks.next)() else { return };
         // The queue changed since planning: still mix, but plainly.
         let (in_at, speed, len, beat) = if t.id == plan.to {
-            (plan.in_at + (heard - plan.out_at) * plan.speed, plan.speed, plan.len, plan.beat)
+            let late = heard - plan.out_at;
+            (plan.in_at + late * plan.speed, plan.speed, plan.len - late, plan.beat)
         } else {
             (0.0, 1.0, plan.len.min(8.0), 0.5)
         };
@@ -818,7 +841,6 @@ impl DecoderThread {
         let mixer = Mixer::new((len * rate) as u64, (beat * rate) as u64, plan.style, self.out_rate);
         *self.sh.pending.lock().unwrap() = Some(t.id);
         let skip_b = lane.delay();
-        let lock = if t.id == plan.to { plan.lock.clone() } else { None };
         self.mix = Some(MixState {
             inc,
             lane,
@@ -829,9 +851,6 @@ impl DecoderThread {
             in_ended: false,
             switched: false,
             skip_b,
-            heard0: heard,
-            base_speed: speed,
-            lock,
         });
     }
 
@@ -913,17 +932,6 @@ impl DecoderThread {
         if m.out_ended && m.in_ended && m.a[0].is_empty() {
             return self.finish_mix();
         }
-        // Ride the beat: compare both songs' places in their beat grids and
-        // nudge the incoming speed (up to 2%) to close any gap.
-        if let Some(lock) = &m.lock {
-            if m.skip_b == 0 && !m.in_ended {
-                let rate = self.out_rate as f64;
-                let out_pos = m.heard0 + m.mixer.done() as f64 / rate;
-                let in_pos = m.inc.pos() - m.lane.lag() - m.b[0].len() as f64 * m.lane.speed_now() / rate;
-                let e = lock.error(out_pos, in_pos);
-                m.lane.set_speed(m.base_speed * (1.0 + (0.5 * e).clamp(-0.02, 0.02)));
-            }
-        }
         let n = m.a[0].len().min(m.b[0].len());
         let (mut l, mut r) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let mut switch_at = None;
@@ -980,7 +988,7 @@ impl DecoderThread {
         let l: Vec<f32> = m.b[0].drain(..).collect();
         let r: Vec<f32> = m.b[1].drain(..).collect();
         self.ring_write(&l, &r);
-        m.lane.glide_to(1.0, 8.0);
+        m.lane.glide_to(1.0, 16.0);
         self.resync_at = self.written.max(1);
         let ended = m.in_ended;
         self.cur = Some(m.inc);
@@ -1189,7 +1197,7 @@ mod tests {
                 speed: 1.03,
                 style: crate::mix::MixStyle::Filter,
                 beat: 0.1,
-                lock: None,
+                matched: true,
             })),
             pending: Mutex::new(None),
         });

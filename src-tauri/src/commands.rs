@@ -209,10 +209,15 @@ pub fn player_volume(p: Pl, party: Pa, volume: f32) -> Result<(), String> {
     p.set_volume(volume)
 }
 #[tauri::command]
-pub fn player_mix(p: Pl, party: Pa, on: bool, style: String) -> Result<(), String> {
+pub fn player_mix(p: Pl, party: Pa, on: bool, style: String, bpm: u32) -> Result<(), String> {
     party.require_host()?;
-    p.set_mix(on, crate::mix::MixStyle::parse(&style));
+    p.set_mix(on, crate::mix::MixStyle::parse(&style), bpm);
     Ok(())
+}
+#[tauri::command]
+pub fn player_shuffle(p: Pl, party: Pa, ids: Vec<i64>, limit: Option<usize>) -> Result<(), String> {
+    party.require_host()?;
+    p.shuffle_play(ids, limit)
 }
 #[tauri::command]
 pub fn player_auto_dj(p: Pl, party: Pa, on: bool) -> Result<(), String> {

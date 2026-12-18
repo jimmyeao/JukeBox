@@ -452,6 +452,22 @@ impl Db {
     }
 
     /// (path, duration secs, genre) for playback.
+    /// Every analysed song's tempo for sorting (None: analysed, no clear beat).
+    pub fn analysed_bpms(&self) -> std::collections::HashMap<i64, Option<f64>> {
+        let c = self.c();
+        let Ok(mut st) = c.prepare("SELECT track_id, json FROM analysis WHERE version = ?1") else {
+            return Default::default();
+        };
+        let rows = st.query_map([crate::analysis::VERSION], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)));
+        let Ok(rows) = rows else { return Default::default() };
+        rows.filter_map(|r| r.ok())
+            .filter_map(|(id, j)| {
+                let a: crate::analysis::Analysis = serde_json::from_str(&j).ok()?;
+                Some((id, crate::mix::sort_bpm(&a)))
+            })
+            .collect()
+    }
+
     pub fn track_is_video(&self, id: i64) -> bool {
         self.c()
             .query_row("SELECT is_video FROM tracks WHERE id = ?1", [id], |r| r.get::<_, bool>(0))

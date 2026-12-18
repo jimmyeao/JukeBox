@@ -3,9 +3,16 @@
 //! The planner reads both songs' beat grids (analysis.rs) and picks where the
 //! outgoing song starts to mix out (a downbeat, ideally where its outro
 //! starts), where the incoming song comes in (its first downbeat) and how fast
-//! it must play for the beats to line up (like a vinyl pitch fader; it glides
-//! back to normal speed after the mix). Without a usable beat grid on both
-//! sides, it plans a short filter fade instead.
+//! it must play for the beats to line up. Tempos come from a straight line
+//! fitted through each grid (a beat tracker's individual beats jitter by
+//! 5-20 ms; dance music's tempo doesn't), and the phase is then fine-tuned by
+//! lining up the two songs' kick drums ([`align_kicks`]), so a grid that
+//! locked onto the off-beat can't put the kicks half a beat apart. Songs
+//! further apart in tempo than the user's limit get a short fade instead.
+//!
+//! The incoming song plays at one fixed speed through the overlap, through a
+//! time-stretcher, so its key doesn't change; afterwards it glides back to
+//! its own tempo.
 //!
 //! The engine decodes both songs during the overlap and hands frame pairs to
 //! [`Mixer`], which applies the gain curves, the bass swap and (in the Filter
@@ -15,6 +22,7 @@
 //! hand-over at the end of the mix is seamless.
 
 use crate::analysis::Analysis;
+use crate::stretch::Stretch;
 use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 use serde::{Deserialize, Serialize};
 
@@ -55,72 +63,18 @@ pub struct MixPlan {
     pub style: MixStyle,
     /// One beat, in seconds of output: how long the bass swap takes.
     pub beat: f64,
-    /// Beat grids to stay locked to during the overlap (beat-matched mixes).
-    pub lock: Option<BeatLock>,
-}
-
-/// Keeps the incoming song on the outgoing song's beat: the engine compares
-/// where each song is in its own beat grid and nudges the incoming speed, as
-/// a DJ rides the pitch fader. Without it, a tempo estimate that's off by a
-/// fraction of a percent drifts audibly over eight bars.
-#[derive(Clone, Debug)]
-pub struct BeatLock {
-    pub out_beats: Vec<f64>,
-    pub in_beats: Vec<f64>,
-    /// Where the two grids line up: the mix-out and mix-in downbeats.
-    pub out_anchor: f64,
-    pub in_anchor: f64,
-    /// Outgoing beats per incoming beat (2 when the incoming song is counted in half time).
-    pub in_scale: f64,
-    /// One outgoing beat, in seconds.
-    pub period: f64,
-}
-
-impl BeatLock {
-    /// How far the incoming song is behind the beat, in seconds (negative: ahead).
-    pub fn error(&self, out_pos: f64, in_pos: f64) -> f64 {
-        let o = phase(&self.out_beats, out_pos) - phase(&self.out_beats, self.out_anchor);
-        let i = phase(&self.in_beats, in_pos) - phase(&self.in_beats, self.in_anchor);
-        (o - i * self.in_scale) * self.period
-    }
-}
-
-/// Position as a fractional beat number in a grid (extrapolated past its ends).
-fn phase(beats: &[f64], t: f64) -> f64 {
-    let n = beats.len();
-    if n < 2 {
-        return 0.0;
-    }
-    let k = beats.partition_point(|&b| b <= t).clamp(1, n - 1);
-    let (a, b) = (beats[k - 1], beats[k]);
-    (k - 1) as f64 + (t - a) / (b - a).max(1e-6)
-}
-
-/// The beat period around [from, to], by a straight-line fit through the beats
-/// there (steadier than the song-wide tempo estimate).
-fn local_period(beats: &[f32], from: f64, to: f64) -> Option<f64> {
-    let xs: Vec<f64> = beats.iter().map(|&b| b as f64).filter(|&b| b >= from && b <= to).collect();
-    if xs.len() < 8 {
-        return None;
-    }
-    let n = xs.len() as f64;
-    let mi = (n - 1.0) / 2.0;
-    let mt = xs.iter().sum::<f64>() / n;
-    let (mut num, mut den) = (0.0, 0.0);
-    for (i, t) in xs.iter().enumerate() {
-        let di = i as f64 - mi;
-        num += di * (t - mt);
-        den += di * di;
-    }
-    Some(num / den).filter(|p| *p > 0.2 && *p < 2.0)
+    /// The beats are matched (else it's a plain fade).
+    pub matched: bool,
 }
 
 // ---------- planning ----------
 
 /// Below this, analysis.rs says the beat grid is a guess.
 const MIN_CONFIDENCE: f32 = 1.5;
-/// Furthest we'll pitch a song to match tempos.
-const MAX_SPEED_CHANGE: f64 = 0.08;
+/// Never stretch a song further than this, whatever the BPM limit.
+const MAX_SPEED_CHANGE: f64 = 0.1;
+/// The default limit on how far apart two songs' tempos may be to beat-match.
+pub const DEFAULT_MAX_BPM: f64 = 6.0;
 
 fn first_downbeat(a: &Analysis) -> Option<f64> {
     a.downbeats.first().map(|&d| d as f64).filter(|&d| d < 30.0)
@@ -137,34 +91,91 @@ fn music_end(a: Option<&Analysis>, dur: f64) -> f64 {
     }
 }
 
-/// (speed, outgoing beats per incoming beat) that line the beats up, if the
-/// tempos are close enough, counting double and half time.
-fn tempo_match(out: &Analysis, inn: &Analysis) -> Option<(f64, f64)> {
-    if out.confidence < MIN_CONFIDENCE || inn.confidence < MIN_CONFIDENCE || out.bpm <= 0.0 || inn.bpm <= 0.0 {
-        return None;
-    }
-    let r = out.bpm as f64 / inn.bpm as f64;
-    [(r, 1.0), (r * 2.0, 0.5), (r / 2.0, 2.0)]
+fn usable(a: &Analysis) -> bool {
+    a.confidence >= MIN_CONFIDENCE && a.bpm > 0.0
+}
+
+/// How the incoming song's beat relates to the outgoing one's: outgoing beats
+/// per incoming beat (1, or 2 / 0.5 for half and double time), and the BPM gap
+/// at that reading.
+fn tempo_relation(out_bpm: f64, in_bpm: f64) -> (f64, f64) {
+    [1.0, 2.0, 0.5]
         .into_iter()
-        .min_by(|a, b| (a.0 - 1.0).abs().total_cmp(&(b.0 - 1.0).abs()))
-        .filter(|(s, _)| (s - 1.0).abs() <= MAX_SPEED_CHANGE)
+        .map(|k| (k, (out_bpm - in_bpm * k).abs()))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap()
 }
 
-/// How far apart two songs' tempos are (0 = the same), counting double and
-/// half time; None when either beat is unclear. For Auto-DJ's picks.
-pub fn tempo_gap(a: &Analysis, b: &Analysis) -> Option<f64> {
-    if a.confidence < MIN_CONFIDENCE || b.confidence < MIN_CONFIDENCE || a.bpm <= 0.0 || b.bpm <= 0.0 {
+/// How many BPM apart two songs are (counting double and half time), or None
+/// when either beat is unclear. For Auto-DJ and BPM-ordered shuffles.
+pub fn bpm_gap(a: &Analysis, b: &Analysis) -> Option<f64> {
+    (usable(a) && usable(b)).then(|| tempo_relation(a.bpm as f64, b.bpm as f64).1)
+}
+
+/// A tempo for sorting by: BPM folded into one octave (85-170), so a 70 BPM
+/// half-time track sits beside the 140s it mixes with.
+pub fn sort_bpm(a: &Analysis) -> Option<f64> {
+    if !usable(a) {
         return None;
     }
-    let r = a.bpm as f64 / b.bpm as f64;
-    [r, r * 2.0, r / 2.0].into_iter().map(|s| (s - 1.0).abs()).min_by(f64::total_cmp)
+    let mut b = a.bpm as f64;
+    while b < 85.0 {
+        b *= 2.0;
+    }
+    while b >= 170.0 {
+        b /= 2.0;
+    }
+    Some(b)
 }
 
-/// Plan the transition from `from` into `to`. None: too short to mix, play gaplessly.
+/// The beat period through [from, to], from a straight line fitted to the beats
+/// there. Copes with a tracker that skipped or doubled a beat, and ignores beats
+/// that are far off the line.
+pub fn fit_period(beats: &[f32], from: f64, to: f64) -> Option<f64> {
+    let ts: Vec<f64> = beats.iter().map(|&b| b as f64).filter(|&b| b >= from && b <= to).collect();
+    if ts.len() < 8 {
+        return None;
+    }
+    let mut d: Vec<f64> = ts.windows(2).map(|w| w[1] - w[0]).collect();
+    d.sort_by(f64::total_cmp);
+    let p0 = d[d.len() / 2];
+    if p0 <= 0.0 {
+        return None;
+    }
+    // Number each beat on the grid (a gap of two periods is a skipped beat).
+    let mut k = vec![0.0f64];
+    for w in ts.windows(2) {
+        let step = ((w[1] - w[0]) / p0).round().max(1.0);
+        k.push(k.last().unwrap() + step);
+    }
+    let fit = |keep: &dyn Fn(usize) -> bool| -> Option<(f64, f64)> {
+        let idx: Vec<usize> = (0..ts.len()).filter(|&i| keep(i)).collect();
+        if idx.len() < 8 {
+            return None;
+        }
+        let n = idx.len() as f64;
+        let mk = idx.iter().map(|&i| k[i]).sum::<f64>() / n;
+        let mt = idx.iter().map(|&i| ts[i]).sum::<f64>() / n;
+        let (mut num, mut den) = (0.0, 0.0);
+        for &i in &idx {
+            num += (k[i] - mk) * (ts[i] - mt);
+            den += (k[i] - mk) * (k[i] - mk);
+        }
+        let p = num / den.max(1e-9);
+        Some((p, mt - p * mk))
+    };
+    let (p, c) = fit(&|_| true)?;
+    let (p, _) = fit(&|i| (ts[i] - (c + p * k[i])).abs() < 0.2 * p0).unwrap_or((p, c));
+    Some(p).filter(|p| *p > 0.2 && *p < 2.0)
+}
+
+/// Plan the transition from `from` into `to`; songs more than `max_bpm` apart
+/// fade rather than beat-match. None: too short to mix, play gaplessly.
 pub fn plan(
     (from, out, dur_out): (i64, Option<&Analysis>, f64),
     (to, inn, dur_in): (i64, Option<&Analysis>, f64),
     style: MixStyle,
+    max_bpm: f64,
 ) -> Option<MixPlan> {
     if dur_out < 30.0 || dur_in < 30.0 {
         return None;
@@ -172,11 +183,14 @@ pub fn plan(
     let end = music_end(out, dur_out);
     let in_at = inn.and_then(first_downbeat).unwrap_or(0.0);
 
-    if let (Some(o), Some(i)) = (out, inn) {
-        if let Some((rough, in_scale)) = tempo_match(o, i) {
+    if let (Some(o), Some(i)) = (out.filter(|a| usable(a)), inn.filter(|a| usable(a))) {
+        let (in_scale, gap) = tempo_relation(o.bpm as f64, i.bpm as f64);
+        if gap <= max_bpm {
             let beat = 60.0 / o.bpm as f64;
             let mut bars = 8.0;
-            while bars > 2.0 && (bars * 4.0 * beat > 32.0 || bars * 4.0 * beat > dur_out * 0.3 || bars * 4.0 * beat > dur_in * 0.4) {
+            while bars > 2.0
+                && (bars * 4.0 * beat > 32.0 || bars * 4.0 * beat > dur_out * 0.3 || bars * 4.0 * beat > dur_in * 0.4)
+            {
                 bars /= 2.0;
             }
             let len = bars * 4.0 * beat;
@@ -185,27 +199,35 @@ pub fn plan(
             let section = o.sections.iter().rev().map(|s| s.start as f64).find(|&d| fits(d));
             let bar = o.downbeats.iter().rev().map(|&d| d as f64).find(|&d| fits(d));
             if let Some(out_at) = section.or(bar) {
-                // Refine the speed from the beats right where the songs overlap.
-                let p_out = local_period(&o.beats, out_at - beat, out_at + len + beat).unwrap_or(beat);
-                let in_len = len * rough / in_scale.max(1.0);
-                let p_in = local_period(&i.beats, in_at - 1.0, in_at + in_len + 2.0);
-                let speed = p_in
-                    .map(|p| p * in_scale / p_out)
-                    .filter(|s| (s - 1.0).abs() <= MAX_SPEED_CHANGE + 0.01)
-                    .unwrap_or(rough);
-                let lock = BeatLock {
-                    out_beats: o.beats.iter().map(|&b| b as f64).collect(),
-                    in_beats: i.beats.iter().map(|&b| b as f64).collect(),
-                    out_anchor: out_at,
-                    in_anchor: in_at,
-                    in_scale,
-                    period: p_out,
+                // Each song's tempo through the overlap and 16 beats either side:
+                // enough beats to average out the tracker's jitter, local enough
+                // to catch a live drummer's tempo at that point.
+                let ib = 60.0 / i.bpm as f64;
+                let in_len = len * o.bpm as f64 / (i.bpm as f64 * in_scale);
+                let p_out = fit_period(&o.beats, out_at - 16.0 * beat, out_at + len + 16.0 * beat).unwrap_or(beat);
+                let p_in = fit_period(&i.beats, in_at - 16.0 * ib, in_at + in_len + 16.0 * ib).unwrap_or(ib);
+                let speed = p_in / (in_scale * p_out);
+                // A live drummer drifting through the overlap can't be matched at
+                // one speed: if the two halves disagree, fade instead.
+                let half = len / 2.0;
+                let in_half = in_len / 2.0;
+                let halves = (
+                    fit_period(&o.beats, out_at - 16.0 * beat, out_at + half),
+                    fit_period(&o.beats, out_at + half, out_at + len + 16.0 * beat),
+                    fit_period(&i.beats, in_at - 16.0 * ib, in_at + in_half),
+                    fit_period(&i.beats, in_at + in_half, in_at + in_len + 16.0 * ib),
+                );
+                let steady = match halves {
+                    (Some(o1), Some(o2), Some(i1), Some(i2)) => (i1 / o1 - i2 / o2).abs() / in_scale <= 0.004,
+                    _ => true,
                 };
-                return Some(MixPlan { from, to, out_at, len, in_at, speed, style, beat, lock: Some(lock) });
+                if steady && (speed - 1.0).abs() <= MAX_SPEED_CHANGE {
+                    return Some(MixPlan { from, to, out_at, len, in_at, speed, style, beat, matched: true });
+                }
             }
         }
     }
-    // No shared beat: a short filter fade off the end of the music.
+    // No shared beat: a short fade off the end of the music.
     let len = 8.0f64.min(dur_out * 0.2);
     Some(MixPlan {
         from,
@@ -216,93 +238,232 @@ pub fn plan(
         speed: 1.0,
         style,
         beat: 0.5,
-        lock: None,
+        matched: false,
     })
+}
+
+// ---------- lining up the kicks ----------
+
+/// Frames per second of the kick-drum curve.
+pub const KICK_RATE: f64 = 200.0;
+
+/// How hard the kick drum hits, moment to moment: the rise in energy below
+/// about 120 Hz, at [`KICK_RATE`] frames a second.
+pub fn kick_curve(mono: &[f32], rate: u32) -> Vec<f32> {
+    let mut lp = [Biquad::default(); 2];
+    for b in &mut lp {
+        b.set(rate as f32, 120.0, std::f32::consts::FRAC_1_SQRT_2, false);
+    }
+    let hop = (rate as f64 / KICK_RATE).round().max(1.0) as usize;
+    let mut raw = Vec::with_capacity(mono.len() / hop + 1);
+    for c in mono.chunks(hop) {
+        let mut e = 0.0f32;
+        for &x in c {
+            let m = lp[0].run(x);
+            let y = lp[1].run(m);
+            e += y * y;
+        }
+        raw.push(e / c.len() as f32);
+    }
+    // Over 20 ms (a whole cycle of a bass note), so the curve follows notes and
+    // kicks rather than the ripple within each cycle.
+    let span = 4;
+    let energy: Vec<f32> = (0..raw.len())
+        .map(|i| raw[i.saturating_sub(span - 1)..=i].iter().sum::<f32>() / span as f32)
+        .collect();
+    let mean = energy.iter().sum::<f32>() / energy.len().max(1) as f32;
+    let floor = mean * 0.01 + 1e-9;
+    let mut out = vec![0.0; energy.len()];
+    for i in 1..energy.len() {
+        out[i] = ((energy[i] + floor).ln() - (energy[i - 1] + floor).ln()).max(0.0);
+    }
+    out
+}
+
+/// How far to move the incoming song (seconds; positive: start it later in
+/// the song) so its kicks land on the outgoing song's. `out` covers the overlap
+/// from its start; `inn` starts `pre` seconds before the incoming entry point.
+/// Looks up to `reach` seconds either way; None when neither song has a clear
+/// enough kick to tell.
+pub fn align_kicks(out: &[f32], inn: &[f32], pre: f64, speed: f64, reach: f64) -> Option<f64> {
+    let at = |t: f64| -> f32 {
+        let x = t * KICK_RATE;
+        let i = x.floor();
+        if i < 0.0 || i as usize + 1 >= inn.len() {
+            return 0.0;
+        }
+        let f = (x - i) as f32;
+        inn[i as usize] * (1.0 - f) + inn[i as usize + 1] * f
+    };
+    let steps = (reach * KICK_RATE).round() as i64;
+    let scores: Vec<(f64, f32)> = (-steps..=steps)
+        .map(|s| {
+            let shift = s as f64 / KICK_RATE;
+            let sum: f32 = out
+                .iter()
+                .enumerate()
+                .map(|(k, &o)| o * at(pre + shift + k as f64 / KICK_RATE * speed))
+                .sum();
+            (shift, sum)
+        })
+        .collect();
+    let peak = scores.iter().map(|s| s.1).fold(f32::MIN, f32::max);
+    // Kicks repeat every beat, so several shifts line them up: take the smallest
+    // move among peaks within 20% of the best.
+    let best = (0..scores.len())
+        .filter(|&i| {
+            let v = scores[i].1;
+            v >= peak * 0.8
+                && (i == 0 || scores[i - 1].1 <= v)
+                && (i + 1 == scores.len() || scores[i + 1].1 <= v)
+        })
+        .map(|i| scores[i].0)
+        .min_by(|a, b| a.abs().total_cmp(&b.abs()))?;
+    let mut sorted: Vec<f32> = scores.iter().map(|s| s.1).collect();
+    sorted.sort_by(f32::total_cmp);
+    let median = sorted[sorted.len() / 2];
+    (peak > 0.0 && peak > median * 1.4).then_some(best)
+}
+
+/// Fine-tune a beat-matched plan's entry point so the kick drums land together.
+/// Returns the move made, if the kicks were clear enough to tell.
+pub fn refine(plan: &mut MixPlan, out_path: &std::path::Path, in_path: &std::path::Path) -> Option<f64> {
+    use crate::engine::decode_clip;
+    let in_beat = plan.beat * plan.speed;
+    let secs = plan.len.min(16.0);
+    let pre = in_beat;
+    let a = decode_clip(out_path, plan.out_at, secs);
+    let b = decode_clip(in_path, plan.in_at - pre, secs * plan.speed + 2.0 * pre);
+    let (Some((ra, ca)), Some((rb, cb))) = (a, b) else { return None };
+    let shift = align_kicks(&kick_curve(&ca, ra), &kick_curve(&cb, rb), pre, plan.speed, in_beat * 0.55);
+    match shift {
+        Some(shift) => {
+            log::info!("mix {}->{}: x{:.4}, kicks moved {:+.0} ms", plan.from, plan.to, plan.speed, shift * 1000.0);
+            plan.in_at = (plan.in_at + shift).max(0.0);
+        }
+        None => log::info!("mix {}->{}: x{:.4}, no clear kick; using the beat grid", plan.from, plan.to, plan.speed),
+    }
+    shift
 }
 
 // ---------- a variable-speed deck ----------
 
-const LANE_CHUNK: usize = 512;
+const RS_CHUNK: usize = 1024;
+const ST_CHUNK: usize = 512;
 
-/// A resampler whose speed can change while it plays (sinc interpolation, so
-/// quality matches normal playback).
+/// Plays a song at a chosen speed without changing its key: resample to the
+/// output rate, then time-stretch.
 pub struct Lane {
-    rs: SincFixedIn<f32>,
+    /// Source rate to output rate (None when they match).
+    rs: Option<SincFixedIn<f32>>,
+    rs_in: [Vec<f32>; 2],
+    st: Stretch,
+    st_in: [Vec<f32>; 2],
+    /// Fraction of an output frame owed from the last block.
+    carry: f64,
     pub src_rate: u32,
     out_rate: u32,
-    inp: [Vec<f32>; 2],
     speed: f64,
     target: f64,
-    /// Speed change per input frame while gliding.
+    /// Speed change per output-rate input frame while gliding.
     step: f64,
 }
 
 impl Lane {
     pub fn new(src_rate: u32, out_rate: u32, speed: f64) -> Option<Self> {
-        let params = SincInterpolationParameters {
-            sinc_len: 128,
-            f_cutoff: 0.95,
-            oversampling_factor: 128,
-            interpolation: SincInterpolationType::Cubic,
-            window: WindowFunction::BlackmanHarris2,
+        let rs = if src_rate == out_rate {
+            None
+        } else {
+            let params = SincInterpolationParameters {
+                sinc_len: 128,
+                f_cutoff: 0.95,
+                oversampling_factor: 128,
+                interpolation: SincInterpolationType::Cubic,
+                window: WindowFunction::BlackmanHarris2,
+            };
+            Some(SincFixedIn::<f32>::new(out_rate as f64 / src_rate as f64, 1.0, params, RS_CHUNK, 2).ok()?)
         };
-        let mut rs =
-            SincFixedIn::<f32>::new(out_rate as f64 / src_rate as f64, 1.25, params, LANE_CHUNK, 2).ok()?;
-        rs.set_resample_ratio_relative(1.0 / speed, false).ok()?;
         Some(Self {
             rs,
+            rs_in: [Vec::new(), Vec::new()],
+            st: Stretch::new(out_rate),
+            st_in: [Vec::new(), Vec::new()],
+            carry: 0.0,
             src_rate,
             out_rate,
-            inp: [Vec::new(), Vec::new()],
             speed,
             target: speed,
             step: 0.0,
         })
     }
 
-    /// Output frames the resampler holds back at the start.
+    /// Output frames that come out before the song's first frame does.
     pub fn delay(&self) -> usize {
-        self.rs.output_delay()
+        let (i, o) = self.st.latency();
+        let rs = self.rs.as_ref().map_or(0, |r| r.output_delay());
+        ((rs + i) as f64 / self.speed) as usize + o
     }
 
     pub fn push(&mut self, l: &[f32], r: &[f32], out: &mut [Vec<f32>; 2]) {
-        self.inp[0].extend_from_slice(l);
-        self.inp[1].extend_from_slice(r);
-        while self.inp[0].len() >= LANE_CHUNK {
-            let a: Vec<f32> = self.inp[0].drain(..LANE_CHUNK).collect();
-            let b: Vec<f32> = self.inp[1].drain(..LANE_CHUNK).collect();
-            if let Ok(o) = self.rs.process(&[a, b], None) {
-                out[0].extend_from_slice(&o[0]);
-                out[1].extend_from_slice(&o[1]);
+        match self.rs.as_mut() {
+            None => {
+                self.st_in[0].extend_from_slice(l);
+                self.st_in[1].extend_from_slice(r);
             }
-            self.glide(LANE_CHUNK);
+            Some(rs) => {
+                self.rs_in[0].extend_from_slice(l);
+                self.rs_in[1].extend_from_slice(r);
+                while self.rs_in[0].len() >= RS_CHUNK {
+                    let a: Vec<f32> = self.rs_in[0].drain(..RS_CHUNK).collect();
+                    let b: Vec<f32> = self.rs_in[1].drain(..RS_CHUNK).collect();
+                    if let Ok(o) = rs.process(&[a, b], None) {
+                        self.st_in[0].extend_from_slice(&o[0]);
+                        self.st_in[1].extend_from_slice(&o[1]);
+                    }
+                }
+            }
+        }
+        self.stretch(out, false);
+    }
+
+    fn stretch(&mut self, out: &mut [Vec<f32>; 2], all: bool) {
+        while self.st_in[0].len() >= ST_CHUNK || (all && !self.st_in[0].is_empty()) {
+            let n = self.st_in[0].len().min(ST_CHUNK);
+            let want = n as f64 / self.speed + self.carry;
+            let m = want.floor() as usize;
+            self.carry = want - m as f64;
+            let a: Vec<f32> = self.st_in[0].drain(..n).collect();
+            let b: Vec<f32> = self.st_in[1].drain(..n).collect();
+            self.st.process(&a, &b, m, out);
+            self.glide(n);
         }
     }
 
     /// Flush what's held (the song has ended).
     pub fn drain(&mut self, out: &mut [Vec<f32>; 2]) {
-        let a = std::mem::take(&mut self.inp[0]);
-        let b = std::mem::take(&mut self.inp[1]);
-        if let Ok(o) = self.rs.process_partial(Some(&[a, b]), None) {
-            out[0].extend_from_slice(&o[0]);
-            out[1].extend_from_slice(&o[1]);
+        if let Some(rs) = self.rs.as_mut() {
+            let a = std::mem::take(&mut self.rs_in[0]);
+            let b = std::mem::take(&mut self.rs_in[1]);
+            if let Ok(o) = rs.process_partial(Some(&[a, b]), None) {
+                self.st_in[0].extend_from_slice(&o[0]);
+                self.st_in[1].extend_from_slice(&o[1]);
+            }
         }
+        // Push the stretcher's input latency through with silence, then its tail.
+        let pad = self.st.latency().0;
+        self.st_in[0].extend(std::iter::repeat_n(0.0, pad));
+        self.st_in[1].extend(std::iter::repeat_n(0.0, pad));
+        self.stretch(out, true);
+        self.st.flush(out);
     }
 
     pub fn glide_to(&mut self, target: f64, secs: f64) {
         self.target = target;
-        self.step = (target - self.speed) / (secs * self.src_rate as f64).max(1.0);
+        self.step = (target - self.speed) / (secs * self.out_rate as f64).max(1.0);
     }
 
     pub fn speed_now(&self) -> f64 {
         self.speed
-    }
-
-    /// Change speed now (smoothly, within one chunk): for riding the beat.
-    pub fn set_speed(&mut self, speed: f64) {
-        self.speed = speed;
-        self.target = speed;
-        let _ = self.rs.set_resample_ratio_relative(1.0 / speed, true);
     }
 
     pub fn gliding(&self) -> bool {
@@ -319,12 +480,16 @@ impl Lane {
         } else {
             next
         };
-        let _ = self.rs.set_resample_ratio_relative(1.0 / self.speed, true);
     }
 
     /// Seconds of the song taken in but not yet heard.
     pub fn lag(&self) -> f64 {
-        self.inp[0].len() as f64 / self.src_rate as f64 + self.delay() as f64 * self.speed / self.out_rate as f64
+        let (i, o) = self.st.latency();
+        let rs = self.rs.as_ref().map_or(0, |r| r.output_delay());
+        let out_rate = self.out_rate as f64;
+        self.rs_in[0].len() as f64 / self.src_rate as f64
+            + (rs + self.st_in[0].len() + i) as f64 / out_rate
+            + o as f64 * self.speed / out_rate
     }
 }
 
@@ -422,9 +587,6 @@ impl Mixer {
         }
     }
 
-    pub fn done(&self) -> u64 {
-        self.done
-    }
     pub fn finished(&self) -> bool {
         self.done >= self.total
     }
@@ -487,9 +649,9 @@ mod tests {
     #[test]
     fn beat_matched_mix_lands_on_bars() {
         let (a, b) = (grid(124.0, 240.0, 3.0), grid(120.0, 200.0, 3.0));
-        let p = plan((1, Some(&a), 240.0), (2, Some(&b), 200.0), MixStyle::Blend).unwrap();
+        let p = plan((1, Some(&a), 240.0), (2, Some(&b), 200.0), MixStyle::Blend, 6.0).unwrap();
+        assert!(p.matched);
         assert!((p.speed - 124.0 / 120.0).abs() < 1e-4, "incoming sped up to match: {}", p.speed);
-        assert!(p.lock.is_some());
         let beat = 60.0 / 124.0;
         assert!((p.len - 32.0 * beat).abs() < 1e-6, "8 bars");
         assert!(a.downbeats.iter().any(|&d| (d as f64 - p.out_at).abs() < 1e-6), "starts on a bar");
@@ -498,24 +660,52 @@ mod tests {
     }
 
     #[test]
-    fn double_time_counts_and_far_tempos_fade() {
-        let (a, b) = (grid(128.0, 240.0, 3.0), grid(65.0, 240.0, 3.0));
-        let p = plan((1, Some(&a), 240.0), (2, Some(&b), 240.0), MixStyle::Blend).unwrap();
-        assert!((p.speed - 128.0 / 130.0).abs() < 1e-3, "{}", p.speed);
-        let c = grid(90.0, 240.0, 3.0);
-        let p = plan((1, Some(&a), 240.0), (2, Some(&c), 240.0), MixStyle::Filter).unwrap();
-        assert_eq!((p.speed, p.len), (1.0, 8.0), "no match: a short filter fade");
-        assert!(plan((1, None, 20.0), (2, None, 200.0), MixStyle::Blend).is_none(), "too short to mix");
+    fn bpm_limit_and_half_time() {
+        let a = grid(128.0, 240.0, 3.0);
+        // 65 BPM counts as 130: two outgoing beats to each incoming one.
+        let p = plan((1, Some(&a), 240.0), (2, Some(&grid(65.0, 240.0, 3.0)), 240.0), MixStyle::Blend, 6.0).unwrap();
+        assert!(p.matched);
+        assert!((p.speed - 128.0 / 130.0).abs() < 1e-3, "slowed from 130 to 128: {}", p.speed);
+        // 8 BPM apart: over a 6 BPM limit (a plain fade), within a 10 BPM one.
+        let c = grid(120.0, 240.0, 3.0);
+        let p = plan((1, Some(&a), 240.0), (2, Some(&c), 240.0), MixStyle::Filter, 6.0).unwrap();
+        assert!(!p.matched);
+        assert_eq!((p.speed, p.len), (1.0, 8.0));
+        assert!(plan((1, Some(&a), 240.0), (2, Some(&c), 240.0), MixStyle::Filter, 10.0).unwrap().matched);
+        assert!(plan((1, None, 20.0), (2, None, 200.0), MixStyle::Blend, 6.0).is_none(), "too short to mix");
     }
 
     #[test]
-    fn beat_lock_measures_drift() {
-        let (a, b) = (grid(120.0, 240.0, 3.0), grid(120.0, 240.0, 3.0));
-        let p = plan((1, Some(&a), 240.0), (2, Some(&b), 240.0), MixStyle::Blend).unwrap();
-        let l = p.lock.unwrap();
-        // In step: no error. Incoming 50 ms late: +50 ms.
-        assert!(l.error(p.out_at + 3.0, p.in_at + 3.0).abs() < 1e-6);
-        assert!((l.error(p.out_at + 3.0, p.in_at + 2.95) - 0.05).abs() < 1e-6);
+    fn period_fit_ignores_jitter_and_skips() {
+        // 128 BPM with +-15 ms jitter and two missed beats.
+        let p = 60.0 / 128.0;
+        let beats: Vec<f32> = (0..200)
+            .filter(|&i| i != 50 && i != 120)
+            .map(|i| (1.0 + i as f64 * p + 0.015 * ((i * 7919) % 13) as f64 / 6.0 - 0.015) as f32)
+            .collect();
+        let got = fit_period(&beats, 0.0, 200.0).unwrap();
+        assert!((got - p).abs() < 2e-4, "{got} vs {p}");
+    }
+
+    #[test]
+    fn kicks_line_up() {
+        // A kick every 0.5 s; the incoming one's grid is off by 0.23 s.
+        let rate = 22050u32;
+        let kicks = |offset: f64, secs: f64| -> Vec<f32> {
+            let n = (secs * rate as f64) as usize;
+            (0..n)
+                .map(|i| {
+                    let t = i as f64 / rate as f64 - offset;
+                    let ph = t.rem_euclid(0.5);
+                    ((ph * 60.0 * std::f64::consts::TAU).sin() * (-ph * 30.0).exp()) as f32
+                })
+                .collect()
+        };
+        let out = kick_curve(&kicks(0.0, 8.0), rate);
+        let inn = kick_curve(&kicks(0.23, 10.0), rate);
+        // `inn` starts 1 s before the entry point; kicks at 1.23, 1.73, ... in its time.
+        let shift = align_kicks(&out, &inn, 1.0, 1.0, 0.3).unwrap();
+        assert!((shift - 0.23).abs() < 0.011, "{shift}");
     }
 
     #[test]
@@ -534,13 +724,76 @@ mod tests {
         assert!(last.0.abs() <= 1.0);
     }
 
+    /// Real songs: JB_MIX="out|in" (more pairs separated by ;). Plans the mix,
+    /// renders the incoming song through the lane as the engine would, and checks
+    /// the kicks stay together from the start of the overlap to its end.
     #[test]
-    fn lane_plays_faster_when_sped_up() {
-        let mut lane = Lane::new(44100, 48000, 1.05).unwrap();
-        let mut out = [Vec::new(), Vec::new()];
-        let x = vec![0.1f32; 44100];
-        lane.push(&x, &x, &mut out);
-        let expect = 44100.0 * 48000.0 / 44100.0 / 1.05;
-        assert!((out[0].len() as f64 - expect).abs() < 1200.0, "{} vs {expect}", out[0].len());
+    #[ignore = "set JB_MIX to out|in[;out|in...]"]
+    fn real_mix_stays_on_the_beat() {
+        use crate::engine::decode_clip;
+        use std::path::Path;
+        let pairs = std::env::var("JB_MIX").expect("JB_MIX");
+        for pair in pairs.split(';') {
+            let (pa, pb) = pair.split_once('|').unwrap();
+            let (pa, pb) = (Path::new(pa), Path::new(pb));
+            let (a, b) = (crate::analysis::analyse_file(pa).unwrap(), crate::analysis::analyse_file(pb).unwrap());
+            let dur = |a: &Analysis| a.beats.last().copied().unwrap_or(0.0) as f64 + 2.0;
+            let Some(mut plan) = plan((1, Some(&a), dur(&a)), (2, Some(&b), dur(&b)), MixStyle::Blend, 6.0) else {
+                continue;
+            };
+            let grid_in = plan.in_at;
+            let moved = refine(&mut plan, pa, pb).map(|s| (s * 1000.0).round());
+            println!(
+                "{} BPM -> {} BPM: speed {:.4}, out at {:.2}s, in at {:.3}s (grid {:.3}s, kick move {moved:?} ms), {:.1}s overlap, matched {}",
+                a.bpm, b.bpm, plan.speed, plan.out_at, plan.in_at, grid_in, plan.len, plan.matched
+            );
+            if !plan.matched {
+                continue;
+            }
+            let (ra, ca) = decode_clip(pa, plan.out_at, plan.len).unwrap();
+            let (rb, cb) = decode_clip(pb, plan.in_at, plan.len * plan.speed + 1.0).unwrap();
+            let mut lane = Lane::new(rb, ra, plan.speed).unwrap();
+            let mut o = [Vec::new(), Vec::new()];
+            for c in cb.chunks(4096) {
+                lane.push(c, c, &mut o);
+            }
+            let inn: Vec<f32> = o[0][lane.delay().min(o[0].len())..].to_vec();
+            let (ka, kb) = (kick_curve(&ca, ra), kick_curve(&inn, ra));
+            let w = (4.0 * KICK_RATE) as usize;
+            let mut shifts = Vec::new();
+            for start in [0, ka.len() / 2 - w / 2, ka.len().saturating_sub(w + 10)] {
+                let seg = &ka[start..start + w];
+                let pre = 0.3;
+                let from = (start as f64 / KICK_RATE - pre) * KICK_RATE;
+                let mut padded = vec![0.0; (-from).max(0.0) as usize];
+                padded.extend_from_slice(&kb[from.max(0.0) as usize..((from + w as f64 + 2.0 * pre * KICK_RATE) as usize).min(kb.len())]);
+                shifts.push(align_kicks(seg, &padded, pre, 1.0, plan.beat * 0.55).map(|s| (s * 1000.0).round()));
+            }
+            println!("   kick offset (ms) at start / middle / end of the overlap: {shifts:?}");
+            // Drift grows steadily; one odd window is a fill or a break.
+            let off = shifts.iter().flatten().filter(|s| s.abs() > 15.0).count();
+            assert!(off <= 1, "kicks apart: {shifts:?}");
+        }
+    }
+
+    #[test]
+    fn lane_keeps_time_and_reports_its_delay() {
+        for (src, speed) in [(44100u32, 1.05f64), (48000, 0.95)] {
+            let mut lane = Lane::new(src, 48000, speed).unwrap();
+            // A click at 1 s into 3 s of silence.
+            let mut x = vec![0.0f32; src as usize * 3];
+            x[src as usize] = 1.0;
+            let mut out = [Vec::new(), Vec::new()];
+            for c in x.chunks(1000) {
+                lane.push(c, c, &mut out);
+            }
+            let expect = 3.0 * 48000.0 / speed;
+            let got = out[0].len() as f64;
+            assert!((got - expect).abs() < 48000.0 * 0.2, "{got} vs {expect}");
+            // The click comes out 1/speed seconds after the delay.
+            let peak = out[0].iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+            let want = lane.delay() as f64 + 48000.0 / speed;
+            assert!((peak as f64 - want).abs() < 48.0 * 4.0, "click at {peak}, expected {want} (speed {speed})");
+        }
     }
 }

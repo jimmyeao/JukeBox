@@ -52,11 +52,15 @@ struct PState {
     /// DJ-style transitions between songs.
     mix_on: bool,
     mix_style: Option<MixStyle>,
-    /// The transition last planned (from, to, style), and whether a plan was set.
-    mix_key: Option<(i64, i64, MixStyle)>,
+    /// Songs further apart than this (BPM) fade instead of beat-matching.
+    mix_bpm: u32,
+    /// The transition last planned (from, to, style, BPM limit), and whether a plan was set.
+    mix_key: Option<(i64, i64, MixStyle, u32)>,
     mix_set: bool,
     /// Auto-DJ is choosing a tempo match in the background.
     picking: bool,
+    /// Bumped by each BPM-ordered shuffle; older background sorters stop.
+    shuffle_gen: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -75,6 +79,7 @@ pub struct PlayerState {
     pub audio_ok: bool,
     pub mix: bool,
     pub mix_style: MixStyle,
+    pub mix_bpm: u32,
 }
 
 pub struct Player {
@@ -93,6 +98,10 @@ impl Player {
         let auto_dj = db.setting("auto_dj").map(|v| v != "0").unwrap_or(true);
         let mix_on = db.setting("dj_mix").is_some_and(|v| v == "1");
         let mix_style = MixStyle::parse(&db.setting("dj_mix_style").unwrap_or_default());
+        let mix_bpm = db
+            .setting("dj_mix_bpm")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(crate::mix::DEFAULT_MAX_BPM as u32);
         let player = Arc::new_cyclic(|weak: &Weak<Player>| {
             let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
             let hooks = Hooks {
@@ -137,6 +146,7 @@ impl Player {
                     auto_dj,
                     mix_on,
                     mix_style: Some(mix_style),
+                    mix_bpm,
                     ..Default::default()
                 }),
                 db: db.clone(),
@@ -216,14 +226,14 @@ impl Player {
     /// For mixing: from a batch of same-genre songs, the one whose tempo is
     /// closest to `after` (songs already analysed first; a few more analysed
     /// if none of those fit). Falls back to the first of the batch.
-    fn pick_matching(&self, after: i64, genre: Option<String>, avoid: Vec<i64>) -> Option<i64> {
+    fn pick_matching(&self, after: i64, genre: Option<String>, avoid: Vec<i64>, max_bpm: f64) -> Option<i64> {
         let cands = self.db.random_tracks(genre.as_deref(), &avoid, 40).ok()?;
         let first = *cands.first()?;
         let Some(base) = self.analysis_of(after) else { return Some(first) };
-        let good = 0.04;
+        let good = 1.0; // BPM
         let mut best: Option<(f64, i64)> = None;
         let consider = |id: i64, a: &crate::analysis::Analysis, best: &mut Option<(f64, i64)>| {
-            if let Some(g) = crate::mix::tempo_gap(&base, a) {
+            if let Some(g) = crate::mix::bpm_gap(&base, a) {
                 if best.is_none_or(|(bg, _)| g < bg) {
                     *best = Some((g, id));
                 }
@@ -248,13 +258,13 @@ impl Player {
                 consider(id, &a, &mut best);
             }
         }
-        Some(best.filter(|(g, _)| *g <= 0.08).map(|(_, id)| id).unwrap_or(first))
+        Some(best.filter(|(g, _)| *g <= max_bpm).map(|(_, id)| id).unwrap_or(first))
     }
 
     /// Keep the engine's mix plan in step with what's playing and what's next.
     fn plan_mix(self: &Arc<Self>, status: &Status) {
         let Some(e) = &self.engine else { return };
-        let (from, to, style) = {
+        let key = {
             let mut st = self.lock();
             let clear = |st: &mut PState| {
                 if st.mix_key.take().is_some() {
@@ -274,9 +284,10 @@ impl Player {
                 if !st.picking {
                     st.picking = true;
                     let (genre, avoid) = self.pick_context(&st);
+                    let max_bpm = st.mix_bpm as f64;
                     let p = self.clone();
                     std::thread::spawn(move || {
-                        let id = p.pick_matching(from, genre, avoid);
+                        let id = p.pick_matching(from, genre, avoid, max_bpm);
                         let mut st = p.lock();
                         st.picking = false;
                         if let Some(id) = id.filter(|_| st.queue.is_empty()) {
@@ -290,20 +301,20 @@ impl Player {
                 return clear(&mut st);
             };
             let style = st.mix_style.unwrap_or(MixStyle::Blend);
-            let key = (from, to, style);
+            let key = (from, to, style, st.mix_bpm);
             // Re-plan when the pair changes, or a plan was used up (a mix that was cancelled).
             if st.mix_key == Some(key) && (!st.mix_set || e.has_mix()) {
                 return;
             }
             st.mix_key = Some(key);
             st.mix_set = false;
-            (from, to, style)
+            key
         };
         let p = self.clone();
         std::thread::spawn(move || {
-            let plan = p.make_plan(from, to, style);
+            let plan = p.make_plan(key.0, key.1, key.2, key.3 as f64);
             let mut st = p.lock();
-            if st.mix_key == Some((from, to, style)) {
+            if st.mix_key == Some(key) {
                 st.mix_set = plan.is_some();
                 if let Some(e) = &p.engine {
                     e.set_mix(plan);
@@ -313,17 +324,88 @@ impl Player {
     }
 
     /// Beat grids for both songs (cached, else analysed now), then the plan.
-    fn make_plan(&self, from: i64, to: i64, style: MixStyle) -> Option<crate::mix::MixPlan> {
-        let info = |id: i64| -> Option<(Option<crate::analysis::Analysis>, f64)> {
-            let (_, dur, _) = self.db.track_file(id).ok()??;
+    fn make_plan(&self, from: i64, to: i64, style: MixStyle, max_bpm: f64) -> Option<crate::mix::MixPlan> {
+        use crate::mix;
+        let info = |id: i64| -> Option<(Option<crate::analysis::Analysis>, f64, String)> {
+            let (path, dur, _) = self.db.track_file(id).ok()??;
             if self.db.track_is_video(id) {
                 return None; // music videos keep their hard cuts
             }
-            Some((self.analysis_of(id), dur))
+            Some((self.analysis_of(id), dur, path))
         };
-        let (a, da) = info(from)?;
-        let (b, db) = info(to)?;
-        crate::mix::plan((from, a.as_ref(), da), (to, b.as_ref(), db), style)
+        let (a, da, pa) = info(from)?;
+        let (b, db, pb) = info(to)?;
+        let mut plan = mix::plan((from, a.as_ref(), da), (to, b.as_ref(), db), style, max_bpm)?;
+        if plan.matched {
+            let _ = mix::refine(&mut plan, std::path::Path::new(&pa), std::path::Path::new(&pb));
+        }
+        Some(plan)
+    }
+
+    /// Shuffle-play `ids` (at most `limit`). With DJ mixing on, the songs go in
+    /// BPM order, slowest first, so each mixes into the next; songs not yet
+    /// analysed start at the end and move into place as a background pass
+    /// measures them.
+    pub fn shuffle_play(self: &Arc<Self>, mut ids: Vec<i64>, limit: Option<usize>) -> Result<(), String> {
+        fastrand::shuffle(&mut ids);
+        let limit = limit.unwrap_or(usize::MAX);
+        if !self.lock().mix_on {
+            ids.truncate(limit);
+            return self.play_now(ids);
+        }
+        let bpms = self.db.analysed_bpms();
+        // Prefer songs whose tempo is known, when only some can be played.
+        if ids.len() > limit {
+            ids.sort_by_key(|id| !bpms.contains_key(id));
+            ids.truncate(limit);
+            fastrand::shuffle(&mut ids);
+        }
+        let key = |id: &i64| bpms.get(id).copied().flatten();
+        let (mut known, unknown): (Vec<i64>, Vec<i64>) = ids.into_iter().partition(|id| key(id).is_some());
+        known.sort_by(|a, b| key(a).unwrap().total_cmp(&key(b).unwrap()));
+        // Analysed but beatless songs (no usable tempo) go last.
+        let (pending, beatless): (Vec<i64>, Vec<i64>) = unknown.into_iter().partition(|id| !bpms.contains_key(id));
+        let order: Vec<i64> = known.iter().chain(&beatless).chain(&pending).copied().collect();
+        let round = {
+            let mut st = self.lock();
+            st.shuffle_gen += 1;
+            st.shuffle_gen
+        };
+        self.play_now(order)?;
+        if !pending.is_empty() {
+            let mut tempos: std::collections::HashMap<i64, f64> =
+                known.iter().map(|id| (*id, key(id).unwrap())).collect();
+            let p = self.clone();
+            std::thread::spawn(move || {
+                for id in pending {
+                    if p.lock().shuffle_gen != round {
+                        return;
+                    }
+                    let Some(bpm) = p.analysis_of(id).as_ref().and_then(crate::mix::sort_bpm) else {
+                        continue;
+                    };
+                    tempos.insert(id, bpm);
+                    // Move it from the end to its place among the tempos (never
+                    // into the next two, which may already be planned).
+                    let mut st = p.lock();
+                    if st.shuffle_gen != round {
+                        return;
+                    }
+                    let Some(from) = st.queue.iter().position(|q| q.id == id && q.guest.is_none()) else {
+                        continue;
+                    };
+                    let item = st.queue.remove(from).unwrap();
+                    let at = st
+                        .queue
+                        .iter()
+                        .position(|q| tempos.get(&q.id).is_none_or(|&t| t > bpm))
+                        .unwrap_or(st.queue.len())
+                        .max(2.min(st.queue.len()));
+                    st.queue.insert(at, item);
+                }
+            });
+        }
+        Ok(())
     }
 
     /// Track the audible track, keep history and play counts, broadcast state.
@@ -379,6 +461,7 @@ impl Player {
             audio_ok: ok,
             mix: st.mix_on,
             mix_style: st.mix_style.unwrap_or(MixStyle::Blend),
+            mix_bpm: st.mix_bpm,
         }
     }
 
@@ -577,12 +660,14 @@ impl Player {
         Ok(())
     }
 
-    pub fn set_mix(&self, on: bool, style: MixStyle) {
+    pub fn set_mix(&self, on: bool, style: MixStyle, bpm: u32) {
         let mut st = self.lock();
         st.mix_on = on;
         st.mix_style = Some(style);
+        st.mix_bpm = bpm.clamp(1, 20);
         self.db.set_setting("dj_mix", if on { "1" } else { "0" });
         self.db.set_setting("dj_mix_style", style.as_str());
+        self.db.set_setting("dj_mix_bpm", &st.mix_bpm.to_string());
     }
 
     pub fn set_auto_dj(&self, on: bool) {

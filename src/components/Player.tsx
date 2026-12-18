@@ -316,11 +316,11 @@ export function QueueRail() {
       {!locked && (
         <>
           <label className="toggle">
-            <input type="checkbox" checked={s.mix} onChange={(e) => run(api.mix(e.target.checked, s.mixStyle))} />
+            <input type="checkbox" checked={s.mix} onChange={(e) => run(api.mix(e.target.checked, s.mixStyle, s.mixBpm))} />
             <span className="toggle-ui" aria-hidden />
             <span>
               <strong>DJ mixing</strong>
-              <span className="track-sub">Blends each song into the next, beats matched where they can be</span>
+              <span className="track-sub">Blends each song into the next, beats matched and key kept. Shuffle plays in BPM order.</span>
             </span>
           </label>
           {s.mix && (
@@ -337,12 +337,32 @@ export function QueueRail() {
                   aria-checked={s.mixStyle === v}
                   className={s.mixStyle === v ? "on" : ""}
                   title={hint}
-                  onClick={() => run(api.mix(true, v))}
+                  onClick={() => run(api.mix(true, v, s.mixBpm))}
                 >
                   {label}
                 </button>
               ))}
             </div>
+          )}
+          {s.mix && (
+            <>
+              <p className="segmented-label" id="mix-bpm-label">
+                Beat-match songs up to this far apart; others fade
+              </p>
+              <div className="segmented" role="radiogroup" aria-labelledby="mix-bpm-label">
+                {[3, 6, 10].map((b) => (
+                  <button
+                    key={b}
+                    role="radio"
+                    aria-checked={s.mixBpm === b}
+                    className={s.mixBpm === b ? "on" : ""}
+                    onClick={() => run(api.mix(true, s.mixStyle, b))}
+                  >
+                    ±{b} BPM
+                  </button>
+                ))}
+              </div>
+            </>
           )}
         </>
       )}

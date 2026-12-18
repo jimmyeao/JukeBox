@@ -316,7 +316,7 @@ function ShuffleButton({ tracks }: { tracks: Track[] }) {
   if (useLocked()) return null;
   return (
     <div className="hero-actions page-actions">
-      <button className="btn btn-light" onClick={() => run(api.play(shuffle(tracks).slice(0, 100).map((t) => t.id)))}>
+      <button className="btn btn-light" onClick={() => run(api.shuffle(tracks.map((t) => t.id), 100))}>
         <Shuffle size={20} /> Shuffle play
       </button>
     </div>

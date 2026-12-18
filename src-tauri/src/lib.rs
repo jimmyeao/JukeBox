@@ -17,6 +17,7 @@ mod plex;
 mod remote;
 mod spotify;
 mod stream;
+mod stretch;
 mod updates;
 mod viz;
 
@@ -170,6 +171,7 @@ pub fn run() {
             commands::player_volume,
             commands::player_auto_dj,
             commands::player_mix,
+            commands::player_shuffle,
             commands::viz_enable,
             commands::viz_system_audio,
             commands::plex_status,
