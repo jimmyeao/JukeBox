@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as THREE from "three/webgpu";
 import { mix, pass, uniform } from "three/tsl";
 import { afterImage } from "three/examples/jsm/tsl/display/AfterImageNode.js";
@@ -8,7 +8,7 @@ import { useAudioFrames, type AudioFrame } from "./audio";
 import type { Clock } from "./clock";
 import { BG, setAudio, type Ctx, type Instance, type N } from "./engine/core";
 import { cueAt, musicAt, plan, type Analysis, type Cue } from "./engine/director";
-import { ENGINES, presetById, rotation, type Preset } from "./engine/presets";
+import { ENGINES, PRESETS, presetById, rotation, type Preset } from "./engine/presets";
 
 /**
  * Album colours tamed for the stage: same hue, but mid lightness and real
@@ -76,6 +76,8 @@ export type VisualiserProps = {
  * Loaded lazily, so three.js only downloads when visuals are first shown.
  */
 export default function Visualiser(props: VisualiserProps) {
+  const manualPin = useRef<string | undefined>(undefined);
+  const [label, setLabel] = useState<string | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const live = useAudioFrames(!props.frames, !!props.systemAudio, props.systemAudio ? props.trackId : 0, props.onAudioError);
   const pr = useRef(props);
@@ -204,7 +206,8 @@ export default function Visualiser(props: VisualiserProps) {
 
         // The director: change on cue, prepare the next look ahead of time.
         if (s.ctx) {
-          const pinned = P.pin ? presetById(P.pin) : undefined;
+          const pin = P.pin ?? manualPin.current;
+          const pinned = pin ? presetById(pin) : undefined;
           if (pinned) {
             if (s.shown?.preset.id !== pinned.id && s.fade?.to.preset.id !== pinned.id) s.show(pinned, 600);
           } else if (s.cues.length) {
@@ -345,16 +348,51 @@ export default function Visualiser(props: VisualiserProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [trackId, colors[0], colors[1], coverUrl, props.analysis]);
 
-  // "Next scene": a different look now, at a similar energy.
+  // "Next scene": a different look now, at a similar energy (and back to automatic).
   useEffect(() => {
     if (!props.nudge) return;
     const s = st.current;
     if (!s) return;
+    manualPin.current = undefined;
     const cur = s.shown?.preset;
     const tier = s.cues[s.cueIdx]?.preset.tier ?? 1;
     const pool = rotation().filter((p) => p.id !== cur?.id && p.engine !== cur?.engine && Math.abs(p.tier - tier) <= 1);
     s.show(pool[Math.floor(Math.random() * pool.length)], 800);
   }, [props.nudge]);
 
-  return <div ref={box} className="viz" style={{ width: "100%", height: "100%", overflow: "hidden" }} aria-hidden />;
+  // Page Down / Page Up: step through every look in order (seasonal ones too)
+  // and hold it, for reviewing. "Next scene" returns to automatic.
+  useEffect(() => {
+    if (props.frames) return; // the dev preview has its own arrows
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "PageDown" && e.key !== "PageUp") return;
+      const s = st.current;
+      if (!s) return;
+      e.preventDefault();
+      const cur = manualPin.current ?? s.fade?.to.preset.id ?? s.shown?.preset.id;
+      const i = PRESETS.findIndex((p) => p.id === cur);
+      const d = e.key === "PageDown" ? 1 : -1;
+      const next = PRESETS[(i + d + PRESETS.length) % PRESETS.length];
+      manualPin.current = next.id;
+      setLabel(`${PRESETS.indexOf(next) + 1} of ${PRESETS.length}: ${next.name}`);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [props.frames]);
+  useEffect(() => {
+    if (!label) return;
+    const t = setTimeout(() => setLabel(null), 2500);
+    return () => clearTimeout(t);
+  }, [label]);
+
+  return (
+    <>
+      <div ref={box} className="viz" style={{ width: "100%", height: "100%", overflow: "hidden" }} aria-hidden />
+      {label && (
+        <div className="viz-label" role="status">
+          {label}
+        </div>
+      )}
+    </>
+  );
 }

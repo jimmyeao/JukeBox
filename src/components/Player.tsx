@@ -133,11 +133,52 @@ function Volume() {
   );
 }
 
+/**
+ * Keyboard: Space plays or pauses, Left and Right skip back and forward.
+ * Ignored while typing, and for guests when party mode locks the controls.
+ */
+function useTransportKeys() {
+  const { run } = usePlayer();
+  const { locked } = useParty();
+  const sp = useSpotify();
+  const ref = useRef({ run, locked, sp });
+  ref.current = { run, locked, sp };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.repeat) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      const { run, locked, sp } = ref.current;
+      if (locked) return;
+      const act =
+        e.key === " "
+          ? sp.active
+            ? sp.control(sp.active.playing ? "pause" : "resume")
+            : api.toggle()
+          : e.key === "ArrowRight"
+            ? sp.active
+              ? sp.control("next")
+              : api.next()
+            : e.key === "ArrowLeft"
+              ? sp.active
+                ? sp.control("previous")
+                : api.prev()
+              : null;
+      if (!act) return;
+      e.preventDefault(); // also stops Space "clicking" whichever button has focus
+      run(act);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+}
+
 export function PlayerBar() {
   const { s, current, setNowPlaying } = usePlayer();
   const { album } = useLibrary();
   const sp = useSpotify();
   const st = sp.active?.track;
+  useTransportKeys();
   return (
     <footer className="player-bar">
       {st ? (

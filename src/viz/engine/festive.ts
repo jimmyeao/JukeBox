@@ -39,6 +39,13 @@ import { BG, U, band, kaleid, rng, rot, shaderScene, type Engine, type N } from 
 
 // ---------- shared pieces ----------
 
+/** Tree light sets: warm fairy lights, coloured bulbs, icy blue and silver. */
+const TREE_PALETTES = [
+  ["#ffd9a0", "#ffe7c4", "#ffc078"],
+  ["#ff3b3b", "#ffc23b", "#35e07a", "#3b8bff", "#ff5bd8"],
+  ["#9fdcff", "#e8f6ff", "#6fa8ff", "#c9d6ff"],
+].map((set) => set.map((c) => new THREE.Color(c)));
+
 const FESTIVE = ["#ff3b3b", "#ffc23b", "#35e07a", "#3b8bff", "#ff5bd8", "#fff3d6"].map((c) => new THREE.Color(c));
 
 /** x modulo m, always in [0, m) (WGSL's % keeps the sign, so snow would fall forever). */
@@ -124,9 +131,13 @@ function snow(count: number, box: { w: number; h: number; z0: number; z1: number
 }
 
 /** A sky dome with a gradient and stars (a dome, so orbiting cameras never see an edge). */
-function sky(scene: THREE.Scene, top: THREE.Color, horizon: THREE.Color, _z = -80, flash?: N) {
+function sky(scene: THREE.Scene, top: THREE.Color, horizon: THREE.Color, _z = -80, flash?: N, stars = true) {
   const geo = new THREE.SphereGeometry(150, 48, 24);
-  const mat = new THREE.MeshBasicNodeMaterial({ fog: false, side: THREE.BackSide, depthWrite: false });
+  const mat = new THREE.MeshBasicNodeMaterial({
+    fog: false,
+    side: THREE.BackSide,
+    depthWrite: false,
+  });
   const dir: N = positionLocal.normalize();
   const h: N = clamp(dir.y, 0, 1);
   // Stars: one hash per cell of (longitude, height); hashing a vec2 gives streaks.
@@ -135,8 +146,13 @@ function sky(scene: THREE.Scene, top: THREE.Color, horizon: THREE.Color, _z = -8
   const id: N = gx.floor().add(gy.floor().mul(1913));
   const pt: N = smoothstep(0.3, 0.05, length(vec2(fract(gx), fract(gy)).sub(0.5)));
   const twinkle: N = hash(id.add(7)).mul(0.6).add(0.4);
-  const st: N = step(0.975, hash(id)).mul(pt).mul(twinkle).mul(smoothstep(0.03, 0.25, h));
-  let c: N = mix(vec3(horizon.r, horizon.g, horizon.b), vec3(top.r, top.g, top.b), smoothstep(0, 0.45, h)).add(st.mul(0.6));
+  const st: N = step(0.975, hash(id))
+    .mul(pt)
+    .mul(twinkle)
+    .mul(smoothstep(0.03, 0.25, h));
+  let c: N = mix(vec3(horizon.r, horizon.g, horizon.b), vec3(top.r, top.g, top.b), smoothstep(0, 0.45, h)).add(
+    st.mul(stars ? 0.6 : 0),
+  );
   if (flash) c = c.add(vec3(0.16, 0.12, 0.2).mul(flash).mul(h.oneMinus()));
   mat.colorNode = c;
   const m = new THREE.Mesh(geo, mat);
@@ -183,28 +199,44 @@ export const winter: Engine = {
   id: "winter",
   create(ctx, p) {
     const { scene, camera } = scene3d(50);
-    scene.fog = new THREE.FogExp2(0x0b1030, 0.025);
+    // 0 street level, 1 up on the hillside, 2 whiteout.
+    const view = Math.round(p.view ?? 0);
+    scene.fog =
+      view === 2 ? new THREE.FogExp2(0x5a6688, 0.06) : new THREE.FogExp2(0x0b1030, view === 1 ? 0.014 : 0.025);
     const rand = rng(7);
     const T = uniform(0);
     const wind = uniform(0);
     const free: (() => void)[] = [];
     const objs: THREE.Object3D[] = [];
-    free.push(sky(scene, new THREE.Color(0x03051a), new THREE.Color(0x1a2350)));
+    free.push(
+      view === 2
+        ? sky(scene, new THREE.Color(0x46506e), new THREE.Color(0x5a6688), -80, undefined, false)
+        : sky(scene, new THREE.Color(0x03051a), new THREE.Color(0x1a2350)),
+    );
 
     // Mountains: a noisy ridge cut out of a far plane.
     {
       const geo = new THREE.PlaneGeometry(260, 60);
-      const mat = new THREE.MeshBasicNodeMaterial({ transparent: true, fog: false });
+      // Opaque with an alpha cut-out (not blended), so the depth test always
+      // keeps it behind the village. Fogged by hand: real fog would hide it.
+      const mat = new THREE.MeshBasicNodeMaterial({
+        fog: false,
+        alphaTest: 0.5,
+      });
       const x: N = uv().x;
-      const ridge: N = mx_fractal_noise_float(vec3(x.mul(9), 0, 0), 4, 2, 0.5).mul(0.22).add(0.55);
+      const ridge: N = mx_fractal_noise_float(vec3(x.mul(9), 0, 0), 4, 2, 0.5)
+        .mul(0.22)
+        .add(0.55);
       const y: N = uv().y;
       const snowCap: N = smoothstep(ridge.sub(0.12), ridge.sub(0.02), y);
-      mat.colorNode = mix(vec3(0.03, 0.04, 0.1), vec3(0.32, 0.36, 0.52), snowCap);
+      mat.colorNode = mix(vec3(0.03, 0.04, 0.1), vec3(0.22, 0.25, 0.38), snowCap);
       mat.opacityNode = step(y, ridge);
       const m = new THREE.Mesh(geo, mat);
-      m.position.set(0, 14, -70);
-      scene.add(m);
-      objs.push(m);
+      m.position.set(0, 14, -90);
+      if (view !== 2) {
+        scene.add(m);
+        objs.push(m);
+      } else free.push(() => (geo.dispose(), mat.dispose()));
     }
     // Snowy ground.
     {
@@ -260,12 +292,25 @@ export const winter: Engine = {
     free.push(() => winGeo.dispose());
 
     // Strings of bulbs: sagging between posts, some right by the lens (big bokeh).
-    const strings = [
-      { z: 2.2, y: 3.4, sag: 0.9, w: 9 },
-      { z: -2, y: 3.8, sag: 1.0, w: 14 },
-      { z: -9, y: 3.0, sag: 0.7, w: 24 },
-      { z: -18, y: 2.6, sag: 0.6, w: 36 },
-    ];
+    const strings =
+      view === 1
+        ? [
+            { z: -14, y: 3.0, sag: 0.7, w: 30 },
+            { z: -22, y: 2.8, sag: 0.6, w: 40 },
+            { z: -30, y: 2.6, sag: 0.6, w: 46 },
+            { z: -38, y: 2.6, sag: 0.5, w: 50 },
+          ]
+        : view === 2
+          ? [
+              { z: -7, y: 3.0, sag: 0.7, w: 20 },
+              { z: -15, y: 2.7, sag: 0.6, w: 30 },
+            ]
+          : [
+              { z: 2.2, y: 3.4, sag: 0.9, w: 9 },
+              { z: -2, y: 3.8, sag: 1.0, w: 14 },
+              { z: -9, y: 3.0, sag: 0.7, w: 24 },
+              { z: -18, y: 2.6, sag: 0.6, w: 36 },
+            ];
     // Bulbs about 0.75 apart on every string, so near ones don't merge.
     const per = strings.map((s) => Math.round(s.w / 0.75));
     const owner: [number, number][] = [];
@@ -303,7 +348,13 @@ export const winter: Engine = {
     scene.add(bulbs.mesh);
     free.push(bulbs.dispose);
 
-    const flakes = snow(p.snow ?? 26000, { w: 60, h: 16, z0: -40, z1: 6 }, T, wind, p.flake ?? 0.07);
+    const flakes = snow(
+      p.snow ?? 26000,
+      view === 1 ? { w: 70, h: 18, z0: -50, z1: 14 } : { w: 60, h: 16, z0: -40, z1: 6 },
+      T,
+      wind,
+      p.flake ?? 0.07,
+    );
     scene.add(flakes.mesh);
     free.push(flakes.dispose);
     const gust = gusts(p.wind ?? 1);
@@ -317,8 +368,19 @@ export const winter: Engine = {
         camera.aspect = ctx.aspect();
         camera.updateProjectionMatrix();
         const sway = t * 0.05 * ctx.motion;
-        camera.position.set(Math.sin(sway) * 2.5, 1.7 + Math.sin(sway * 1.7) * 0.2, 7);
-        camera.lookAt(Math.sin(sway) * 1.2, 2.4, -10);
+        if (view === 1) {
+          // Up the hill, drifting slowly along, looking down on the village.
+          camera.position.set(Math.sin(sway) * 10, 9, 12);
+          camera.lookAt(Math.sin(sway) * 4, 1, -24);
+        } else if (view === 2) {
+          // Low, buffeted by the wind.
+          const shake = (0.02 + a.bass * 0.06) * ctx.motion;
+          camera.position.set(Math.sin(sway) * 1.5 + Math.sin(t * 13) * shake, 1.4 + Math.sin(t * 17) * shake, 6);
+          camera.lookAt(Math.sin(sway) * 0.8, 2, -10);
+        } else {
+          camera.position.set(Math.sin(sway) * 2.5, 1.7 + Math.sin(sway * 1.7) * 0.2, 7);
+          camera.lookAt(Math.sin(sway) * 1.2, 2.4, -10);
+        }
       },
       dispose: () => disposeAll(free, objs),
     };
@@ -344,7 +406,10 @@ export const fireworks: Engine = {
     const bmat = new THREE.MeshBasicNodeMaterial();
     const wp: N = positionWorld;
     const cell: N = vec2(wp.x.add(wp.z.mul(0.3)).mul(3), wp.y.mul(3.2));
-    const inWin: N = step(0.3, fract(cell.x)).mul(step(0.75, fract(cell.x)).oneMinus()).mul(step(0.35, fract(cell.y))).mul(step(0.8, fract(cell.y)).oneMinus());
+    const inWin: N = step(0.3, fract(cell.x))
+      .mul(step(0.75, fract(cell.x)).oneMinus())
+      .mul(step(0.35, fract(cell.y)))
+      .mul(step(0.8, fract(cell.y)).oneMinus());
     const lit: N = step(0.55, hash(cell.x.floor().add(500).add(cell.y.floor().mul(613))));
     bmat.colorNode = vec3(0.012, 0.015, 0.035).add(vec3(1, 0.68, 0.32).mul(inWin.mul(lit).mul(0.9)));
     for (let i = 0; i < 46; i++) {
@@ -361,7 +426,12 @@ export const fireworks: Engine = {
     const water = new THREE.Mesh(new THREE.PlaneGeometry(200, 120), new THREE.MeshBasicNodeMaterial());
     {
       const r: N = reflector({ resolutionScale: 0.35 });
-      const ripple: N = mx_fractal_noise_float(vec3(positionWorld.x.mul(0.35), positionWorld.z.mul(1.6), T.mul(0.35)), 3, 2, 0.5);
+      const ripple: N = mx_fractal_noise_float(
+        vec3(positionWorld.x.mul(0.35), positionWorld.z.mul(1.6), T.mul(0.35)),
+        3,
+        2,
+        0.5,
+      );
       r.uvNode = r.uvNode.add(vec2(ripple.mul(0.012), ripple.mul(0.03)));
       (water.material as THREE.MeshBasicNodeMaterial).colorNode = r.rgb.mul(0.55).add(vec3(0.01, 0.015, 0.04));
       r.target.rotateX(-Math.PI / 2);
@@ -426,7 +496,11 @@ export const fireworks: Engine = {
           pos: select(rising.greaterThan(0.5), rocket, pos),
           color: select(rising.greaterThan(0.5), vec3(1, 0.75, 0.4), col).mul(showRocket.add(burst).mul(1.4)),
           // Spent or unlaunched: size 0, so nothing is drawn.
-          size: select(rising.greaterThan(0.5), float(0.14).mul(showRocket), mix(float(0.14), float(0.3), fade).mul(step(0.001, burst))),
+          size: select(
+            rising.greaterThan(0.5),
+            float(0.14).mul(showRocket),
+            mix(float(0.14), float(0.3), fade).mul(step(0.001, burst)),
+          ),
         };
       },
     );
@@ -501,6 +575,9 @@ export const tree: Engine = {
     const H = 7;
     const R = 2.6;
     const radiusAt = (y: number) => R * (1 - y / H);
+    // 0 classic fir with warm fairy lights and presents; 1 a tree made only of
+    // coloured light strings (a town-square tree); 2 a frosted silver fir.
+    const style = Math.round(p.style ?? 0) as 0 | 1 | 2;
 
     // Ground.
     {
@@ -515,8 +592,8 @@ export const tree: Engine = {
       scene.add(m);
       objs.push(m);
     }
-    // Presents.
-    {
+    // Presents (classic tree only).
+    if (style === 0) {
       const g = new THREE.Group();
       const rand = rng(5);
       for (let i = 0; i < 9; i++) {
@@ -527,7 +604,10 @@ export const tree: Engine = {
         const r = 1.1 + rand() * 1.4;
         box.position.set(Math.cos(a) * r, s * 0.4, Math.sin(a) * r);
         box.rotation.y = rand() * 3;
-        const rib = new THREE.Mesh(new THREE.BoxGeometry(s * 1.02, s * 0.82, s * 0.16), new THREE.MeshBasicMaterial({ color: 0x8a6a2a }));
+        const rib = new THREE.Mesh(
+          new THREE.BoxGeometry(s * 1.02, s * 0.82, s * 0.16),
+          new THREE.MeshBasicMaterial({ color: 0x8a6a2a }),
+        );
         box.add(rib);
         g.add(box);
       }
@@ -535,9 +615,9 @@ export const tree: Engine = {
       objs.push(g);
     }
 
-    // Needles: a glittering cone of green particles.
+    // Needles: a glittering cone (green, or frosted silver); none on the light-string tree.
     const needles = cloud(
-      p.needles ?? 14000,
+      style === 1 ? 1 : (p.needles ?? 14000),
       (_, a) => {
         // Near the surface only: through the middle, thousands would add up to white.
         const y = Math.pow(Math.random(), 0.8) * H * 0.96;
@@ -549,8 +629,8 @@ export const tree: Engine = {
         const glint: N = smoothstep(0.95, 1, fract(a.w.mul(37).add(T.mul(0.4)))).mul(U.high.mul(0.5).add(0.2));
         return {
           pos: a.xyz,
-          color: vec3(0.02, 0.13, 0.06).add(vec3(0.6, 0.8, 0.6).mul(glint)),
-          size: float(0.08),
+          color: (style === 2 ? vec3(0.09, 0.11, 0.15) : vec3(0.02, 0.13, 0.06)).add(vec3(0.6, 0.8, 0.6).mul(glint)),
+          size: float(style === 1 ? 0 : 0.08),
           alpha: float(0.55),
         };
       },
@@ -560,23 +640,48 @@ export const tree: Engine = {
 
     // Garlands of bulbs spiralling up.
     const BULBS = p.bulbs ?? 520;
-    const turns = 7;
+    // The light-string tree: many strings running from the top to the ground.
+    const turns = style === 1 ? 0 : 7;
+    const STRINGS = 28;
     const bulbs = cloud(
       BULBS,
       (i, a, b) => {
-        const f = i / BULBS;
+        let f = i / BULBS;
+        let th = f * turns * Math.PI * 2 + (i % 2) * Math.PI;
+        if (style === 1) {
+          // String k of STRINGS, bulb j down it, with a slight twist.
+          const per = Math.floor(BULBS / STRINGS);
+          const k = Math.floor(i / per);
+          f = (i % per) / per;
+          th = (k / STRINGS) * Math.PI * 2 + f * 0.6;
+        }
         const y = f * H * 0.93;
-        const th = f * turns * Math.PI * 2 + (i % 2) * Math.PI;
         const r = radiusAt(y) + 0.05;
         a.set([Math.cos(th) * r, y + 0.35, Math.sin(th) * r, f]);
-        const c = FESTIVE[i % 6];
+        const pal = TREE_PALETTES[style];
+        const c = style === 1 ? pal[Math.floor(i / Math.floor(BULBS / STRINGS)) % pal.length] : pal[i % pal.length];
         b.set([c.r, c.g, c.b, (i * 7) % 32]);
       },
       (a, b) => {
-        const chase: N = smoothstep(0.85, 1, fract(a.w.mul(6).sub(T.mul(0.35 * (p.chase ?? 1)))));
-        const on: N = band(b.w).mul(0.9).add(0.35).add(chase.mul(0.9)).add(U.pulse.mul(0.25));
-        // Capped: hundreds of overlapping bulbs otherwise add up to white.
-        return { pos: a.xyz, color: vec3(b.x, b.y, b.z).mul(min(on, 1.5).mul(0.7)), size: float(p.bulbSize ?? 0.22) };
+        // 0 warm fairy lights: slow twinkle. 1 coloured bulbs: chasing runs.
+        // 2 icy: quick sparkle that follows the treble.
+        const twinkle: N = sin(T.mul(1.3).add(a.w.mul(91)))
+          .mul(0.5)
+          .add(0.5);
+        const chase: N = smoothstep(0.8, 1, fract(a.w.mul(8).sub(T.mul(0.4 * (p.chase ?? 1)))));
+        const flick: N = step(0.82, fract(a.w.mul(53).add(T.mul(2.5)))).mul(U.high.add(0.3));
+        const on: N =
+          style === 0
+            ? twinkle.mul(0.45).add(0.3).add(U.pulse.mul(0.15))
+            : style === 1
+              ? chase.mul(0.9).add(0.25).add(band(b.w).mul(0.35))
+              : flick.mul(0.9).add(0.22).add(band(b.w).mul(0.25));
+        // Kept low: hundreds of overlapping bulbs add up fast.
+        return {
+          pos: a.xyz,
+          color: vec3(b.x, b.y, b.z).mul(min(on, 1.2).mul(0.55)),
+          size: float(p.bulbSize ?? 0.2),
+        };
       },
     );
     scene.add(bulbs.mesh);
@@ -584,7 +689,7 @@ export const tree: Engine = {
 
     // Tinsel: fine gold sparkle on a second spiral.
     const tinsel = cloud(
-      3000,
+      style === 1 ? 1 : 3000,
       (i, a) => {
         const f = i / 3000;
         const y = f * H * 0.9;
@@ -594,7 +699,12 @@ export const tree: Engine = {
       },
       (a) => {
         const sp: N = smoothstep(0.7, 1, fract(a.w.mul(13).add(T.mul(1.5)))).mul(U.high.mul(1.5).add(0.3));
-        return { pos: a.xyz, color: vec3(1, 0.75, 0.3).mul(sp.mul(0.6).add(0.08)), size: float(0.06) };
+        const tc: N = style === 2 ? vec3(0.85, 0.92, 1) : vec3(1, 0.75, 0.3);
+        return {
+          pos: a.xyz,
+          color: tc.mul(sp.mul(style === 2 ? 0.9 : 0.5).add(0.06)),
+          size: float(style === 1 ? 0 : 0.06),
+        };
       },
     );
     scene.add(tinsel.mesh);
@@ -602,13 +712,22 @@ export const tree: Engine = {
 
     // The star: a five-pointed sprite plus rays, flashing on the beat.
     {
-      const mat = new THREE.SpriteNodeMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending });
+      const mat = new THREE.SpriteNodeMaterial({
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
       const q: N = uv().sub(0.5).mul(2);
       const ang: N = atan(q.y, q.x).add(PI.mul(0.5));
-      const spike: N = pow(abs(cos(ang.mul(2.5))), 6).mul(0.55).add(0.25);
+      const spike: N = pow(abs(cos(ang.mul(2.5))), 6)
+        .mul(0.55)
+        .add(0.25);
       const body: N = smoothstep(spike, spike.sub(0.08), length(q));
-      const rays: N = pow(abs(cos(ang.mul(4).add(T.mul(0.3)))), 30).mul(smoothstep(1, 0.2, length(q))).mul(U.pulse.mul(0.8).add(0.2));
-      mat.colorNode = vec3(1, 0.85, 0.45).mul(body.mul(1.6).add(rays)).mul(U.pulse.mul(0.6).add(0.8));
+      const rays: N = pow(abs(cos(ang.mul(4).add(T.mul(0.3)))), 30)
+        .mul(smoothstep(1, 0.2, length(q)))
+        .mul(U.pulse.mul(0.8).add(0.2));
+      const sc: N = style === 2 ? vec3(0.8, 0.9, 1) : style === 1 ? vec3(1, 0.4, 0.75) : vec3(1, 0.85, 0.45);
+      mat.colorNode = sc.mul(body.mul(1.6).add(rays)).mul(U.pulse.mul(0.6).add(0.8));
       mat.opacityNode = clamp(body.add(rays), 0, 1);
       const star = new THREE.Sprite(mat);
       star.scale.set(1.3, 1.3, 1);
@@ -632,9 +751,15 @@ export const tree: Engine = {
         orbit += dt * (p.spin ?? 0.12) * (0.6 + a.energy) * ctx.motion;
         camera.aspect = ctx.aspect();
         camera.updateProjectionMatrix();
-        const d = 10.5;
-        camera.position.set(Math.sin(orbit) * d, 3 + Math.sin(t * 0.1) * 0.6, Math.cos(orbit) * d);
-        camera.lookAt(0, 3.6, 0);
+        if (style === 1) {
+          // From below, close, looking up the strings.
+          camera.position.set(Math.sin(orbit) * 6.5, 0.9, Math.cos(orbit) * 6.5);
+          camera.lookAt(0, 4.4, 0);
+        } else {
+          const d = style === 2 ? 9 : 10.5;
+          camera.position.set(Math.sin(orbit) * d, 3 + Math.sin(t * 0.1) * 0.6, Math.cos(orbit) * d);
+          camera.lookAt(0, 3.6, 0);
+        }
       },
       dispose: () => disposeAll(free, objs),
     };
@@ -663,7 +788,15 @@ const SHAPES: Record<string, ShapeFn> = {
     g.fillStyle = "#ffd23b";
     star(g, s / 2, s * 0.1, s * 0.07);
     g.fillStyle = "#ff3b3b";
-    for (const [x, y] of [[0.45, 0.3], [0.56, 0.45], [0.4, 0.55], [0.6, 0.65], [0.47, 0.72], [0.36, 0.75]]) circle(g, s * x, s * y, s * 0.022);
+    for (const [x, y] of [
+      [0.45, 0.3],
+      [0.56, 0.45],
+      [0.4, 0.55],
+      [0.6, 0.65],
+      [0.47, 0.72],
+      [0.36, 0.75],
+    ])
+      circle(g, s * x, s * y, s * 0.022);
   },
   star(g, s) {
     g.fillStyle = "#ffd23b";
@@ -801,9 +934,15 @@ export const drones: Engine = {
     {
       const geo = new THREE.PlaneGeometry(200, 30);
       const mat = new THREE.MeshBasicNodeMaterial({ transparent: true });
-      const ridge: N = mx_fractal_noise_float(vec3(uv().x.mul(6), 1, 0), 3, 2, 0.5).mul(0.15).add(0.45);
+      const ridge: N = mx_fractal_noise_float(vec3(uv().x.mul(6), 1, 0), 3, 2, 0.5)
+        .mul(0.15)
+        .add(0.45);
       mat.colorNode = vec3(0.12, 0.14, 0.24).add(
-        vec3(1, 0.6, 0.25).mul(step(0.985, hash(uv().x.mul(400).floor().add(uv().y.mul(60).floor().mul(401)))).mul(step(uv().y, ridge.sub(0.06)))),
+        vec3(1, 0.6, 0.25).mul(
+          step(0.985, hash(uv().x.mul(400).floor().add(uv().y.mul(60).floor().mul(401)))).mul(
+            step(uv().y, ridge.sub(0.06)),
+          ),
+        ),
       );
       mat.opacityNode = step(uv().y, ridge);
       const m = new THREE.Mesh(geo, mat);
@@ -846,19 +985,25 @@ export const drones: Engine = {
     const B: N = instancedBufferAttribute(ta);
     const AC: N = instancedBufferAttribute(fca);
     const BC: N = instancedBufferAttribute(tca);
-    const mat = new THREE.SpriteNodeMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending });
+    const mat = new THREE.SpriteNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
     const seed: N = A.w;
     const k: N = smoothstep(0, 1, clamp(morph.sub(seed.mul(0.35)).div(0.65), 0, 1));
     const arc: N = sin(k.mul(PI)).mul(seed.sub(0.5).mul(5));
     const hover: N = vec3(sin(T.mul(1.3).add(seed.mul(40))), cos(T.mul(1.1).add(seed.mul(30))), 0).mul(0.04);
-    mat.positionNode = mix(A.xyz, B.xyz, k).add(vec3(0, 0, arc)).add(hover);
+    mat.positionNode = mix(A.xyz, B.xyz, k)
+      .add(vec3(0, 0, arc))
+      .add(hover);
     const twinkle: N = smoothstep(0.9, 1, fract(seed.mul(53).add(T.mul(0.8)))).mul(U.high.add(0.2));
     mat.colorNode = mix(AC.xyz, BC.xyz, k)
-      .mul(1.3)
+      .mul(p.glow ?? 0.85)
       .mul(U.pulse.mul(0.35).add(0.85))
       .add(vec3(1).mul(twinkle));
     mat.opacityNode = dot();
-    mat.scaleNode = float(0.16);
+    mat.scaleNode = float(p.size ?? 0.16);
     const geo = new THREE.PlaneGeometry(1, 1);
     const swarm = new THREE.InstancedMesh(geo, mat, N_);
     swarm.frustumCulled = false;
@@ -926,7 +1071,10 @@ export const flakes: Engine = {
       const bl: N = min(len.sub(base_), float(0.24)).mul(base_.oneMinus()).mul(1.1);
       const along: N = xr.mul(0.5).add(k.y.mul(0.866));
       const perp: N = abs(xr.mul(0.866).sub(k.y.mul(0.5)));
-      const branch: N = perp.add(max(along.sub(bl), 0)).add(max(along.negate(), 0)).add(step(len, base_).mul(9));
+      const branch: N = perp
+        .add(max(along.sub(bl), 0))
+        .add(max(along.negate(), 0))
+        .add(step(len, base_).mul(9));
       // Hexagonal plate in the centre.
       const plate: N = abs(max(abs(r0.x).mul(0.866).add(abs(r0.y).mul(0.5)), abs(r0.y)).sub(0.12));
       const d: N = min(min(arm, branch), plate);
@@ -934,24 +1082,36 @@ export const flakes: Engine = {
       // Sharp lines from everything; the soft halo only from the arms and plate
       // (from the branches too, it fills a hard-edged hexagon).
       const halo: N = min(arm, plate);
-      return exp(d.div(w).negate()).add(exp(halo.div(w * 5).negate()).mul(0.35)).mul(smoothstep(1.2, 0.4, length(r0)));
+      return exp(d.div(w).negate())
+        .add(exp(halo.div(w * 5).negate()).mul(0.35))
+        .mul(smoothstep(1.2, 0.4, length(r0)));
     };
     return shaderScene(
       ctx,
       (s) => {
         let c: N = float(0);
         const places: [number, number, number][] =
-          count === 1 ? [[0, 0, 1.15]] : [[-0.8, 0.1, 0.72], [0.75, -0.3, 0.6], [0.15, 0.55, 0.42]];
+          count === 1
+            ? [[0, 0, 1.15]]
+            : [
+                [-0.8, 0.1, 0.72],
+                [0.75, -0.3, 0.6],
+                [0.15, 0.55, 0.42],
+              ];
         const spacing = [0.17, 0.23, 0.13];
         places.forEach(([x, y, size], i) => {
           c = c.add(one(s.p.sub(vec2(x, y)), size, s.t.mul(0.05 * (i % 2 ? -1 : 1)).add(i), spacing[i]));
         });
         // Fine sparkle, falling.
         const g2: N = s.p.mul(28).add(vec2(0, s.t.mul(2)));
-        const sparkle: N = step(0.992, hash(g2.x.floor().add(g2.y.floor().mul(577)))).mul(smoothstep(0.5, 0, length(fract(g2).sub(0.5))));
+        const sparkle: N = step(0.992, hash(g2.x.floor().add(g2.y.floor().mul(577)))).mul(
+          smoothstep(0.5, 0, length(fract(g2).sub(0.5))),
+        );
         const ice: N = mix(vec3(0.55, 0.85, 1), s.colA, 0.25);
         const sky_: N = mix(vec3(0.01, 0.02, 0.07), s.colB.mul(0.08), length(s.p).mul(0.5).oneMinus().clamp(0, 1));
-        return sky_.add(ice.mul(c).mul(U.pulse.mul(0.25).add(0.9))).add(vec3(0.8, 0.9, 1).mul(sparkle).mul(U.high.add(0.3)));
+        return sky_
+          .add(ice.mul(c).mul(U.pulse.mul(0.25).add(0.9)))
+          .add(vec3(0.8, 0.9, 1).mul(sparkle).mul(U.high.add(0.3)));
       },
       (_t, dt) => {
         // Grow over about 20 s, faster when the music is busy; then hold.
