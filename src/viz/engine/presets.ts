@@ -79,8 +79,8 @@ const ROWS: Row[] = [
   ["Topographic", "smoke", 0, { scale: 1.4, warp: 1, lines: 10 }],
   ["Ink", "smoke", 0, { scale: 1, warp: 3 }, { trails: 0.4 }],
   // Retro horizon
-  ["Sunset Drive", "horizon", 1, { grid: 2, speed: 3 }],
-  ["Night Drive", "horizon", 2, { grid: 3, speed: 5, sun: 0.3, swap: 1, sunX: 0.9 }],
+  ["Sunset Drive", "synthwave", 1, {}, { bloom: 0.5 }],
+  ["Night Drive", "synthwave", 2, { night: 1, speed: 22 }, { bloom: 0.5 }],
   // Blobs
   ["Lava", "blobs", 0, { count: 5, threshold: 1, fill: 0.7 }],
   ["Outline Blobs", "blobs", 1, { count: 7, fill: 0.1 }],
