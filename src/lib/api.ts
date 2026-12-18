@@ -68,6 +68,8 @@ export type SpPlayback = { playing: boolean; device: string | null; track: SpTra
 export type Page<T> = { items: T[]; total: number; next: number | null };
 
 export type Source = { id: number; path: string; trackCount: number; label: string | null };
+export type Folder = { name: string; path: string; count: number; sampleId: number };
+export type FolderListing = { folders: Folder[]; trackIds: number[]; allIds: number[] };
 export type PlexStatus = { connected: boolean; user: string | null };
 export type PlexLibrary = { server: string; serverId: string; key: string; title: string; path: string; reachable: boolean };
 export type ScanStatus = { running: boolean; done: number; total: number; phase: string };
@@ -127,6 +129,7 @@ export const api = {
     invoke<string | null>("track_analysis", { trackId }).then((j) => (j ? JSON.parse(j) : null)),
   snapshot: () => invoke<{ albums: Album[]; tracks: Track[] }>("library_snapshot"),
   sources: () => invoke<Source[]>("list_sources"),
+  browseFolder: (path: string) => invoke<FolderListing>("browse_folder", { path }),
   addSource: (path: string) => invoke<void>("add_source", { path }),
   removeSource: (id: number) => invoke<void>("remove_source", { id }),
   rescan: () => invoke<void>("rescan"),

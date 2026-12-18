@@ -150,6 +150,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::library_snapshot,
+            commands::browse_folder,
             commands::list_sources,
             commands::add_source,
             commands::remove_source,

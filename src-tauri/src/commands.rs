@@ -32,6 +32,11 @@ pub fn library_snapshot(lib: Lib) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
+pub fn browse_folder(lib: Lib, path: String) -> Result<crate::db::FolderListing, String> {
+    lib.db.browse_folder(&path).map_err(err)
+}
+
+#[tauri::command]
 pub fn list_sources(lib: Lib) -> Result<Vec<SourceDto>, String> {
     lib.db.sources().map_err(err)
 }

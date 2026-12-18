@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AudioLines, Disc3, FolderOpen, Home, ListMusic, Mic2, Music, PartyPopper, Search, Shapes } from "lucide-react";
+import { AudioLines, Disc3, Folder, FolderOpen, Home, ListMusic, Mic2, Music, PartyPopper, Search, Shapes } from "lucide-react";
 import "@fontsource-variable/unbounded";
 import "@fontsource-variable/manrope";
 import "./App.css";
@@ -20,6 +20,7 @@ const navItems = [
   { view: "artists", label: "Artists", icon: Mic2 },
   { view: "songs", label: "Songs", icon: Music },
   { view: "genres", label: "Genres", icon: Shapes },
+  { view: "folders", label: "Folders", icon: Folder },
   { view: "playlists", label: "Playlists", icon: ListMusic },
 ] as const;
 

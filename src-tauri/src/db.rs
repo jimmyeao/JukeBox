@@ -34,6 +34,27 @@ pub struct SourceDto {
     pub label: Option<String>,
 }
 
+/// One subfolder in a folder listing.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderDto {
+    pub name: String,
+    pub path: String,
+    /// Songs anywhere below it.
+    pub count: i64,
+    /// A song inside, for a cover.
+    pub sample_id: i64,
+}
+
+/// What one folder holds: its subfolders, its own songs, and every song below it.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderListing {
+    pub folders: Vec<FolderDto>,
+    pub track_ids: Vec<i64>,
+    pub all_ids: Vec<i64>,
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumDto {
@@ -230,6 +251,53 @@ impl Db {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// One level of the folder tree under `dir`, from the paths in the library.
+    /// A range query on the path index (`>= prefix` and `< prefix` with its
+    /// separator bumped), so it stays quick on big libraries.
+    pub fn browse_folder(&self, dir: &str) -> Result<FolderListing> {
+        let sep = if dir.contains('\\') || !dir.contains('/') { '\\' } else { '/' };
+        let prefix = format!("{}{}", dir.trim_end_matches(['\\', '/']), sep);
+        let upper = format!("{}{}", &prefix[..prefix.len() - 1], (sep as u8 + 1) as char);
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT id, path, COALESCE(disc_no, 0), COALESCE(track_no, 0)
+             FROM tracks WHERE path >= ?1 AND path < ?2",
+        )?;
+        let mut rows: Vec<(i64, String, i64, i64)> = st
+            .query_map(params![prefix, upper], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        // File order; tracks cut from one file (cue sheets) by their numbers.
+        let file = |p: &str| p.split("#cue=").next().unwrap_or(p).to_lowercase();
+        rows.sort_by(|a, b| file(&a.1).cmp(&file(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+        let mut folders: Vec<FolderDto> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut track_ids = Vec::new();
+        let mut all_ids = Vec::with_capacity(rows.len());
+        for (id, path, _, _) in &rows {
+            all_ids.push(*id);
+            let rest = &path[prefix.len()..];
+            // A cue track's "#cue=" suffix never holds a separator, so this is the folder test.
+            match rest.split("#cue=").next().unwrap_or(rest).find(sep) {
+                Some(i) => {
+                    let name = &rest[..i];
+                    let k = *index.entry(name.to_lowercase()).or_insert_with(|| {
+                        folders.push(FolderDto {
+                            name: name.to_string(),
+                            path: format!("{prefix}{name}"),
+                            count: 0,
+                            sample_id: *id,
+                        });
+                        folders.len() - 1
+                    });
+                    folders[k].count += 1;
+                }
+                None => track_ids.push(*id),
+            }
+        }
+        folders.sort_by_key(|f| f.name.to_lowercase());
+        Ok(FolderListing { folders, track_ids, all_ids })
     }
 
     pub fn add_source(&self, path: &str) -> Result<i64> {
@@ -869,6 +937,37 @@ mod tests {
             is_video: false,
             art: None,
         }
+    }
+
+    #[test]
+    fn folders_list_one_level_with_counts() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let src = db.add_source(r"Z:\Music").unwrap();
+        let recs = [
+            rec(r"Z:\Music\loose.mp3", "Loose"),
+            rec(r"Z:\Music\Abba\Gold\01.mp3", "G1"),
+            rec(r"Z:\Music\Abba\Gold\02.mp3", "G2"),
+            rec(r"Z:\Music\Abba\live.mp3", "Live"),
+            rec(r"Z:\Music\Mix\set.flac#cue=2-1000-2000", "Cue2"),
+            rec(r"Z:\Music\Mix\set.flac#cue=1-0-1000", "Cue1"),
+            rec(r"Z:\Musical\other.mp3", "Other"),
+        ];
+        db.write_batch(src, &recs, &[]).unwrap();
+        let title = |id: i64| db.tracks().unwrap().into_iter().find(|t| t.id == id).unwrap().title;
+
+        let top = db.browse_folder(r"Z:\Music\").unwrap();
+        let names: Vec<_> = top.folders.iter().map(|f| (f.name.as_str(), f.count)).collect();
+        assert_eq!(names, vec![("Abba", 3), ("Mix", 2)]);
+        assert_eq!(top.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Loose"]);
+        assert_eq!(top.all_ids.len(), 6, "a sibling folder with the same prefix is not inside");
+
+        let abba = db.browse_folder(&top.folders[0].path).unwrap();
+        assert_eq!(abba.folders[0].name, "Gold");
+        assert_eq!(abba.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Live"]);
+
+        let mix = db.browse_folder(r"Z:\Music\Mix").unwrap();
+        assert!(mix.folders.is_empty());
+        assert_eq!(mix.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Cue1", "Cue2"]);
     }
 
     #[test]

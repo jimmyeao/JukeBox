@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { ArrowLeft, FolderPlus, Globe, ListPlus, Pause, Play, RefreshCw, Shuffle, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronRight, FolderPlus, Globe, ListPlus, Pause, Play, RefreshCw, Shuffle, Trash2 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, on, type Album, type LookupStatus, type SpPlaylist, type Track } from "../lib/api";
+import { api, on, type Album, type FolderListing, type LookupStatus, type SpPlaylist, type Track } from "../lib/api";
 import { UNKNOWN, useLibrary, type Genre } from "../state/library";
 import { useCurrentId } from "../state/player";
 import { useLocked } from "../state/party";
@@ -21,6 +21,7 @@ export type Route =
   | { view: "albums" }
   | { view: "artists" }
   | { view: "genres" }
+  | { view: "folders"; path?: string }
   | { view: "songs" }
   | { view: "sources" }
   | { view: "party" }
@@ -572,6 +573,115 @@ function Sources() {
   );
 }
 
+/** Folder sources (not Plex): the roots of the folder tree. */
+function folderRoots(sources: { path: string; label: string | null; trackCount: number }[]) {
+  return sources.filter((s) => !s.label && !/^[a-z]+:\/\//i.test(s.path));
+}
+const lastPart = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
+
+function FolderTile({ name, count, sampleId, onOpen }: { name: string; count: number; sampleId?: number; onOpen: () => void }) {
+  const lib = useLibrary();
+  const t = sampleId != null ? lib.track(sampleId) : undefined;
+  return (
+    <button className="album-tile folder-tile" onClick={onOpen}>
+      <Cover album={t ? lib.album(t.albumId) : undefined} />
+      <span className="album-tile-title" title={name}>{name}</span>
+      <span className="album-tile-sub">{plural(count, "song")}</span>
+    </button>
+  );
+}
+
+function Folders({ path, nav }: { path?: string; nav: Nav }) {
+  const lib = useLibrary();
+  const roots = folderRoots(lib.sources);
+  const [listing, setListing] = useState<FolderListing | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setListing(null);
+    setError(null);
+    if (!path) return;
+    let live = true;
+    api
+      .browseFolder(path)
+      .then((l) => live && setListing(l))
+      .catch((e) => live && setError(String(e)));
+    return () => {
+      live = false;
+    };
+    // Re-read after a scan changes the library.
+  }, [path, lib.tracks]);
+
+  if (!path) {
+    return (
+      <>
+        <h1 className="page-title">Folders</h1>
+        {roots.length ? (
+          <div className="album-grid">
+            {roots.map((r) => (
+              <FolderTile key={r.path} name={lastPart(r.path)} count={r.trackCount} onOpen={() => nav({ view: "folders", path: r.path })} />
+            ))}
+          </div>
+        ) : (
+          <p className="empty">No music folders yet. Add one in Sources.</p>
+        )}
+      </>
+    );
+  }
+
+  // Breadcrumbs from the source root down to here.
+  const norm = (p: string) => p.replace(/[\\/]+$/, "").toLowerCase();
+  const root = roots.find((r) => norm(path).startsWith(norm(r.path)));
+  const crumbs: { name: string; path?: string }[] = [{ name: "Folders" }];
+  if (root) {
+    const base = root.path.replace(/[\\/]+$/, "");
+    crumbs.push({ name: lastPart(base), path: base });
+    const rest = path.slice(base.length).split(/[\\/]/).filter(Boolean);
+    let acc = base;
+    const sep = base.includes("\\") || !base.includes("/") ? "\\" : "/";
+    for (const part of rest) {
+      acc = `${acc}${sep}${part}`;
+      crumbs.push({ name: part, path: acc });
+    }
+  }
+  const here = crumbs[crumbs.length - 1].name;
+  const tracks = (listing?.trackIds ?? []).map((id) => lib.track(id)).filter((t): t is Track => !!t);
+  return (
+    <>
+      <nav className="crumbs" aria-label="Folder path">
+        {crumbs.slice(0, -1).map((c, i) => (
+          <span key={i}>
+            <button className="link" onClick={() => nav({ view: "folders", path: c.path })}>
+              {c.name}
+            </button>
+            <ChevronRight size={16} aria-hidden />
+          </span>
+        ))}
+      </nav>
+      <h1 className="page-title">{here}</h1>
+      {error && <p className="empty">This folder can't be read: {error}</p>}
+      {listing && (
+        <>
+          <p className="muted">
+            {[listing.folders.length ? plural(listing.folders.length, "folder") : null, plural(listing.allIds.length, "song")]
+              .filter(Boolean)
+              .join(", ")}
+          </p>
+          {listing.allIds.length > 0 && <PlayButtons ids={listing.allIds} queueLabel="Queue folder" what="this folder" />}
+          {listing.folders.length > 0 && (
+            <div className="album-grid">
+              {listing.folders.map((f) => (
+                <FolderTile key={f.path} name={f.name} count={f.count} sampleId={f.sampleId} onOpen={() => nav({ view: "folders", path: f.path })} />
+              ))}
+            </div>
+          )}
+          {tracks.length > 0 && <TrackList tracks={tracks} />}
+          {!listing.allIds.length && <p className="empty">No songs in this folder.</p>}
+        </>
+      )}
+    </>
+  );
+}
+
 export function View({ route, nav }: { route: Route; nav: Nav }) {
   const lib = useLibrary();
   switch (route.view) {
@@ -600,6 +710,8 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
     }
     case "album":
       return <AlbumDetail id={route.id} nav={nav} />;
+    case "folders":
+      return <Folders path={route.path} nav={nav} />;
     case "genres":
       return (
         <>
