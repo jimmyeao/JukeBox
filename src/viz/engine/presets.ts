@@ -4,6 +4,7 @@ import type { Engine, Params } from "./core";
 import { SHADER_ENGINES } from "./shaders";
 import { OBJECT_ENGINES } from "./objects";
 import { FESTIVE_ENGINES } from "./festive";
+import { STAGE_ENGINES } from "./stage";
 
 export type Preset = {
   id: string;
@@ -34,7 +35,7 @@ export function inSeason(p: Preset, now = new Date()) {
 export const rotation = (now = new Date()) => PRESETS.filter((p) => inSeason(p, now));
 
 export const ENGINES: Record<string, Engine> = Object.fromEntries(
-  [...SHADER_ENGINES, ...OBJECT_ENGINES, ...FESTIVE_ENGINES].map((e) => [e.id, e]),
+  [...SHADER_ENGINES, ...OBJECT_ENGINES, ...FESTIVE_ENGINES, ...STAGE_ENGINES].map((e) => [e.id, e]),
 );
 
 type Row = [name: string, engine: string, tier: 0 | 1 | 2, params?: Params, fx?: { trails?: number; bloom?: number; season?: Season }];
@@ -96,6 +97,9 @@ const ROWS: Row[] = [
   // Spectrograms
   ["City", "skyline", 1, { layout: 0 }],
   ["Spectrum Ring", "skyline", 1, { layout: 1 }],
+  // Stages
+  ["Neon Hall", "neonhall", 1, {}, { bloom: 0.42 }],
+  ["Neon Rush", "neonhall", 2, { shape: 1, speed: 7, gap: 4 }, { bloom: 0.5 }],
   // Fireworks (all year: they suit a drop)
   ["Harbour Fireworks", "fireworks", 2, {}],
   ["Golden Willows", "fireworks", 1, { willow: 1, view: 1, size: 1.8, sparks: 1200 }],
