@@ -27,7 +27,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 /// Bump when the algorithm changes, so cached results are redone.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 3;
 
 const TARGET_RATE: u32 = 11025;
 const N: usize = 1024;
@@ -181,39 +181,6 @@ impl Features {
     }
 
     pub fn finish(self) -> Analysis {
-        self.finish_with(None)
-    }
-
-    /// As [`finish`](Self::finish), taking beats and downbeats (seconds) from
-    /// the AI tracker when it has them; tempo, confidence and sections follow.
-    pub fn finish_with(self, ai: Option<(Vec<f32>, Vec<f32>)>) -> Analysis {
-        if let Some((beats, downbeats)) = ai.filter(|(b, _)| b.len() >= 16) {
-            let n = self.flux.len();
-            let to_frame = |t: f32| (((t * self.sr) as usize).saturating_sub(N * 3 / 4) / HOP).min(n.saturating_sub(1));
-            let db_frames: Vec<usize> = downbeats.iter().map(|&t| to_frame(t)).collect();
-            let sections = find_sections(&db_frames, n, &self);
-            let (first, last) = (beats[0] as f64, beats[beats.len() - 1] as f64);
-            let period = crate::mix::fit_period(&beats, first, last).unwrap_or(0.5);
-            // How regular the beat is: the share of beat gaps within 5% of the
-            // tempo, scaled so the old "usable" mark (1.5) is 15% regular.
-            // (A gap of a whole number of beats is a quiet patch, not a wobble.)
-            let regular = beats
-                .windows(2)
-                .filter(|w| {
-                    let k = (w[1] - w[0]) as f64 / period;
-                    k.round() >= 1.0 && (k - k.round()).abs() < 0.05 * k.round()
-                })
-                .count() as f32
-                / (beats.len() - 1) as f32;
-            return Analysis {
-                version: VERSION,
-                bpm: (60.0 / period) as f32,
-                confidence: 10.0 * regular,
-                beats,
-                downbeats,
-                sections,
-            };
-        }
         let fps = self.fps();
         let n = self.flux.len();
         if n < (fps * 4.0) as usize {
@@ -645,9 +612,6 @@ pub fn analyse_file(path: &Path) -> Result<Analysis> {
         }
     }
     let mut feats = Features::new(rate);
-    // The AI tracker needs the audio itself: kept for songs, not hour-long mixes.
-    let keep = (std::env::var_os("JB_NO_AI").is_none() && beat_ai::available()).then_some(rate as usize * 60 * 20);
-    let mut mono: Vec<f32> = Vec::new();
     'outer: loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -679,24 +643,21 @@ pub fn analyse_file(path: &Path) -> Result<Analysis> {
             count = count.min(limit.saturating_sub(out_frames) as usize);
         }
         for frame in sb.samples().chunks(ch).skip(first).take(count) {
-            let m = frame.iter().sum::<f32>() / ch as f32;
-            feats.push(m);
-            if keep.is_some_and(|k| mono.len() < k) {
-                mono.push(m);
-            }
+            feats.push(frame.iter().sum::<f32>() / ch as f32);
         }
         out_frames += count as u64;
         if limit_frames.is_some_and(|limit| out_frames >= limit) {
             break 'outer;
         }
     }
-    let ai = keep.filter(|&k| mono.len() < k).and_then(|_| beat_ai::track(&mono, rate));
-    Ok(feats.finish_with(ai))
+    Ok(feats.finish())
 }
 
 /// Beat This! (Foscarin, Schlüter & Widmer, ISMIR 2024; MIT): a transformer
-/// that marks beats and downbeats far more reliably than onset autocorrelation.
-/// Its two ONNX models live in a `models` folder beside the app.
+/// that marks beats and downbeats far more precisely than onset autocorrelation.
+/// Too slow for a whole library (seconds a song), so the mixer runs it only on
+/// the stretches of two songs that will overlap, as a second opinion on the
+/// beat. Its two ONNX models live in a `models` folder beside the app.
 pub mod beat_ai {
     use beat_this::{BeatThis, RtenRuntime};
     use std::path::PathBuf;
@@ -732,8 +693,28 @@ pub mod beat_ai {
         })
     }
 
+    /// The models are there (and JB_NO_AI, for tests, isn't set).
     pub fn available() -> bool {
-        tracker().is_some()
+        std::env::var_os("JB_NO_AI").is_none() && tracker().is_some()
+    }
+
+    /// Two threads, so a mix being planned never starves playback or visuals.
+    fn pool() -> Option<&'static rayon::ThreadPool> {
+        static P: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+        P.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(2).thread_name(|i| format!("beat-ai-{i}")).build().ok())
+            .as_ref()
+    }
+
+    /// Beats and downbeats (song seconds) in `secs` of a song from `start`.
+    pub fn track_clip(path: &std::path::Path, start: f64, secs: f64) -> Option<(Vec<f32>, Vec<f32>)> {
+        if !available() {
+            return None;
+        }
+        let start = start.max(0.0);
+        let (rate, mono) = crate::engine::decode_clip(path, start, secs)?;
+        let (b, d) = pool()?.install(|| track(&mono, rate))?;
+        let shift = |v: Vec<f32>| v.into_iter().map(|t| t + start as f32).collect();
+        Some((shift(b), shift(d)))
     }
 
     /// Beats and downbeats (seconds) in mono audio, each placed between the

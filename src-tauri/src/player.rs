@@ -370,19 +370,27 @@ impl Player {
         };
         let p = self.clone();
         std::thread::spawn(move || {
-            let plan = p.make_plan(key.0, key.1, key.2, key.3 as f64);
-            let mut st = p.lock();
-            if st.mix_key == Some(key) {
-                st.mix_set = plan.is_some();
-                if let Some(e) = &p.engine {
-                    e.set_mix(plan);
+            let install = |plan: Option<crate::mix::MixPlan>| {
+                let mut st = p.lock();
+                if st.mix_key == Some(key) {
+                    st.mix_set = plan.is_some();
+                    if let Some(e) = &p.engine {
+                        e.set_mix(plan);
+                    }
                 }
-            }
+            };
+            // First a plain fade, ready in a moment, so a skip to the end of the
+            // song while the full plan is worked out still mixes; then the
+            // checked beat-match (a few seconds) takes its place.
+            install(p.make_plan(key.0, key.1, key.2, -1.0, false));
+            install(p.make_plan(key.0, key.1, key.2, key.3 as f64, true));
         });
     }
 
     /// Beat grids for both songs (cached, else analysed now), then the plan.
-    fn make_plan(&self, from: i64, to: i64, style: MixStyle, max_bpm: f64) -> Option<crate::mix::MixPlan> {
+    /// `checked`: verify a beat-match against the kicks and Beat This! (seconds
+    /// of work); else just the plan from the saved grids.
+    fn make_plan(&self, from: i64, to: i64, style: MixStyle, max_bpm: f64, checked: bool) -> Option<crate::mix::MixPlan> {
         use crate::mix;
         let info = |id: i64| -> Option<(Option<crate::analysis::Analysis>, f64, String)> {
             let (path, dur, _) = self.db.track_file(id).ok()??;
@@ -394,6 +402,9 @@ impl Player {
         let (a, da, pa) = info(from)?;
         let (b, db, pb) = info(to)?;
         let (pa, pb) = (std::path::Path::new(&pa), std::path::Path::new(&pb));
+        if !checked {
+            return mix::plan((from, a.as_ref(), da), (to, b.as_ref(), db), style, max_bpm);
+        }
         mix::plan_checked((from, a.as_ref(), da, pa), (to, b.as_ref(), db, pb), style, max_bpm).map(|p| p.0)
     }
 

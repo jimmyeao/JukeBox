@@ -413,11 +413,26 @@ fn seek_to(a: &mut Active, start: f64) -> f64 {
     offset
 }
 
+/// Move a freshly opened song to `start` by decoding from its beginning and
+/// dropping what comes before, rather than seeking. Slower, but exact: some
+/// MP3s seek a frame or three (26-80 ms) away from where they play from the
+/// start, which is where every beat grid was measured. Cue-sheet segments
+/// still seek to their own start.
+fn skip_to(a: &mut Active, start: f64) -> f64 {
+    if a.seg_start > 0.0 || start <= 0.0 {
+        return seek_to(a, start);
+    }
+    a.skip_frames = (start * a.rate as f64).round() as u64;
+    a.limit_frames = cue_limit_from_position(a.segment_frames, a.rate, start);
+    a.pos0 = start;
+    start
+}
+
 /// `secs` of a song from `start`, as mono at its own rate (for lining up kicks).
 pub fn decode_clip(path: &std::path::Path, start: f64, secs: f64) -> Option<(u32, Vec<f32>)> {
     let mut a = open_track(&TrackRef { id: 0, path: path.to_path_buf() }).ok()?;
     let from = start.max(0.0);
-    seek_to(&mut a, from);
+    skip_to(&mut a, from);
     let rate = a.rate;
     // Before the start of the song: silence.
     let mut mono = vec![0.0f32; ((from - start) * rate as f64) as usize];
@@ -431,7 +446,9 @@ pub fn decode_clip(path: &std::path::Path, start: f64, secs: f64) -> Option<(u32
                     break;
                 }
             }
-            Got::Nothing => misses += 1,
+            // (Packets dropped on the way to `start` aren't misses.)
+            Got::Nothing if a.skip_frames == 0 => misses += 1,
+            Got::Nothing => {}
             Got::End => break,
         }
     }
@@ -815,14 +832,42 @@ impl DecoderThread {
         if heard < plan.out_at {
             return;
         }
+        let late = heard - plan.out_at;
+        let left = plan.end - heard;
+        // Well past the mix point (a skip, or a plan that came late): a beat-match
+        // moves on to the next bar line still ahead, the incoming song as many
+        // bars on, so it stays on the beat; with too little music left for two
+        // bars, a short fade over what remains; under two seconds, none at all.
+        let mut fade_now = false;
+        if late > 0.25 {
+            let bar = plan.beat * 4.0;
+            if plan.matched {
+                let k = (late / bar).ceil();
+                let at = plan.out_at + k * bar;
+                let len = plan.len.min(((plan.end - at) / bar).floor() * bar);
+                if len >= 2.0 * bar {
+                    let mut p = plan.clone();
+                    (p.out_at, p.in_at, p.len) = (at, plan.in_at + k * bar * plan.speed, len);
+                    log::info!("mix {}->{}: skipped past it, now from {at:.1}s over {len:.1}s", plan.from, plan.to);
+                    *self.sh.mix_plan.lock().unwrap() = Some(p);
+                    return;
+                }
+            }
+            if left < 2.0 {
+                *self.sh.mix_plan.lock().unwrap() = None;
+                return; // plays straight on into the next song
+            }
+            fade_now = true;
+        }
         *self.sh.mix_plan.lock().unwrap() = None;
         let Some(t) = (self.hooks.next)() else { return };
-        // The queue changed since planning: still mix, but plainly.
-        let (in_at, speed, len, beat) = if t.id == plan.to {
-            let late = heard - plan.out_at;
-            (plan.in_at + late * plan.speed, plan.speed, plan.len - late, plan.beat)
+        let (in_at, speed, len, beat) = if t.id != plan.to {
+            // The queue changed since planning: still mix, but plainly.
+            (0.0, 1.0, plan.len.min(8.0).min(left.max(0.5)), 0.5)
+        } else if fade_now {
+            (plan.in_at, 1.0, left.min(6.0), 0.5)
         } else {
-            (0.0, 1.0, plan.len.min(8.0), 0.5)
+            (plan.in_at + late * plan.speed, plan.speed, plan.len - late, plan.beat)
         };
         let mut inc = match open_track(&t) {
             Ok(a) => a,
@@ -832,7 +877,12 @@ impl DecoderThread {
                 return;
             }
         };
-        seek_to(&mut inc, in_at);
+        // Exact, as the plan was measured; an entry point is rarely far in.
+        if in_at < 120.0 {
+            skip_to(&mut inc, in_at);
+        } else {
+            seek_to(&mut inc, in_at);
+        }
         let Some(lane) = Lane::new(inc.rate, self.out_rate, speed) else {
             (self.hooks.requeue)(vec![t.id]);
             return;
@@ -1199,7 +1249,7 @@ mod tests {
                 beat: 0.1,
                 matched: true,
                 why: "",
-                steady: true,
+                end: 100.0,
             })),
             pending: Mutex::new(None),
         });
@@ -1236,6 +1286,78 @@ mod tests {
         let at = first_b.at as f64 / rate as f64;
         assert!((at - (out_at + overlap / 2.0)).abs() < 0.1, "B took over at {at:.2}s");
         assert!(sh.pending.lock().unwrap().is_none());
+    }
+
+    /// A skip past the mix point: the beat-match moves on to the next bar line;
+    /// skipped to the last second, the song plays straight on into the next.
+    #[test]
+    fn a_skip_past_the_mix_point_still_mixes_on_the_bar() {
+        let (Some(a), Some(b)) = (fixture("a.flac"), fixture("b.flac")) else {
+            return;
+        };
+        let rate = 44100u32;
+        let len_a = render(&["a.flac"], rate).unwrap().len() as f64 / rate as f64;
+        let (out_at, beat) = (len_a * 0.3, 0.05);
+        let bar = 4.0 * beat;
+        let overlap = 8.0 * bar;
+        // Returns when B became audible, in seconds of output.
+        let run = |start: f64| -> f64 {
+            let (prod, _cons) = rtrb::RingBuffer::<f32>::new(rate as usize * OUT_CH * 60);
+            let sh = Arc::new(Shared {
+                played: AtomicU64::new(0),
+                paused: AtomicBool::new(false),
+                volume: AtomicU32::new(1f32.to_bits()),
+                flush_req: AtomicU64::new(0),
+                flush_ack: AtomicU64::new(0),
+                boundaries: Mutex::new(VecDeque::new()),
+                end_at: AtomicU64::new(u64::MAX),
+                tap_on: AtomicBool::new(false),
+                tap: Mutex::new(None),
+                mix_plan: Mutex::new(Some(MixPlan {
+                    from: 0,
+                    to: 1,
+                    out_at,
+                    len: overlap,
+                    in_at: 0.0,
+                    speed: 1.0,
+                    style: crate::mix::MixStyle::Blend,
+                    beat,
+                    matched: true,
+                    why: "",
+                    end: len_a,
+                })),
+                pending: Mutex::new(None),
+            });
+            let next = Mutex::new(Some(TrackRef { id: 1, path: b.clone() }));
+            let hooks = Hooks {
+                next: Box::new(move || next.lock().unwrap().take()),
+                requeue: Box::new(|_| {}),
+                error: Box::new(|_, m| panic!("decode error: {m}")),
+            };
+            let mut d = DecoderThread::new(sh.clone(), prod, rate, 2, hooks);
+            d.handle(Cmd::Load { track: TrackRef { id: 0, path: a.clone() }, start, play: true, requeue_current: false });
+            let mut guard = 0;
+            while d.cur.is_some() || d.mix.is_some() {
+                d.decode_step();
+                guard += 1;
+                assert!(guard < 1_000_000, "decoder never finished");
+            }
+            let bs = sh.boundaries.lock().unwrap();
+            bs.iter().find(|x| x.track_id == 1).expect("B became audible").at as f64 / rate as f64
+        };
+        // Half a second late: the mix starts 3 bars on (the next bar line),
+        // over as many whole bars as fit before A's end; B takes over halfway.
+        let start = out_at + 0.5;
+        let at = out_at + 3.0 * bar;
+        let len = overlap.min(((len_a - at) / bar).floor() * bar);
+        assert!(len >= 2.0 * bar, "fixture too short ({len_a:.2}s) for this test");
+        let want = (at - start) + len / 2.0;
+        let got = run(start);
+        assert!((got - want).abs() < 0.05, "B took over at {got:.2}s, expected {want:.2}s");
+        // Under two bars and two seconds of music left: no mix, B follows A's end.
+        let left = 1.5 * bar;
+        let got = run(len_a - left);
+        assert!((got - left).abs() < 0.05, "B came in at {got:.2}s, expected at A's end ({left:.2}s)");
     }
 
     #[test]
