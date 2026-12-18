@@ -3,7 +3,8 @@
 //! The full state is broadcast as `player://state` 4× a second.
 
 use crate::db::Db;
-use crate::engine::{Engine, Hooks, TrackRef};
+use crate::engine::{Engine, Hooks, Status, TrackRef};
+use crate::mix::MixStyle;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -48,6 +49,12 @@ struct PState {
     skip_history_once: bool,
     volume: f32,
     auto_dj: bool,
+    /// DJ-style transitions between songs.
+    mix_on: bool,
+    mix_style: Option<MixStyle>,
+    /// The transition last planned (from, to, style), and whether a plan was set.
+    mix_key: Option<(i64, i64, MixStyle)>,
+    mix_set: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -64,6 +71,8 @@ pub struct PlayerState {
     pub position: f64,
     pub auto_dj: bool,
     pub audio_ok: bool,
+    pub mix: bool,
+    pub mix_style: MixStyle,
 }
 
 pub struct Player {
@@ -80,6 +89,8 @@ impl Player {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.7f32);
         let auto_dj = db.setting("auto_dj").map(|v| v != "0").unwrap_or(true);
+        let mix_on = db.setting("dj_mix").is_some_and(|v| v == "1");
+        let mix_style = MixStyle::parse(&db.setting("dj_mix_style").unwrap_or_default());
         let player = Arc::new_cyclic(|weak: &Weak<Player>| {
             let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
             let hooks = Hooks {
@@ -122,6 +133,8 @@ impl Player {
                 st: Mutex::new(PState {
                     volume,
                     auto_dj,
+                    mix_on,
+                    mix_style: Some(mix_style),
                     ..Default::default()
                 }),
                 db: db.clone(),
@@ -156,20 +169,7 @@ impl Player {
         let mut st = self.lock();
         let id = match st.queue.pop_front() {
             Some(item) => item.id,
-            None if st.auto_dj => {
-                let genre = st
-                    .tail
-                    .or(st.current)
-                    .and_then(|t| self.db.track_file(t).ok().flatten())
-                    .map(|x| x.2);
-                let mut avoid: Vec<i64> = st.history.iter().rev().take(50).copied().collect();
-                avoid.extend(st.current);
-                avoid.extend(st.tail);
-                self.db
-                    .random_track(genre.as_deref(), &avoid)
-                    .ok()
-                    .flatten()?
-            }
+            None if st.auto_dj => self.auto_pick(&st)?,
             None => return None,
         };
         st.tail = Some(id);
@@ -177,8 +177,97 @@ impl Player {
         self.track_ref(id)
     }
 
+    /// Auto-DJ's next song: same genre as the last one, not played lately.
+    fn auto_pick(&self, st: &PState) -> Option<i64> {
+        let genre = st
+            .tail
+            .or(st.current)
+            .and_then(|t| self.db.track_file(t).ok().flatten())
+            .map(|x| x.2);
+        let mut avoid: Vec<i64> = st.history.iter().rev().take(50).copied().collect();
+        avoid.extend(st.current);
+        avoid.extend(st.tail);
+        avoid.extend(st.queue.iter().map(|q| q.id));
+        self.db.random_track(genre.as_deref(), &avoid).ok().flatten()
+    }
+
+    /// Keep the engine's mix plan in step with what's playing and what's next.
+    fn plan_mix(self: &Arc<Self>, status: &Status) {
+        let Some(e) = &self.engine else { return };
+        let (from, to, style) = {
+            let mut st = self.lock();
+            let clear = |st: &mut PState| {
+                if st.mix_key.take().is_some() {
+                    e.set_mix(None);
+                }
+            };
+            if !st.mix_on {
+                return clear(&mut st);
+            }
+            // The song being decoded now: the last one ahead, else the audible one.
+            let Some(from) = status.upcoming.last().copied().or(status.current) else {
+                return clear(&mut st);
+            };
+            // With an empty queue, Auto-DJ picks its next song now so it can be mixed in.
+            if st.queue.is_empty() && st.auto_dj {
+                if let Some(id) = self.auto_pick(&st) {
+                    st.queue.push_back(QItem::plain(id));
+                }
+            }
+            let Some(to) = st.queue.front().map(|q| q.id) else {
+                return clear(&mut st);
+            };
+            let style = st.mix_style.unwrap_or(MixStyle::Blend);
+            let key = (from, to, style);
+            // Re-plan when the pair changes, or a plan was used up (a mix that was cancelled).
+            if st.mix_key == Some(key) && (!st.mix_set || e.has_mix()) {
+                return;
+            }
+            st.mix_key = Some(key);
+            st.mix_set = false;
+            (from, to, style)
+        };
+        let p = self.clone();
+        std::thread::spawn(move || {
+            let plan = p.make_plan(from, to, style);
+            let mut st = p.lock();
+            if st.mix_key == Some((from, to, style)) {
+                st.mix_set = plan.is_some();
+                if let Some(e) = &p.engine {
+                    e.set_mix(plan);
+                }
+            }
+        });
+    }
+
+    /// Beat grids for both songs (cached, else analysed now), then the plan.
+    fn make_plan(&self, from: i64, to: i64, style: MixStyle) -> Option<crate::mix::MixPlan> {
+        use crate::analysis;
+        let info = |id: i64| -> Option<(Option<analysis::Analysis>, f64)> {
+            let (path, dur, _) = self.db.track_file(id).ok()??;
+            if self.db.track_is_video(id) {
+                return None; // music videos keep their hard cuts
+            }
+            let cached = self
+                .db
+                .analysis(id, analysis::VERSION)
+                .and_then(|j| serde_json::from_str(&j).ok());
+            let a = cached.or_else(|| {
+                let a = analysis::analyse_file(std::path::Path::new(&path)).ok()?;
+                if let Ok(j) = serde_json::to_string(&a) {
+                    let _ = self.db.save_analysis(id, analysis::VERSION, &j);
+                }
+                Some(a)
+            });
+            Some((a, dur))
+        };
+        let (a, da) = info(from)?;
+        let (b, db) = info(to)?;
+        crate::mix::plan((from, a.as_ref(), da), (to, b.as_ref(), db), style)
+    }
+
     /// Track the audible track, keep history and play counts, broadcast state.
-    fn tick(&self) {
+    fn tick(self: &Arc<Self>) {
         let Some(e) = &self.engine else { return };
         let status = e.status();
         {
@@ -199,6 +288,7 @@ impl Player {
                 }
             }
         }
+        self.plan_mix(&status);
         let _ = self.app.emit("player://state", self.state());
     }
 
@@ -227,6 +317,8 @@ impl Player {
             position: status.map(|s| s.position).unwrap_or(0.0),
             auto_dj: st.auto_dj,
             audio_ok: ok,
+            mix: st.mix_on,
+            mix_style: st.mix_style.unwrap_or(MixStyle::Blend),
         }
     }
 
@@ -423,6 +515,14 @@ impl Player {
         self.lock().volume = v;
         self.db.set_setting("volume", &format!("{v:.3}"));
         Ok(())
+    }
+
+    pub fn set_mix(&self, on: bool, style: MixStyle) {
+        let mut st = self.lock();
+        st.mix_on = on;
+        st.mix_style = Some(style);
+        self.db.set_setting("dj_mix", if on { "1" } else { "0" });
+        self.db.set_setting("dj_mix_style", style.as_str());
     }
 
     pub fn set_auto_dj(&self, on: bool) {

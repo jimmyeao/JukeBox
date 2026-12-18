@@ -84,6 +84,8 @@ export type PlayerState = {
   volume: number;
   position: number;
   autoDj: boolean;
+  mix: boolean;
+  mixStyle: "blend" | "filter";
   audioOk: boolean;
 };
 
@@ -155,6 +157,7 @@ export const api = {
   seek: (secs: number) => invoke<void>("player_seek", { secs }),
   volume: (volume: number) => invoke<void>("player_volume", { volume }),
   autoDj: (on: boolean) => invoke<void>("player_auto_dj", { on }),
+  mix: (on: boolean, style: "blend" | "filter") => invoke<void>("player_mix", { on, style }),
 
   lookup: () => invoke<LookupStatus>("lookup_status"),
   lookupEnable: (on: boolean) => invoke<void>("lookup_enable", { on }),

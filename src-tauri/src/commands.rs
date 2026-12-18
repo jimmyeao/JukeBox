@@ -209,6 +209,12 @@ pub fn player_volume(p: Pl, party: Pa, volume: f32) -> Result<(), String> {
     p.set_volume(volume)
 }
 #[tauri::command]
+pub fn player_mix(p: Pl, party: Pa, on: bool, style: String) -> Result<(), String> {
+    party.require_host()?;
+    p.set_mix(on, crate::mix::MixStyle::parse(&style));
+    Ok(())
+}
+#[tauri::command]
 pub fn player_auto_dj(p: Pl, party: Pa, on: bool) -> Result<(), String> {
     party.require_host()?;
     p.set_auto_dj(on);

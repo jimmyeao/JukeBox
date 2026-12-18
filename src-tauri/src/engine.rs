@@ -14,6 +14,7 @@
 use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender};
+use crate::mix::{Lane, MixPlan, Mixer};
 use rubato::{FftFixedIn, Resampler};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -82,6 +83,10 @@ struct Shared {
     /// Copy of what's heard (mono, before volume) for the visualiser, while it's on.
     tap_on: AtomicBool,
     tap: Mutex<Option<rtrb::Consumer<f32>>>,
+    /// How to mix out of the song being decoded into the next (None: gapless).
+    mix_plan: Mutex<Option<MixPlan>>,
+    /// The incoming song during the first half of a mix (it has no boundary yet).
+    pending: Mutex<Option<i64>>,
 }
 
 pub struct Engine {
@@ -111,6 +116,8 @@ impl Engine {
             end_at: AtomicU64::new(u64::MAX),
             tap_on: AtomicBool::new(false),
             tap: Mutex::new(None),
+            mix_plan: Mutex::new(None),
+            pending: Mutex::new(None),
         });
         let (tx, rx) = crossbeam_channel::unbounded();
         let (rate_tx, rate_rx) = crossbeam_channel::bounded(1);
@@ -177,6 +184,14 @@ impl Engine {
         None
     }
 
+    /// How to mix out of the current song into the next; None plays gaplessly.
+    pub fn set_mix(&self, plan: Option<MixPlan>) {
+        *self.shared.mix_plan.lock().unwrap() = plan;
+    }
+    pub fn has_mix(&self) -> bool {
+        self.shared.mix_plan.lock().unwrap().is_some()
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.shared
             .volume
@@ -191,11 +206,12 @@ impl Engine {
         }
         let ended = played >= self.shared.end_at.load(Ordering::Acquire);
         let cur = b.front().filter(|x| x.at <= played && !ended).copied();
-        let upcoming = b
+        let mut upcoming: Vec<i64> = b
             .iter()
             .filter(|x| x.at > played)
             .map(|x| x.track_id)
             .collect();
+        upcoming.extend(*self.shared.pending.lock().unwrap());
         Status {
             current: cur.map(|c| c.track_id),
             position: cur
@@ -290,6 +306,124 @@ struct Active {
     segment_frames: Option<u64>,
     /// Frames remaining before the cue segment end, measured from the current seek position.
     limit_frames: Option<u64>,
+    /// Position in the song where `out_frames` started counting.
+    pos0: f64,
+}
+
+impl Active {
+    /// Position in the song of the next frame to decode.
+    fn pos(&self) -> f64 {
+        self.pos0 + self.out_frames as f64 / self.rate as f64
+    }
+}
+
+/// One packet's worth of audio from a song.
+enum Got {
+    /// Source rate, left, right, and whether the song ends here.
+    Audio(u32, Vec<f32>, Vec<f32>, bool),
+    Nothing,
+    End,
+}
+
+/// Read and decode the next packet (cue limits and seek trimming applied).
+fn read(cur: &mut Active) -> Got {
+    let packet = match cur.format.next_packet() {
+        Ok(p) => p,
+        Err(SymError::IoError(_)) | Err(SymError::ResetRequired) => return Got::End,
+        Err(e) => {
+            log::warn!("read error: {e}");
+            return Got::End;
+        }
+    };
+    if packet.track_id() != cur.track {
+        return Got::Nothing;
+    }
+    let decoded = match cur.decoder.decode(&packet) {
+        Ok(d) => d,
+        Err(SymError::DecodeError(e)) => {
+            log::debug!("decode error (skipped packet): {e}");
+            return Got::Nothing;
+        }
+        Err(e) => {
+            log::warn!("decoder failed: {e}");
+            return Got::End;
+        }
+    };
+    let spec = *decoded.spec();
+    let ch = spec.channels.count();
+    let mut sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+    sb.copy_interleaved_ref(decoded);
+    let s = sb.samples();
+    let mut frames = s.len() / ch.max(1);
+    let mut start = 0usize;
+    if cur.skip_frames > 0 {
+        let k = (cur.skip_frames as usize).min(frames);
+        start = k;
+        frames -= k;
+        cur.skip_frames -= k as u64;
+    }
+    let mut at_end = false;
+    if let Some(limit) = cur.limit_frames {
+        let left = limit.saturating_sub(cur.out_frames) as usize;
+        if frames > left {
+            frames = left;
+            at_end = true;
+        }
+    }
+    if frames == 0 {
+        if at_end || cur.limit_frames.is_some_and(|l| cur.out_frames >= l) {
+            return Got::End;
+        }
+        return Got::Nothing;
+    }
+    cur.out_frames += frames as u64;
+    at_end = at_end || cur.limit_frames.is_some_and(|l| cur.out_frames >= l);
+    let (mut l, mut r) = (Vec::with_capacity(frames), Vec::with_capacity(frames));
+    for f in start..start + frames {
+        let a = s[f * ch];
+        let b = if ch > 1 { s[f * ch + 1] } else { a };
+        l.push(a);
+        r.push(b);
+    }
+    Got::Audio(cur.rate, l, r, at_end)
+}
+
+/// Seek a freshly opened song to `start` seconds; returns where it landed.
+fn seek_to(a: &mut Active, start: f64) -> f64 {
+    let mut offset = 0.0;
+    let target = a.seg_start + start;
+    if target > 0.0 {
+        if let Ok(s) = a.format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: Time::from(target),
+                track_id: Some(a.track),
+            },
+        ) {
+            a.decoder.reset();
+            a.skip_frames = s.required_ts.saturating_sub(s.actual_ts);
+            offset = start;
+        }
+    }
+    a.limit_frames = cue_limit_from_position(a.segment_frames, a.rate, offset);
+    a.pos0 = offset;
+    offset
+}
+
+/// A transition in progress: both songs decode, the mixer joins them.
+struct MixState {
+    inc: Active,
+    lane: Lane,
+    /// Output-rate frames waiting: outgoing (a) and incoming (b).
+    a: [VecDeque<f32>; 2],
+    b: [VecDeque<f32>; 2],
+    mixer: Mixer,
+    out_ended: bool,
+    in_ended: bool,
+    /// The incoming song is now the audible one (boundary pushed).
+    switched: bool,
+    /// Incoming output frames still to drop (the resampler's start-up delay).
+    skip_b: usize,
 }
 
 fn open_track(t: &TrackRef) -> Result<Active> {
@@ -348,6 +482,7 @@ fn open_track(t: &TrackRef) -> Result<Active> {
         out_frames: 0,
         segment_frames: limit_frames,
         limit_frames,
+        pos0: 0.0,
     })
 }
 
@@ -369,6 +504,11 @@ struct DecoderThread {
     rs: Option<(u32, FftFixedIn<f32>)>,
     rs_in: [Vec<f32>; 2],
     scratch: Vec<f32>,
+    /// After a mix, the song keeps playing through its variable-speed lane.
+    lane: Option<Lane>,
+    mix: Option<MixState>,
+    /// Output frame of the last position re-sync while the speed is off 1.
+    resync_at: u64,
 }
 
 const RS_CHUNK: usize = 1024;
@@ -385,6 +525,9 @@ impl DecoderThread {
             rs: None,
             rs_in: [Vec::new(), Vec::new()],
             scratch: Vec::new(),
+            lane: None,
+            mix: None,
+            resync_at: 0,
         }
     }
 
@@ -475,6 +618,7 @@ impl DecoderThread {
                             0.0
                         }
                     };
+                    cur.pos0 = offset;
                     self.push_boundary(id, offset);
                 }
             }
@@ -487,6 +631,7 @@ impl DecoderThread {
 
     /// Throw away buffered audio. Tracks decoded ahead go back to the queue.
     fn flush(&mut self, requeue_current: bool) {
+        let incoming = self.cancel_mix();
         let played_before = self.sh.played.load(Ordering::Acquire);
         let req = self.sh.flush_req.fetch_add(1, Ordering::AcqRel) + 1;
         // Wait for the callback to drain (it runs every few ms, even when paused).
@@ -507,6 +652,8 @@ impl DecoderThread {
             dropped.extend(b.iter().filter(|x| x.at > played).map(|x| x.track_id));
             b.clear();
         }
+        dropped.extend(incoming);
+        self.lane = None;
         self.written = played;
         self.sh.end_at.store(u64::MAX, Ordering::Release);
         self.rs = None;
@@ -528,22 +675,7 @@ impl DecoderThread {
     fn start_track(&mut self, t: TrackRef, start: f64) -> bool {
         match open_track(&t) {
             Ok(mut a) => {
-                let mut offset = 0.0;
-                let target = a.seg_start + start;
-                if target > 0.0 {
-                    if let Ok(s) = a.format.seek(
-                        SeekMode::Accurate,
-                        SeekTo::Time {
-                            time: Time::from(target),
-                            track_id: Some(a.track),
-                        },
-                    ) {
-                        a.decoder.reset();
-                        a.skip_frames = s.required_ts.saturating_sub(s.actual_ts);
-                        offset = start;
-                    }
-                }
-                a.limit_frames = cue_limit_from_position(a.segment_frames, a.rate, start);
+                let offset = seek_to(&mut a, start);
                 self.cur = Some(a);
                 self.push_boundary(t.id, offset);
                 true
@@ -558,6 +690,12 @@ impl DecoderThread {
 
     /// Move to the next track from the queue owner (skipping unplayable ones).
     fn advance(&mut self) {
+        // A song that came in on a mix has its own resampler; finish it off.
+        if let Some(mut lane) = self.lane.take() {
+            let mut o = [Vec::new(), Vec::new()];
+            lane.drain(&mut o);
+            self.write(&o[0], &o[1]);
+        }
         for _ in 0..20 {
             match (self.hooks.next)() {
                 Some(t) => {
@@ -575,71 +713,269 @@ impl DecoderThread {
     }
 
     fn decode_step(&mut self) {
+        if self.mix.is_some() {
+            return self.mix_step();
+        }
+        self.maybe_start_mix();
+        if self.mix.is_some() {
+            return;
+        }
         let Some(cur) = self.cur.as_mut() else { return };
-        let packet = match cur.format.next_packet() {
-            Ok(p) => p,
-            Err(SymError::IoError(_)) | Err(SymError::ResetRequired) => {
-                return self.advance();
-            }
-            Err(e) => {
-                log::warn!("read error: {e}");
-                return self.advance();
-            }
-        };
-        if packet.track_id() != cur.track {
-            return;
-        }
-        let decoded = match cur.decoder.decode(&packet) {
-            Ok(d) => d,
-            Err(SymError::DecodeError(e)) => {
-                log::debug!("decode error (skipped packet): {e}");
-                return;
-            }
-            Err(e) => {
-                log::warn!("decoder failed: {e}");
-                return self.advance();
-            }
-        };
-        let spec = *decoded.spec();
-        let ch = spec.channels.count();
-        let mut sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        sb.copy_interleaved_ref(decoded);
-        let s = sb.samples();
-        let mut frames = s.len() / ch.max(1);
-        let mut start = 0usize;
-        if cur.skip_frames > 0 {
-            let k = (cur.skip_frames as usize).min(frames);
-            start = k;
-            frames -= k;
-            cur.skip_frames -= k as u64;
-        }
-        let mut at_end = false;
-        if let Some(limit) = cur.limit_frames {
-            let left = limit.saturating_sub(cur.out_frames) as usize;
-            if frames > left {
-                frames = left;
-                at_end = true;
+        match read(cur) {
+            Got::Nothing => {}
+            Got::End => self.advance(),
+            Got::Audio(rate, l, r, end) => {
+                self.play_cur(rate, l, r);
+                if end {
+                    self.advance();
+                }
             }
         }
-        if frames == 0 {
-            if at_end || cur.limit_frames.is_some_and(|l| cur.out_frames >= l) {
-                self.advance();
+    }
+
+    /// The current song's audio, through its lane if it came in on a mix.
+    fn play_cur(&mut self, rate: u32, l: Vec<f32>, r: Vec<f32>) {
+        if let Some(lane) = self.lane.as_mut() {
+            let mut o = [Vec::new(), Vec::new()];
+            lane.push(&l, &r, &mut o);
+            let off_speed = lane.gliding();
+            self.write(&o[0], &o[1]);
+            // Positions assume normal speed: re-sync every half second until it is.
+            if self.mix.is_none() && (off_speed || self.resync_at > 0) {
+                if self.written >= self.resync_at + u64::from(self.out_rate / 2) || !off_speed {
+                    if let (Some(cur), Some(lane)) = (self.cur.as_ref(), self.lane.as_ref()) {
+                        let (id, pos) = (cur.id, cur.pos() - lane.lag());
+                        self.push_boundary(id, pos.max(0.0));
+                    }
+                    self.resync_at = if off_speed { self.written.max(1) } else { 0 };
+                }
             }
             return;
-        }
-        cur.out_frames += frames as u64;
-        at_end = at_end || cur.limit_frames.is_some_and(|l| cur.out_frames >= l);
-        let rate = cur.rate;
-        let (mut l, mut r) = (Vec::with_capacity(frames), Vec::with_capacity(frames));
-        for f in start..start + frames {
-            let a = s[f * ch];
-            let b = if ch > 1 { s[f * ch + 1] } else { a };
-            l.push(a);
-            r.push(b);
         }
         self.feed(rate, l, r);
-        if at_end {
+    }
+
+    /// Seconds of the current song decoded but not yet written out.
+    fn cur_lag(&self) -> f64 {
+        if let Some(lane) = &self.lane {
+            return lane.lag();
+        }
+        match (&self.rs, &self.cur) {
+            (Some((rate, rs)), _) => {
+                self.rs_in[0].len() as f64 / *rate as f64 + rs.output_delay() as f64 / self.out_rate as f64
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// At the planned point in the outgoing song, bring the next one in.
+    fn maybe_start_mix(&mut self) {
+        let plan = {
+            let p = self.sh.mix_plan.lock().unwrap();
+            match (p.as_ref(), self.cur.as_ref()) {
+                (Some(p), Some(c)) if p.from == c.id => p.clone(),
+                _ => return,
+            }
+        };
+        let heard = self.cur.as_ref().map(|c| c.pos()).unwrap_or(0.0) - self.cur_lag();
+        if heard < plan.out_at {
+            return;
+        }
+        *self.sh.mix_plan.lock().unwrap() = None;
+        let Some(t) = (self.hooks.next)() else { return };
+        // The queue changed since planning: still mix, but plainly.
+        let (in_at, speed, len, beat) = if t.id == plan.to {
+            (plan.in_at + (heard - plan.out_at) * plan.speed, plan.speed, plan.len, plan.beat)
+        } else {
+            (0.0, 1.0, plan.len.min(8.0), 0.5)
+        };
+        let mut inc = match open_track(&t) {
+            Ok(a) => a,
+            Err(e) => {
+                log::warn!("cannot mix into {}: {e:#}", t.path.display());
+                (self.hooks.error)(t.id, format!("{e:#}"));
+                return;
+            }
+        };
+        seek_to(&mut inc, in_at);
+        let Some(lane) = Lane::new(inc.rate, self.out_rate, speed) else {
+            (self.hooks.requeue)(vec![t.id]);
+            return;
+        };
+        let rate = self.out_rate as f64;
+        let mixer = Mixer::new((len * rate) as u64, (beat * rate) as u64, plan.style, self.out_rate);
+        *self.sh.pending.lock().unwrap() = Some(t.id);
+        let skip_b = lane.delay();
+        self.mix = Some(MixState {
+            inc,
+            lane,
+            a: Default::default(),
+            b: Default::default(),
+            mixer,
+            out_ended: false,
+            in_ended: false,
+            switched: false,
+            skip_b,
+        });
+    }
+
+    fn mix_step(&mut self) {
+        let (need_a, out_ended) = {
+            let m = self.mix.as_ref().unwrap();
+            (m.a[0].len() <= m.b[0].len() || m.in_ended, m.out_ended)
+        };
+        if need_a && !out_ended {
+            let got = match self.cur.as_mut() {
+                Some(c) => read(c),
+                None => Got::End,
+            };
+            match got {
+                Got::Nothing => {}
+                Got::End => self.end_outgoing(),
+                Got::Audio(rate, l, r, end) => {
+                    self.play_cur(rate, l, r);
+                    if end {
+                        self.end_outgoing();
+                    }
+                }
+            }
+        } else {
+            let m = self.mix.as_mut().unwrap();
+            if !m.in_ended {
+                let mut o = [Vec::new(), Vec::new()];
+                match read(&mut m.inc) {
+                    Got::Nothing => {}
+                    Got::End => {
+                        m.in_ended = true;
+                        m.lane.drain(&mut o);
+                    }
+                    Got::Audio(_, l, r, end) => {
+                        m.lane.push(&l, &r, &mut o);
+                        if end {
+                            m.in_ended = true;
+                            m.lane.drain(&mut o);
+                        }
+                    }
+                }
+                let skip = m.skip_b.min(o[0].len());
+                m.skip_b -= skip;
+                m.b[0].extend(&o[0][skip..]);
+                m.b[1].extend(&o[1][skip..]);
+            }
+        }
+        self.mix_emit();
+    }
+
+    /// The outgoing song ran out during the mix: flush what its resampler holds.
+    fn end_outgoing(&mut self) {
+        if let Some(mut lane) = self.lane.take() {
+            let mut o = [Vec::new(), Vec::new()];
+            lane.drain(&mut o);
+            self.write(&o[0], &o[1]);
+        } else {
+            self.drain_resampler();
+        }
+        if let Some(m) = self.mix.as_mut() {
+            m.out_ended = true;
+        }
+    }
+
+    /// Mix the frames both sides have ready and write them out.
+    fn mix_emit(&mut self) {
+        let Some(m) = self.mix.as_mut() else { return };
+        // A side that has ended contributes silence.
+        if m.out_ended && m.a[0].len() < m.b[0].len() {
+            let n = m.b[0].len() - m.a[0].len();
+            m.a[0].extend(std::iter::repeat_n(0.0, n));
+            m.a[1].extend(std::iter::repeat_n(0.0, n));
+        }
+        if m.in_ended && m.b[0].len() < m.a[0].len() {
+            let n = m.a[0].len() - m.b[0].len();
+            m.b[0].extend(std::iter::repeat_n(0.0, n));
+            m.b[1].extend(std::iter::repeat_n(0.0, n));
+        }
+        if m.out_ended && m.in_ended && m.a[0].is_empty() {
+            return self.finish_mix();
+        }
+        let n = m.a[0].len().min(m.b[0].len());
+        let (mut l, mut r) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut switch_at = None;
+        for _ in 0..n {
+            if m.mixer.finished() {
+                break;
+            }
+            let a = (m.a[0].pop_front().unwrap(), m.a[1].pop_front().unwrap());
+            let b = (m.b[0].pop_front().unwrap(), m.b[1].pop_front().unwrap());
+            let (x, y) = m.mixer.frame(a, b);
+            l.push(x);
+            r.push(y);
+            if !m.switched && switch_at.is_none() && m.mixer.past_half() {
+                switch_at = Some(l.len());
+            }
+        }
+        let finished = m.mixer.finished();
+        match switch_at {
+            Some(k) => {
+                self.ring_write(&l[..k], &r[..k]);
+                self.switch_to_incoming();
+                self.ring_write(&l[k..], &r[k..]);
+            }
+            None => self.ring_write(&l, &r),
+        }
+        if finished {
+            self.finish_mix();
+        }
+    }
+
+    /// Halfway through a mix: the incoming song is now the one playing.
+    fn switch_to_incoming(&mut self) {
+        let Some(m) = self.mix.as_mut() else { return };
+        m.switched = true;
+        let buffered = m.b[0].len() as f64 * m.lane.speed_now() / self.out_rate as f64;
+        let pos = (m.inc.pos() - m.lane.lag() - buffered).max(0.0);
+        let id = m.inc.id;
+        *self.sh.pending.lock().unwrap() = None;
+        self.push_boundary(id, pos);
+    }
+
+    /// The mix is over: the incoming song carries on alone, gliding back to normal speed.
+    fn finish_mix(&mut self) {
+        let Some(mut m) = self.mix.take() else { return };
+        if !m.switched {
+            *self.sh.pending.lock().unwrap() = None;
+            let pos = (m.inc.pos() - m.lane.lag()).max(0.0);
+            self.push_boundary(m.inc.id, pos);
+        }
+        // Whatever the outgoing side had left goes; so does its resampler state.
+        self.rs = None;
+        self.rs_in = [Vec::new(), Vec::new()];
+        // The incoming frames already decoded, untouched now the mix is done.
+        let l: Vec<f32> = m.b[0].drain(..).collect();
+        let r: Vec<f32> = m.b[1].drain(..).collect();
+        self.ring_write(&l, &r);
+        m.lane.glide_to(1.0, 8.0);
+        self.resync_at = self.written.max(1);
+        let ended = m.in_ended;
+        self.cur = Some(m.inc);
+        self.lane = Some(m.lane);
+        if ended {
+            self.cur = None;
+            self.lane = None;
             self.advance();
+        }
+    }
+
+    /// Stop a mix early (skip, seek, load). Returns the incoming song if it
+    /// never became audible, so it can go back to the queue.
+    fn cancel_mix(&mut self) -> Option<i64> {
+        let m = self.mix.take()?;
+        *self.sh.pending.lock().unwrap() = None;
+        if m.switched {
+            self.cur = Some(m.inc);
+            self.lane = Some(m.lane);
+            None
+        } else {
+            Some(m.inc.id)
         }
     }
 
@@ -689,7 +1025,17 @@ impl DecoderThread {
         }
     }
 
+    /// Outgoing audio: into the mix while one is running, else straight out.
     fn write(&mut self, l: &[f32], r: &[f32]) {
+        if let Some(m) = self.mix.as_mut() {
+            m.a[0].extend(l);
+            m.a[1].extend(r);
+            return;
+        }
+        self.ring_write(l, r);
+    }
+
+    fn ring_write(&mut self, l: &[f32], r: &[f32]) {
         self.scratch.clear();
         for (a, b) in l.iter().zip(r) {
             self.scratch.push(*a);
@@ -757,6 +1103,8 @@ mod tests {
             end_at: AtomicU64::new(u64::MAX),
             tap_on: AtomicBool::new(false),
             tap: Mutex::new(None),
+            mix_plan: Mutex::new(None),
+            pending: Mutex::new(None),
         });
         let hooks = Hooks {
             next: Box::new(move || rest.lock().unwrap().pop_front()),
@@ -780,6 +1128,76 @@ mod tests {
         // One boundary per track, at the exact frame where the previous one ended.
         assert_eq!(sh.boundaries.lock().unwrap().len(), count);
         Some(left)
+    }
+
+    /// Two songs through a planned mix: the incoming song starts at the planned
+    /// point, takes over halfway, and plays out to its end.
+    #[test]
+    fn mix_overlaps_two_songs() {
+        let (Some(a), Some(b)) = (fixture("a.flac"), fixture("b.flac")) else {
+            return;
+        };
+        let rate = 44100u32;
+        let len_a = render(&["a.flac"], rate).unwrap().len() as f64 / rate as f64;
+        let len_b = render(&["b.flac"], rate).unwrap().len() as f64 / rate as f64;
+        let out_at = len_a * 0.5;
+        let overlap = (len_a * 0.3).min(len_b * 0.3);
+        let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(rate as usize * OUT_CH * 60);
+        let sh = Arc::new(Shared {
+            played: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            volume: AtomicU32::new(1f32.to_bits()),
+            flush_req: AtomicU64::new(0),
+            flush_ack: AtomicU64::new(0),
+            boundaries: Mutex::new(VecDeque::new()),
+            end_at: AtomicU64::new(u64::MAX),
+            tap_on: AtomicBool::new(false),
+            tap: Mutex::new(None),
+            mix_plan: Mutex::new(Some(MixPlan {
+                from: 0,
+                to: 1,
+                out_at,
+                len: overlap,
+                in_at: 0.0,
+                speed: 1.03,
+                style: crate::mix::MixStyle::Filter,
+                beat: 0.1,
+            })),
+            pending: Mutex::new(None),
+        });
+        let next = Mutex::new(Some(TrackRef { id: 1, path: b }));
+        let hooks = Hooks {
+            next: Box::new(move || next.lock().unwrap().take()),
+            requeue: Box::new(|_| {}),
+            error: Box::new(|_, m| panic!("decode error: {m}")),
+        };
+        let mut d = DecoderThread::new(sh.clone(), prod, rate, 2, hooks);
+        d.handle(Cmd::Load {
+            track: TrackRef { id: 0, path: a },
+            start: 0.0,
+            play: true,
+            requeue_current: false,
+        });
+        let mut guard = 0;
+        while d.cur.is_some() || d.mix.is_some() {
+            d.decode_step();
+            guard += 1;
+            assert!(guard < 1_000_000, "decoder never finished");
+        }
+        let n = cons.slots();
+        let chunk = cons.read_chunk(n).unwrap();
+        let (x, y) = chunk.as_slices();
+        let out: Vec<f32> = x.iter().chain(y).step_by(OUT_CH).copied().collect();
+        let secs = out.len() as f64 / rate as f64;
+        // Song A up to the mix, then all of B (a little shorter: it ran 3% fast at first).
+        let want = out_at + len_b;
+        assert!((secs - want).abs() < 0.5, "{secs:.2}s, expected about {want:.2}s");
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        let b = sh.boundaries.lock().unwrap();
+        let first_b = b.iter().find(|x| x.track_id == 1).expect("B became audible");
+        let at = first_b.at as f64 / rate as f64;
+        assert!((at - (out_at + overlap / 2.0)).abs() < 0.1, "B took over at {at:.2}s");
+        assert!(sh.pending.lock().unwrap().is_none());
     }
 
     #[test]
@@ -954,6 +1372,8 @@ mod tests {
             end_at: AtomicU64::new(u64::MAX),
             tap_on: AtomicBool::new(false),
             tap: Mutex::new(None),
+            mix_plan: Mutex::new(None),
+            pending: Mutex::new(None),
         });
         let hooks = Hooks {
             next: Box::new(|| None),

@@ -24,6 +24,8 @@ const initial: PlayerState = {
   volume: 0.7,
   position: 0,
   autoDj: true,
+  mix: false,
+  mixStyle: "blend",
   audioOk: true,
 };
 

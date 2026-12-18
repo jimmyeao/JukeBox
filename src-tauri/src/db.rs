@@ -452,6 +452,12 @@ impl Db {
     }
 
     /// (path, duration secs, genre) for playback.
+    pub fn track_is_video(&self, id: i64) -> bool {
+        self.c()
+            .query_row("SELECT is_video FROM tracks WHERE id = ?1", [id], |r| r.get::<_, bool>(0))
+            .unwrap_or(false)
+    }
+
     pub fn track_file(&self, id: i64) -> Result<Option<(String, f64, String)>> {
         Ok(self
             .c()

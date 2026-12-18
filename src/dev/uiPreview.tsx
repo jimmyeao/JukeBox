@@ -55,6 +55,8 @@ const player: PlayerState = {
   position: 42,
   autoDj: false,
   audioOk: true,
+  mix: false,
+  mixStyle: "blend",
 };
 
 const spotifyOn = new URLSearchParams(location.search).get("spotify") !== "0";
@@ -107,6 +109,13 @@ mockIPC(
       case "player_enqueue":
         player.queue = a.next ? [...a.ids, ...player.queue] : [...player.queue, ...a.ids];
         player.queuedBy = player.queue.map(() => null);
+        return playerChanged();
+      case "player_mix":
+        player.mix = a.on;
+        player.mixStyle = a.style;
+        return playerChanged();
+      case "player_auto_dj":
+        player.autoDj = a.on;
         return playerChanged();
       case "player_remove":
         player.queue.splice(a.index, 1);

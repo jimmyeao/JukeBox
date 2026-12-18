@@ -10,6 +10,7 @@ mod lyrics_online;
 mod media;
 mod mediasrv;
 mod metadata;
+mod mix;
 mod party;
 mod player;
 mod plex;
@@ -168,6 +169,7 @@ pub fn run() {
             commands::player_seek,
             commands::player_volume,
             commands::player_auto_dj,
+            commands::player_mix,
             commands::viz_enable,
             commands::viz_system_audio,
             commands::plex_status,

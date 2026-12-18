@@ -313,6 +313,39 @@ export function QueueRail() {
         </span>
       </label>
       )}
+      {!locked && (
+        <>
+          <label className="toggle">
+            <input type="checkbox" checked={s.mix} onChange={(e) => run(api.mix(e.target.checked, s.mixStyle))} />
+            <span className="toggle-ui" aria-hidden />
+            <span>
+              <strong>DJ mixing</strong>
+              <span className="track-sub">Blends each song into the next, beats matched where they can be</span>
+            </span>
+          </label>
+          {s.mix && (
+            <div className="segmented" role="radiogroup" aria-label="Mix style">
+              {(
+                [
+                  ["blend", "Blend", "Fade across, swapping the bass on the beat"],
+                  ["filter", "Filter", "Sweep the outgoing song away with a filter"],
+                ] as const
+              ).map(([v, label, hint]) => (
+                <button
+                  key={v}
+                  role="radio"
+                  aria-checked={s.mixStyle === v}
+                  className={s.mixStyle === v ? "on" : ""}
+                  title={hint}
+                  onClick={() => run(api.mix(true, v))}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </>
+      )}
     </aside>
   );
 }
