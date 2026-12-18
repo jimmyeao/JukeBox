@@ -3,6 +3,7 @@
 import type { Engine, Params } from "./core";
 import { SHADER_ENGINES } from "./shaders";
 import { OBJECT_ENGINES } from "./objects";
+import { FESTIVE_ENGINES } from "./festive";
 
 export type Preset = {
   id: string;
@@ -14,13 +15,29 @@ export type Preset = {
   trails: number;
   /** Glow strength (default 0.6). */
   bloom: number;
+  /** Seasonal looks join the rotation only in their season (see inSeason). */
+  season?: Season;
 };
 
+export type Season = "xmas" | "halloween";
+
+/** Christmas: 1 December to 6 January. Halloween: 20 to 31 October. */
+export function inSeason(p: Preset, now = new Date()) {
+  if (!p.season) return true;
+  const m = now.getMonth();
+  const d = now.getDate();
+  if (p.season === "xmas") return m === 11 || (m === 0 && d <= 6);
+  return m === 9 && d >= 20;
+}
+
+/** Looks for the rotation today. */
+export const rotation = (now = new Date()) => PRESETS.filter((p) => inSeason(p, now));
+
 export const ENGINES: Record<string, Engine> = Object.fromEntries(
-  [...SHADER_ENGINES, ...OBJECT_ENGINES].map((e) => [e.id, e]),
+  [...SHADER_ENGINES, ...OBJECT_ENGINES, ...FESTIVE_ENGINES].map((e) => [e.id, e]),
 );
 
-type Row = [name: string, engine: string, tier: 0 | 1 | 2, params?: Params, fx?: { trails?: number; bloom?: number }];
+type Row = [name: string, engine: string, tier: 0 | 1 | 2, params?: Params, fx?: { trails?: number; bloom?: number; season?: Season }];
 
 const ROWS: Row[] = [
   // Plasma
@@ -141,6 +158,21 @@ const ROWS: Row[] = [
   ["City", "skyline", 1, { layout: 0 }],
   ["Tall City", "skyline", 2, { layout: 0, height: 1.6 }],
   ["Spectrum Ring", "skyline", 1, { layout: 1 }],
+  // Fireworks (all year: they suit a drop)
+  ["Harbour Fireworks", "fireworks", 2, {}],
+  ["Fireworks Finale", "fireworks", 2, { finale: 1, sparks: 1100 }, { bloom: 0.75 }],
+  ["Golden Willows", "fireworks", 1, { willow: 1 }],
+  // Christmas
+  ["Alpine Village", "winter", 0, {}, { season: "xmas" }],
+  ["Snow Gusts", "winter", 1, { wind: 2, chase: 2 }, { season: "xmas" }],
+  ["Blizzard", "winter", 2, { wind: 4, snow: 48000, chase: 3 }, { season: "xmas" }],
+  ["Christmas Tree", "tree", 0, {}, { season: "xmas" }],
+  ["Tree Lights", "tree", 1, { chase: 3, spin: 0.25 }, { season: "xmas" }],
+  ["Sparkling Tree", "tree", 2, { chase: 6, spin: 0.45, bulbs: 800, bulbSize: 0.17 }, { bloom: 0.7, season: "xmas" }],
+  ["Drone Show", "drones", 1, {}, { season: "xmas" }],
+  ["Drone Finale", "drones", 2, { count: 3600, hold: 5 }, { bloom: 0.8, season: "xmas" }],
+  ["Giant Snowflake", "flakes", 0, {}, { season: "xmas" }],
+  ["Snowflake Trio", "flakes", 1, { count: 3 }, { season: "xmas" }],
 ];
 
 const slug = (s: string) =>
@@ -151,6 +183,7 @@ const slug = (s: string) =>
     .replace(/[^a-z0-9]+/g, "-");
 
 export const PRESETS: Preset[] = ROWS.map(([name, engine, tier, params = {}, fx = {}]) => ({
+  season: fx.season,
   id: slug(name),
   name,
   engine,

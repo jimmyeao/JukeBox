@@ -77,7 +77,10 @@ export function plan(a: Analysis | null, duration: number, seed: number, presets
     let pool = presets.filter((p) => ok(p, 0));
     if (pool.length === 0) pool = presets.filter((p) => ok(p, 1));
     if (pool.length === 0) pool = presets;
-    const preset = pool[Math.floor(rand() * pool.length)];
+    // In season, seasonal looks come up five times as often as the rest.
+    const weight = (x: Preset) => (x.season ? 5 : 1);
+    let pick = rand() * pool.reduce((n, x) => n + weight(x), 0);
+    const preset = pool.find((x) => (pick -= weight(x)) < 0) ?? pool[pool.length - 1];
     recent.push(preset.id);
     if (recent.length > 12) recent.shift();
     lastEngine = preset.engine;

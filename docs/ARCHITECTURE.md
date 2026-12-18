@@ -337,3 +337,24 @@ JukeBox songs: library, search, genres, playlists, analysis, visuals, gapless.
   512 KB Range requests (seekable, known length), so the engine and the
   analyser decode them like files. Original file, never transcoded.
 - Not yet: Plex videos, lyrics from Plex (online lyrics still work).
+
+## 8g. Festive and 3D particle scenes
+
+`src/viz/engine/festive.ts`: real 3D scenes built from stateless GPU
+particles (each sprite's position is a function of its seed and the time,
+worked out in the vertex stage), so tens of thousands cost little and the same
+code runs on WebGPU and WebGL2. Written for JukeBox (ideas from Trippin's
+scene list, no Trippin code).
+
+- Engines: `winter` (alpine village, bokeh bulb strings, gusting snow),
+  `fireworks` (harbour skyline, reflector water; kicks launch shells, drops
+  launch volleys; shell state is two small uniform arrays), `tree` (particle
+  fir, garlands, tinsel, beat star), `drones` (figures drawn on a canvas and
+  sampled into drone positions; the swarm re-forms every 4 bars), `flakes`
+  (six-armed snowflakes that grow with the music).
+- Seasons: presets may carry `season` ("xmas": 1 Dec to 6 Jan; "halloween":
+  20 to 31 Oct). `rotation()` drops out-of-season looks; in season the
+  director picks seasonal looks five times as often. Fireworks are all year.
+- Gotcha: WGSL `%` keeps the sign, so `mod()` of a falling value goes
+  negative forever. Use `wrap()` (fract-based) for anything that cycles.
+- Gotcha: `hash(vec2)` gives diagonal streaks; hash one combined float.

@@ -8,7 +8,7 @@ import { useAudioFrames, type AudioFrame } from "./audio";
 import type { Clock } from "./clock";
 import { BG, setAudio, type Ctx, type Instance, type N } from "./engine/core";
 import { cueAt, musicAt, plan, type Analysis, type Cue } from "./engine/director";
-import { ENGINES, PRESETS, presetById, type Preset } from "./engine/presets";
+import { ENGINES, presetById, rotation, type Preset } from "./engine/presets";
 
 /**
  * Album colours tamed for the stage: same hue, but mid lightness and real
@@ -307,7 +307,7 @@ export default function Visualiser(props: VisualiserProps) {
         };
         const setPlan = (a: Analysis | null) => {
           s.analysis = a;
-          s.cues = plan(a, duration, trackId, PRESETS, gentle);
+          s.cues = plan(a, duration, trackId, rotation(), gentle);
         };
         setPlan(pr.current.analysis ?? null);
         s.cueIdx = -1;
@@ -352,7 +352,7 @@ export default function Visualiser(props: VisualiserProps) {
     if (!s) return;
     const cur = s.shown?.preset;
     const tier = s.cues[s.cueIdx]?.preset.tier ?? 1;
-    const pool = PRESETS.filter((p) => p.id !== cur?.id && p.engine !== cur?.engine && Math.abs(p.tier - tier) <= 1);
+    const pool = rotation().filter((p) => p.id !== cur?.id && p.engine !== cur?.engine && Math.abs(p.tier - tier) <= 1);
     s.show(pool[Math.floor(Math.random() * pool.length)], 800);
   }, [props.nudge]);
 
