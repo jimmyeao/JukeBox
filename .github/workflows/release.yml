@@ -80,3 +80,66 @@ jobs:
           # latest.json, which the in-app updater reads
           includeUpdaterJson: true
           args: ${{ matrix.args }}
+
+
+      - name: Build, sign and notarize installer package
+        if: matrix.os == 'macos-latest'
+        env:
+          APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+          APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+          APPLE_INSTALLER_SIGNING_IDENTITY: ${{ secrets.APPLE_INSTALLER_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          APP="src-tauri/target/universal-apple-darwin/release/bundle/macos/JukeBox.app"
+          if [ ! -d "$APP" ]; then
+            APP="src-tauri/target/release/bundle/macos/JukeBox.app"
+          fi
+          test -d "$APP"
+
+          security create-keychain -p "" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "" build.keychain
+          echo "$APPLE_INSTALLER_CERTIFICATE" | base64 --decode > installer.p12
+          security import installer.p12 -k build.keychain \
+            -P "$APPLE_INSTALLER_CERTIFICATE_PASSWORD" -T /usr/bin/productbuild -T /usr/bin/productsign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" build.keychain
+          rm installer.p12
+          curl -fsSL -o DeveloperIDG2CA.cer https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import DeveloperIDG2CA.cer -k build.keychain || true
+          rm DeveloperIDG2CA.cer
+
+          V="${GITHUB_REF_NAME#v}"
+          PKG="JukeBox_${V}_universal.pkg"
+          rm -rf pkgroot
+          mkdir pkgroot
+          ditto "$APP" pkgroot/JukeBox.app
+          chmod 755 installer/macos/scripts/preinstall
+          pkgbuild --analyze --root pkgroot component.plist
+          plutil -replace 0.BundleIsRelocatable -bool NO component.plist
+          plutil -replace 0.BundleOverwriteAction -string upgrade component.plist
+          pkgbuild --root pkgroot --component-plist component.plist \
+            --identifier com.jukebox.app --version "$V" \
+            --install-location /Applications \
+            --scripts installer/macos/scripts \
+            JukeBox-component.pkg
+          sed "s/__VERSION__/$V/" installer/macos/distribution.xml > distribution.xml
+          productbuild --distribution distribution.xml --package-path . \
+            --sign "$APPLE_INSTALLER_SIGNING_IDENTITY" --timestamp \
+            "$PKG"
+          pkgutil --check-signature "$PKG"
+          xcrun notarytool submit "$PKG" \
+            --key "$APPLE_API_KEY_PATH" \
+            --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait
+          xcrun stapler staple "$PKG"
+          xcrun stapler validate "$PKG"
+          echo "PKG_PATH=$PKG" >> "$GITHUB_ENV"
+
+      - name: Upload installer package
+        if: matrix.os == 'macos-latest'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" "$PKG_PATH" --clobber

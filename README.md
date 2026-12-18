@@ -110,10 +110,12 @@ The MSI isn't code-signed yet, so Windows SmartScreen warns on first install.
 
 ### macOS signing and notarization
 
-Release builds on macOS are universal (`arm64` + `x86_64`) `.app` and `.dmg`
-artifacts. They are signed with the hardened runtime and notarized when the
-Apple secrets are configured. The workflow uses an App Store Connect API key
-for notarization rather than an Apple ID password:
+Release builds on macOS are universal (`arm64` + `x86_64`) installer `.pkg`
+artifacts. The app is signed with the hardened runtime and notarized when the
+Apple secrets are configured; the installer package is signed with the
+Developer ID Installer certificate and separately notarized and stapled. The
+workflow uses an App Store Connect API key for notarization rather than an
+Apple ID password:
 
 - `APPLE_CERTIFICATE` — base64 of the **Developer ID Application** `.p12`.
 - `APPLE_CERTIFICATE_PASSWORD` — that `.p12`'s export password.
@@ -123,10 +125,14 @@ for notarization rather than an Apple ID password:
 - `APPLE_API_ISSUER` — the issuer UUID.
 - `APPLE_API_PRIVATE_KEY` — the contents of `AuthKey_<key id>.p8` (the workflow
   writes it to the path Tauri expects).
+- `APPLE_INSTALLER_CERTIFICATE` — base64 of the **Developer ID Installer** `.p12`.
+- `APPLE_INSTALLER_CERTIFICATE_PASSWORD` — that `.p12`'s export password.
+- `APPLE_INSTALLER_SIGNING_IDENTITY` — for example
+  `Developer ID Installer: Name (TEAMID)`.
 
-`APPLE_TEAM_ID` and the installer-certificate secrets are also retained for
-compatibility with the older Apple-ID/package flow, but are not needed by the
-Tauri DMG build. The matrix jobs are serialised because `tauri-action@v0`
+`APPLE_TEAM_ID` is retained for compatibility with the older Apple-ID
+notarization flow, but is not needed by the API-key flow. The matrix jobs are
+serialised because `tauri-action@v0`
 reads, merges and rewrites the shared updater manifest (`latest.json`); running
 them concurrently can lose one platform's entry. Signed and notarized release
 builds keep a stable code-signing identity, so macOS Keychain should not

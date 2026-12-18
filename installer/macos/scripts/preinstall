@@ -1,0 +1,15 @@
+#!/bin/sh
+
+APP="/Applications/JukeBox.app"
+
+pkill -x jukebox 2>/dev/null
+pkill -x JukeBox 2>/dev/null
+sleep 1
+
+if [ -d "$APP" ]; then
+    id=$(/usr/bin/defaults read "$APP/Contents/Info" CFBundleIdentifier 2>/dev/null)
+    if [ "$id" = "com.jukebox.app" ]; then
+        rm -rf "$APP"
+    fi
+fi
+exit 0
