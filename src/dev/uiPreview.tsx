@@ -58,6 +58,7 @@ const player: PlayerState = {
   mix: false,
   mixStyle: "blend",
   mixBpm: 6,
+  tempoLeft: 0,
 };
 
 const spotifyOn = new URLSearchParams(location.search).get("spotify") !== "0";

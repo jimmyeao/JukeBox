@@ -321,6 +321,9 @@ export function QueueRail() {
             <span>
               <strong>DJ mixing</strong>
               <span className="track-sub">Blends each song into the next, beats matched and key kept. Shuffle plays in BPM order.</span>
+              {s.mix && s.tempoLeft > 0 && (
+                <span className="track-sub">Measuring song tempos: {s.tempoLeft.toLocaleString()} to go</span>
+              )}
             </span>
           </label>
           {s.mix && (

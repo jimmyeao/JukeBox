@@ -468,6 +468,27 @@ impl Db {
             .collect()
     }
 
+    /// Songs with no current beat analysis (videos left out), and how many
+    /// there are in all; `skip` are ones that failed this session.
+    pub fn unanalysed_tracks(&self, skip: &[i64], n: usize) -> (Vec<i64>, usize) {
+        let c = self.c();
+        let not_in = skip.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let filter = format!(
+            "FROM tracks t LEFT JOIN analysis a
+               ON a.track_id = t.id AND a.version = ?1 AND a.duration_ms = t.duration_ms
+             WHERE a.track_id IS NULL AND t.is_video = 0 AND t.id NOT IN ({not_in})"
+        );
+        let v = crate::analysis::VERSION;
+        let total = c
+            .query_row(&format!("SELECT COUNT(*) {filter}"), [v], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as usize;
+        let ids = c
+            .prepare(&format!("SELECT t.id {filter} ORDER BY t.id LIMIT {n}"))
+            .and_then(|mut st| Ok(st.query_map([v], |r| r.get::<_, i64>(0))?.filter_map(|x| x.ok()).collect()))
+            .unwrap_or_default();
+        (ids, total)
+    }
+
     pub fn track_is_video(&self, id: i64) -> bool {
         self.c()
             .query_row("SELECT is_video FROM tracks WHERE id = ?1", [id], |r| r.get::<_, bool>(0))

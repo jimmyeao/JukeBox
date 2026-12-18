@@ -88,6 +88,8 @@ export type PlayerState = {
   mixStyle: "blend" | "filter";
   /** Songs further apart than this many BPM fade instead of beat-matching. */
   mixBpm: number;
+  /** Songs whose tempo the background pass hasn't measured yet. */
+  tempoLeft: number;
   audioOk: boolean;
 };
 

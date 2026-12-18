@@ -61,6 +61,8 @@ struct PState {
     picking: bool,
     /// Bumped by each BPM-ordered shuffle; older background sorters stop.
     shuffle_gen: u64,
+    /// Songs still to be measured for tempo by the background pass.
+    tempo_left: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -80,6 +82,8 @@ pub struct PlayerState {
     pub mix: bool,
     pub mix_style: MixStyle,
     pub mix_bpm: u32,
+    /// Songs whose tempo hasn't been measured yet (counted while mixing is on).
+    pub tempo_left: usize,
 }
 
 pub struct Player {
@@ -161,7 +165,47 @@ impl Player {
                 p.tick();
             }
         });
+        let w = Arc::downgrade(&player);
+        std::thread::Builder::new()
+            .name("tempo-scan".into())
+            .spawn(move || Self::tempo_scan(w))
+            .ok();
         player
+    }
+
+    /// While DJ mixing is on, measure every song's tempo in the background,
+    /// one at a time, so BPM shuffle and Auto-DJ know them up front.
+    fn tempo_scan(w: Weak<Self>) {
+        let mut failed: Vec<i64> = Vec::new();
+        loop {
+            let Some(p) = w.upgrade() else { return };
+            if !p.lock().mix_on {
+                p.lock().tempo_left = 0;
+                drop(p);
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+            let (ids, left) = p.db.unanalysed_tracks(&failed, 20);
+            p.lock().tempo_left = left;
+            if ids.is_empty() {
+                drop(p);
+                std::thread::sleep(Duration::from_secs(60)); // wait for new songs
+                continue;
+            }
+            for id in ids {
+                if !p.lock().mix_on {
+                    break;
+                }
+                if p.analysis_of(id).is_none() {
+                    failed.push(id);
+                }
+                let mut st = p.lock();
+                st.tempo_left = st.tempo_left.saturating_sub(1);
+                drop(st);
+                // Leave the disk / NAS to playback between songs.
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PState> {
@@ -483,6 +527,7 @@ impl Player {
             mix: st.mix_on,
             mix_style: st.mix_style.unwrap_or(MixStyle::Blend),
             mix_bpm: st.mix_bpm,
+            tempo_left: st.tempo_left,
         }
     }
 
