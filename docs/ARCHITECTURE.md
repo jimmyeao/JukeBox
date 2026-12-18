@@ -358,3 +358,27 @@ scene list, no Trippin code).
 - Gotcha: WGSL `%` keeps the sign, so `mod()` of a falling value goes
   negative forever. Use `wrap()` (fract-based) for anything that cycles.
 - Gotcha: `hash(vec2)` gives diagonal streaks; hash one combined float.
+
+## 8h. Stage and nature scenes
+
+`src/viz/engine/stage.ts` and `nature.ts`: lit 3D sets in the spirit of
+Trippin's Unity shows (written for JukeBox, no Trippin code).
+
+- Engines: `neonhall` (steel hall of neon portals over wet concrete),
+  `lasers` (beam patterns through haze over a crowd), `heads` (moving-head
+  spots, LED wall), `forest` (light tubes over a black mirror), `gimbal`
+  (nested chrome rings), `synthwave` (3D road, wireframe hills; Sunset and
+  Night Drive), `murmuration` (stateless starling flock at dusk).
+- Many lights for free: surfaces compute their distance to each light
+  (portal index from world z, or spot hits in a small uniform array) and
+  shade themselves, instead of real three.js lights.
+- Chrome without an environment map: reflect the view vector and shade a
+  fake studio (soft box, strips, neon horizon) from it.
+- Floors use `reflector()`; scroll patterns in world space and move the
+  mesh with the camera so nothing seems to move but you.
+- Pattern changes follow the beat grid: every 8 bars, with drops forcing
+  the biggest pattern.
+
+Keys: Page Down / Page Up step through every look in order (seasonal ones
+too) and pin it; Next scene returns to automatic. Space plays or pauses,
+Left and Right change track (not while typing, not for guests in party mode).

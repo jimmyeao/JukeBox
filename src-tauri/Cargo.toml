@@ -1,6 +1,6 @@
 [package]
 name = "jukebox"
-version = "0.5.0"
+version = "0.6.0"
 description = "JukeBox - party music player"
 authors = ["JukeBox contributors"]
 repository = "https://github.com/jimmyeao/JukeBox"
