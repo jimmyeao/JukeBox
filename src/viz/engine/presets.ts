@@ -102,6 +102,7 @@ const ROWS: Row[] = [
   ["Laser Show", "lasers", 2, {}, { bloom: 0.55 }],
   ["Moving Heads", "heads", 1, {}, { bloom: 0.5 }],
   ["Light Forest", "forest", 0, {}, { bloom: 0.55 }],
+  ["Gimbal Rings", "gimbal", 0, {}, { bloom: 0.45 }],
   ["Neon Rush", "neonhall", 2, { shape: 1, speed: 7, gap: 4 }, { bloom: 0.5 }],
   // Fireworks (all year: they suit a drop)
   ["Harbour Fireworks", "fireworks", 2, {}],
