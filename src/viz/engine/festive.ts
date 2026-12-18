@@ -20,6 +20,7 @@ import {
   mix,
   mod,
   mx_fractal_noise_float,
+  positionLocal,
   positionWorld,
   reflector,
   pow,
@@ -122,19 +123,24 @@ function snow(count: number, box: { w: number; h: number; z0: number; z1: number
   );
 }
 
-/** A gradient sky with stars, as a big plane behind everything. */
-function sky(scene: THREE.Scene, top: THREE.Color, horizon: THREE.Color, z = -80, flash?: N) {
-  const geo = new THREE.PlaneGeometry(400, 200);
-  const mat = new THREE.MeshBasicNodeMaterial({ fog: false });
-  const v: N = uv().y;
-  // Stars: one hash per cell (hashing a vec2 directly gives diagonal streaks).
-  const cellId: N = uv().x.mul(900).floor().add(v.mul(450).floor().mul(911.0));
-  const st: N = smoothstep(0.985, 1, hash(cellId)).mul(v.mul(1.5).sub(0.4).clamp(0, 1));
-  let c: N = mix(vec3(horizon.r, horizon.g, horizon.b), vec3(top.r, top.g, top.b), smoothstep(0.35, 0.8, v)).add(st.mul(0.6));
-  if (flash) c = c.add(vec3(0.16, 0.12, 0.2).mul(flash).mul(v.oneMinus()));
+/** A sky dome with a gradient and stars (a dome, so orbiting cameras never see an edge). */
+function sky(scene: THREE.Scene, top: THREE.Color, horizon: THREE.Color, _z = -80, flash?: N) {
+  const geo = new THREE.SphereGeometry(150, 48, 24);
+  const mat = new THREE.MeshBasicNodeMaterial({ fog: false, side: THREE.BackSide, depthWrite: false });
+  const dir: N = positionLocal.normalize();
+  const h: N = clamp(dir.y, 0, 1);
+  // Stars: one hash per cell of (longitude, height); hashing a vec2 gives streaks.
+  const gx: N = atan(dir.z, dir.x).add(PI).mul(300);
+  const gy: N = dir.y.mul(190);
+  const id: N = gx.floor().add(gy.floor().mul(1913));
+  const pt: N = smoothstep(0.3, 0.05, length(vec2(fract(gx), fract(gy)).sub(0.5)));
+  const twinkle: N = hash(id.add(7)).mul(0.6).add(0.4);
+  const st: N = step(0.975, hash(id)).mul(pt).mul(twinkle).mul(smoothstep(0.03, 0.25, h));
+  let c: N = mix(vec3(horizon.r, horizon.g, horizon.b), vec3(top.r, top.g, top.b), smoothstep(0, 0.45, h)).add(st.mul(0.6));
+  if (flash) c = c.add(vec3(0.16, 0.12, 0.2).mul(flash).mul(h.oneMinus()));
   mat.colorNode = c;
   const m = new THREE.Mesh(geo, mat);
-  m.position.set(0, 40, z);
+  m.renderOrder = -1;
   scene.add(m);
   return () => (geo.dispose(), mat.dispose());
 }
@@ -531,10 +537,11 @@ export const tree: Engine = {
 
     // Needles: a glittering cone of green particles.
     const needles = cloud(
-      p.needles ?? 26000,
+      p.needles ?? 14000,
       (_, a) => {
+        // Near the surface only: through the middle, thousands would add up to white.
         const y = Math.pow(Math.random(), 0.8) * H * 0.96;
-        const r = radiusAt(y) * Math.sqrt(Math.random()) * (0.75 + 0.25 * Math.random());
+        const r = radiusAt(y) * (0.82 + 0.18 * Math.random());
         const th = Math.random() * Math.PI * 2;
         a.set([Math.cos(th) * r, y + 0.35, Math.sin(th) * r, Math.random()]);
       },
@@ -542,9 +549,9 @@ export const tree: Engine = {
         const glint: N = smoothstep(0.95, 1, fract(a.w.mul(37).add(T.mul(0.4)))).mul(U.high.mul(0.5).add(0.2));
         return {
           pos: a.xyz,
-          color: vec3(0.05, 0.3, 0.14).add(vec3(0.8, 1, 0.8).mul(glint)),
-          size: float(0.07),
-          alpha: float(0.7),
+          color: vec3(0.02, 0.13, 0.06).add(vec3(0.6, 0.8, 0.6).mul(glint)),
+          size: float(0.08),
+          alpha: float(0.55),
         };
       },
     );
@@ -587,7 +594,7 @@ export const tree: Engine = {
       },
       (a) => {
         const sp: N = smoothstep(0.7, 1, fract(a.w.mul(13).add(T.mul(1.5)))).mul(U.high.mul(1.5).add(0.3));
-        return { pos: a.xyz, color: vec3(1, 0.75, 0.3).mul(sp.add(0.15)), size: float(0.06) };
+        return { pos: a.xyz, color: vec3(1, 0.75, 0.3).mul(sp.mul(0.6).add(0.08)), size: float(0.06) };
       },
     );
     scene.add(tinsel.mesh);
