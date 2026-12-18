@@ -14,8 +14,9 @@ pub fn open(path: &Path) -> Result<Box<dyn MediaSource>> {
     if crate::plex::is_plex(&s) {
         return Ok(Box::new(HttpSource::open(&s)?));
     }
+    let real = crate::cue::source_path(&s);
     Ok(Box::new(
-        File::open(path).with_context(|| format!("open {}", path.display()))?,
+        File::open(real).with_context(|| format!("open {real}"))?,
     ))
 }
 

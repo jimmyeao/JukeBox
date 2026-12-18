@@ -1,6 +1,7 @@
 mod analysis;
 mod art;
 mod commands;
+mod cue;
 mod db;
 mod engine;
 mod library;

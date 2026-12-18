@@ -282,12 +282,28 @@ struct Active {
     track: u32,
     rate: u32,
     skip_frames: u64,
+    /// Absolute start within the source file; zero for ordinary tracks.
+    seg_start: f64,
+    /// Frames already emitted for this library track, after accurate-seek trimming.
+    out_frames: u64,
+    /// Total length of a cue segment in source-rate frames.
+    segment_frames: Option<u64>,
+    /// Frames remaining before the cue segment end, measured from the current seek position.
+    limit_frames: Option<u64>,
 }
 
 fn open_track(t: &TrackRef) -> Result<Active> {
-    let mss = MediaSourceStream::new(crate::stream::open(&t.path)?, Default::default());
+    let raw_path = t.path.to_string_lossy().to_string();
+    let (source, segment) = crate::cue::split_virtual(&raw_path);
+    let mss = MediaSourceStream::new(
+        crate::stream::open(std::path::Path::new(source))?,
+        Default::default(),
+    );
     let mut hint = Hint::new();
-    if let Some(ext) = t.path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = std::path::Path::new(source)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
         hint.with_extension(ext);
     }
     let fmt_opts = FormatOptions {
@@ -312,6 +328,15 @@ fn open_track(t: &TrackRef) -> Result<Active> {
         .ok_or_else(|| anyhow!("unknown sample rate"))?;
     let decoder =
         symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    let (seg_start, limit_frames) = segment
+        .map(|(start, end)| {
+            (
+                start as f64 / 1000.0,
+                (end - start) * u64::from(rate) / 1000,
+            )
+        })
+        .map(|(start, frames)| (start, Some(frames)))
+        .unwrap_or((0.0, None));
     Ok(Active {
         id: t.id,
         track: track.id,
@@ -319,6 +344,17 @@ fn open_track(t: &TrackRef) -> Result<Active> {
         decoder,
         rate,
         skip_frames: 0,
+        seg_start,
+        out_frames: 0,
+        segment_frames: limit_frames,
+        limit_frames,
+    })
+}
+
+fn cue_limit_from_position(total: Option<u64>, rate: u32, position: f64) -> Option<u64> {
+    total.map(|frames| {
+        let at = (position.max(0.0) * f64::from(rate)).round() as u64;
+        frames.saturating_sub(at)
     })
 }
 
@@ -422,11 +458,13 @@ impl DecoderThread {
                     let res = cur.format.seek(
                         SeekMode::Accurate,
                         SeekTo::Time {
-                            time: Time::from(secs),
+                            time: Time::from(cur.seg_start + secs),
                             track_id: Some(cur.track),
                         },
                     );
                     cur.decoder.reset();
+                    cur.out_frames = 0;
+                    cur.limit_frames = cue_limit_from_position(cur.segment_frames, cur.rate, secs);
                     let offset = match res {
                         Ok(s) => {
                             cur.skip_frames = s.required_ts.saturating_sub(s.actual_ts);
@@ -491,11 +529,12 @@ impl DecoderThread {
         match open_track(&t) {
             Ok(mut a) => {
                 let mut offset = 0.0;
-                if start > 0.0 {
+                let target = a.seg_start + start;
+                if target > 0.0 {
                     if let Ok(s) = a.format.seek(
                         SeekMode::Accurate,
                         SeekTo::Time {
-                            time: Time::from(start),
+                            time: Time::from(target),
                             track_id: Some(a.track),
                         },
                     ) {
@@ -504,6 +543,7 @@ impl DecoderThread {
                         offset = start;
                     }
                 }
+                a.limit_frames = cue_limit_from_position(a.segment_frames, a.rate, start);
                 self.cur = Some(a);
                 self.push_boundary(t.id, offset);
                 true
@@ -573,9 +613,22 @@ impl DecoderThread {
             frames -= k;
             cur.skip_frames -= k as u64;
         }
+        let mut at_end = false;
+        if let Some(limit) = cur.limit_frames {
+            let left = limit.saturating_sub(cur.out_frames) as usize;
+            if frames > left {
+                frames = left;
+                at_end = true;
+            }
+        }
         if frames == 0 {
+            if at_end || cur.limit_frames.is_some_and(|l| cur.out_frames >= l) {
+                self.advance();
+            }
             return;
         }
+        cur.out_frames += frames as u64;
+        at_end = at_end || cur.limit_frames.is_some_and(|l| cur.out_frames >= l);
         let rate = cur.rate;
         let (mut l, mut r) = (Vec::with_capacity(frames), Vec::with_capacity(frames));
         for f in start..start + frames {
@@ -585,6 +638,9 @@ impl DecoderThread {
             r.push(b);
         }
         self.feed(rate, l, r);
+        if at_end {
+            self.advance();
+        }
     }
 
     /// Resample (if needed) and write to the ring buffer.
@@ -683,6 +739,11 @@ mod tests {
                 path: fixture(f)?,
             });
         }
+        render_refs(refs, out_rate)
+    }
+
+    fn render_refs(mut refs: VecDeque<TrackRef>, out_rate: u32) -> Option<Vec<f32>> {
+        let count = refs.len();
         let first = refs.pop_front()?;
         let rest = Mutex::new(refs);
         let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(out_rate as usize * OUT_CH * 30);
@@ -717,7 +778,7 @@ mod tests {
         let (a, b) = chunk.as_slices();
         let left: Vec<f32> = a.iter().chain(b).step_by(OUT_CH).copied().collect();
         // One boundary per track, at the exact frame where the previous one ended.
-        assert_eq!(sh.boundaries.lock().unwrap().len(), files.len());
+        assert_eq!(sh.boundaries.lock().unwrap().len(), count);
         Some(left)
     }
 
@@ -813,6 +874,107 @@ mod tests {
             .unwrap();
         assert_eq!(s.required_ts, 110_250);
         assert!(s.actual_ts <= s.required_ts);
+    }
+
+    fn write_test_wav(path: &std::path::Path, rate: u32, secs: f32) {
+        let frames = (rate as f32 * secs) as usize;
+        let mut data = Vec::new();
+        for i in 0..frames {
+            let v =
+                ((i as f32 / rate as f32 * 441.0 * std::f32::consts::TAU).sin() * 12000.0) as i16;
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn cue_segments_are_sample_exact() {
+        let dir = std::env::temp_dir().join(format!("jukebox-engine-cue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("mix.wav");
+        write_test_wav(&audio, 44100, 3.0);
+        let base = audio.to_string_lossy();
+        let mut refs = VecDeque::new();
+        for (id, n, start, end) in [(0, 1, 0, 1000), (1, 2, 1000, 2000), (2, 3, 2000, 3000)] {
+            refs.push_back(TrackRef {
+                id,
+                path: PathBuf::from(format!("{base}#cue={n}-{start}-{end}")),
+            });
+        }
+        let split = render_refs(refs, 44100).expect("cue segments render");
+        let mut whole_refs = VecDeque::new();
+        whole_refs.push_back(TrackRef {
+            id: 9,
+            path: audio.clone(),
+        });
+        let whole = render_refs(whole_refs, 44100).expect("whole renders");
+        assert_eq!(split.len(), 132_300, "split length");
+        assert_eq!(whole.len(), split.len(), "whole length");
+        let max = whole
+            .iter()
+            .zip(&split)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(max < 1e-6, "cue playback differs from source by {max}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn seeking_a_cue_segment_restarts_its_end_counter() {
+        let dir = std::env::temp_dir().join(format!("jukebox-seek-cue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("mix.wav");
+        write_test_wav(&audio, 44100, 3.0);
+        let track = TrackRef {
+            id: 1,
+            path: PathBuf::from(format!("{}#cue=1-1000-3000", audio.to_string_lossy())),
+        };
+        let (prod, _cons) = rtrb::RingBuffer::<f32>::new(44100 * OUT_CH * 4);
+        let sh = Arc::new(Shared {
+            played: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            volume: AtomicU32::new(1f32.to_bits()),
+            flush_req: AtomicU64::new(0),
+            flush_ack: AtomicU64::new(0),
+            boundaries: Mutex::new(VecDeque::new()),
+            end_at: AtomicU64::new(u64::MAX),
+            tap_on: AtomicBool::new(false),
+            tap: Mutex::new(None),
+        });
+        let hooks = Hooks {
+            next: Box::new(|| None),
+            requeue: Box::new(|_| {}),
+            error: Box::new(|_, m| panic!("decode error: {m}")),
+        };
+        let mut d = DecoderThread::new(sh, prod, 44100, 2, hooks);
+        d.handle(Cmd::Load {
+            track: track.clone(),
+            start: 0.0,
+            play: true,
+            requeue_current: false,
+        });
+        while d.cur.as_ref().is_some_and(|c| c.out_frames == 0) {
+            d.decode_step();
+        }
+        assert!(d.cur.as_ref().unwrap().out_frames > 0);
+        d.handle(Cmd::Seek { track, secs: 0.5 });
+        assert_eq!(d.cur.as_ref().unwrap().out_frames, 0);
+        assert_eq!(d.cur.as_ref().unwrap().limit_frames, Some(66_150));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Runs against the real output device at zero volume (silent).

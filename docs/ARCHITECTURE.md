@@ -185,15 +185,29 @@ Original plan:
 - The callback counts frames actually played. The decoder records a
   *boundary* (output frame where each track starts), and the UI's current
   track and position come from those boundaries, not from the decoder.
-- At end of stream the decoder asks the queue owner (`player.rs`) for the
-  next track. Rust owns the queue, so the LAN remote and Home Assistant will
-  use the same queue.
+- At end of stream (or at the end of a cue-defined segment) the decoder asks
+  the queue owner (`player.rs`) for the next track. Rust owns the queue, so the
+  LAN remote and Home Assistant will use the same queue.
 - Skip, seek and play-now flush the ring buffer. Tracks that were decoded
   ahead but never heard go back to the front of the queue.
 - Tests (`cargo test`, fixtures from `scripts/make-fixtures.sh`) check that
-  FLAC and MP3 split at a sample boundary play back sample-exact, and that the
-  resampled join is continuous. `cargo test live_device -- --ignored` runs the
-  real device silently.
+  FLAC and MP3 split at a sample boundary play back sample-exact, that cue
+  segments from one long WAV reassemble sample-exactly, and that the resampled
+  join is continuous. `cargo test live_device -- --ignored` runs the real
+  device silently.
+
+### Cue-sheet tracks
+
+The scanner recognises single-file cue sheets. `cue.rs` parses `FILE`, `TRACK`,
+`TITLE`, `PERFORMER`, `REM GENRE`/`DATE` and `INDEX 01` times (75 fps CD
+frames), and the library stores each cue track as a virtual path of the form
+`<audio>#cue=<track>-<start ms>-<end ms>`. That keeps paths unique without a
+database migration and carries the exact playback range with the track. A valid
+cue replaces the underlying long file in the library; removing or invalidating
+the cue brings the long file back on the next scan. The engine strips the
+virtual suffix, opens the real file, seeks to `start`, and counts source-rate
+frames so it advances at `end`. Multi-file cue sheets are deliberately outside
+this first implementation.
 
 ## 8b. Packaging, updates and media keys (as built)
 

@@ -6,7 +6,8 @@ screen or from their phones, while the host keeps skip, volume and settings
 behind a PIN.
 
 - **Library:** local folders and network shares (UNC). Reads tags, cover art
-  and embedded or `.lrc` lyrics, and rescans incrementally.
+  and embedded or `.lrc` lyrics, and rescans incrementally. Single-file cue
+  sheets (`.cue`) turn long mixes into individual tracks at their cue indexes.
 - **Playback:** a gapless Rust engine (symphonia → rubato → cpal), tested
   sample-exact across track joins.
 - **Party mode:** a kiosk with a host PIN and a phone remote over Wi-Fi via a
@@ -31,6 +32,20 @@ in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Party mode | Party-mode visuals |
 | --- | --- |
 | ![Party mode with phone remote QR code](docs/screenshots/party-mode.jpg) | ![Spotify visuals in party mode](docs/screenshots/party-visuals.jpg) |
+
+## Cue sheets
+
+Place a `.cue` file beside the long audio file it describes. When the cue uses
+one audio file and has two or more tracks, JukeBox replaces the long mix in the
+library with the cue's individual tracks: titles, artists, track numbers,
+genre/year and durations come from the cue where available, while artwork and
+other tags come from the audio file. Playback seeks to each `INDEX 01` point
+and stops exactly at the next one, so consecutive cue tracks still hand off
+gaplessly through the normal engine.
+
+UTF-8, Windows-1252 and UTF-16 cue files are read. Multi-file cue sheets (often
+used for CD rips) are not split yet; their audio files remain ordinary library
+tracks.
 
 ## Spotify visuals and system audio
 

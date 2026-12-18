@@ -12,7 +12,7 @@ use lofty::tag::ItemKey;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
@@ -140,8 +140,34 @@ impl Library {
             let index = self.db.track_index(src.id)?;
             let mut seen = std::collections::HashSet::new();
             let mut todo = Vec::new();
-            for (p, mtime, size) in files {
+            let mut cue_audio = std::collections::HashSet::new();
+            let mut cue_recs = Vec::new();
+            let mut media_files = Vec::new();
+            let cue_covers: Mutex<HashMap<PathBuf, Option<PathBuf>>> = Mutex::default();
+            for f in files {
+                if f.0
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
+                {
+                    if let Some((audio, recs)) = expand_cue(&f.0, f.1, f.2, &self.art, &cue_covers)
+                    {
+                        cue_audio.insert(audio.to_lowercase());
+                        cue_recs.extend(recs);
+                    }
+                } else {
+                    media_files.push(f);
+                }
+            }
+            for r in &cue_recs {
+                seen.insert(r.path.clone());
+            }
+            for (p, mtime, size) in media_files {
                 let key = p.to_string_lossy().to_string();
+                if cue_audio.contains(&key.to_lowercase()) {
+                    // A valid cue replaces the single long file in the library.
+                    continue;
+                }
                 match index.get(&key) {
                     Some((_, m, s)) if *m == mtime && *s == size => {}
                     _ => todo.push((p, mtime, size)),
@@ -185,6 +211,18 @@ impl Library {
                 );
                 let _ = app.emit("library://changed", ());
             }
+            let cue_writes: Vec<TrackRecord> = cue_recs
+                .into_iter()
+                .filter(|r| {
+                    index
+                        .get(&r.path)
+                        .is_none_or(|(_, m, s)| *m != r.mtime || *s != r.size)
+                })
+                .collect();
+            for chunk in cue_writes.chunks(500) {
+                self.db.write_batch(src.id, chunk, &[])?;
+                let _ = app.emit("library://changed", ());
+            }
         }
         self.db.normalise_genres(normalise_genre)?;
         self.db.prune_albums()?;
@@ -204,7 +242,10 @@ fn walk(root: &Path) -> Vec<(PathBuf, i64, i64)> {
         })
         .filter_map(|e| {
             let ext = e.path().extension()?.to_str()?.to_lowercase();
-            if !AUDIO_EXT.contains(&ext.as_str()) && !VIDEO_EXT.contains(&ext.as_str()) {
+            if ext != "cue"
+                && !AUDIO_EXT.contains(&ext.as_str())
+                && !VIDEO_EXT.contains(&ext.as_str())
+            {
                 return None;
             }
             let md = e.metadata().ok()?;
@@ -217,6 +258,86 @@ fn walk(root: &Path) -> Vec<(PathBuf, i64, i64)> {
             Some((e.into_path(), mtime, md.len() as i64))
         })
         .collect()
+}
+
+fn clean_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Expand a single-file cue sheet into virtual tracks. The underlying long
+/// file supplies tags and artwork; the cue supplies track titles, artists,
+/// numbers and exact time ranges.
+fn expand_cue(
+    cue_path: &Path,
+    cue_mtime: i64,
+    cue_size: i64,
+    art: &ArtCache,
+    covers: &Mutex<HashMap<PathBuf, Option<PathBuf>>>,
+) -> Option<(String, Vec<TrackRecord>)> {
+    // First parse with a huge length just to discover the FILE entry, then
+    // probe that audio file and parse again with its real duration.
+    let probe = crate::cue::read_sheet(cue_path, u64::MAX / 4)?;
+    let audio = clean_path(&crate::cue::resolve_file(cue_path, &probe.file));
+    let ext = audio.extension()?.to_str()?.to_lowercase();
+    if !AUDIO_EXT.contains(&ext.as_str()) || !audio.is_file() {
+        return None;
+    }
+    let md = std::fs::metadata(&audio).ok()?;
+    let audio_mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let base = read_track(&audio, audio_mtime, md.len() as i64, art, covers)?;
+    if base.duration_ms <= 0 {
+        return None;
+    }
+    let sheet = crate::cue::read_sheet(cue_path, base.duration_ms as u64)?;
+    let album = sheet.title.clone().unwrap_or_else(|| base.album.clone());
+    let album_artist = sheet
+        .performer
+        .clone()
+        .unwrap_or_else(|| base.album_artist.clone());
+    let mut out = Vec::new();
+    for t in &sheet.tracks {
+        let mut r = base.clone();
+        r.path = crate::cue::virtual_path(&audio, t.number, t.start_ms, t.end_ms);
+        r.mtime = cue_mtime.max(audio_mtime);
+        r.size = cue_size.saturating_add(md.len() as i64);
+        r.title = t
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("Track {:02}", t.number));
+        r.artist = t
+            .performer
+            .clone()
+            .or_else(|| sheet.performer.clone())
+            .unwrap_or_else(|| base.artist.clone());
+        r.album = album.clone();
+        r.album_artist = album_artist.clone();
+        if let Some(g) = &sheet.genre {
+            r.genre = normalise_genre(g);
+        }
+        r.year = sheet.year.or(base.year);
+        r.track_no = Some(i64::from(t.number));
+        r.disc_no = None;
+        r.duration_ms = (t.end_ms - t.start_ms) as i64;
+        r.has_lyrics = false;
+        r.is_video = false;
+        out.push(r);
+    }
+    Some((audio.to_string_lossy().to_string(), out))
 }
 
 fn clean(s: Option<std::borrow::Cow<'_, str>>) -> Option<String> {
@@ -490,6 +611,73 @@ mod tests {
             .join("tests/fixtures")
             .join(name);
         p.exists().then_some(p)
+    }
+
+    fn write_wav(path: &Path, rate: u32, secs: f32) {
+        let frames = (rate as f32 * secs) as usize;
+        let mut data = Vec::new();
+        for i in 0..frames {
+            let v =
+                ((i as f32 / rate as f32 * 440.0 * std::f32::consts::TAU).sin() * 12000.0) as i16;
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn cue_sheet_expands_a_long_file_into_tracks() {
+        let dir = std::env::temp_dir().join(format!("jukebox-cue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("mix.wav");
+        write_wav(&audio, 8000, 3.0);
+        std::fs::write(
+            dir.join("mix.cue"),
+            r#"PERFORMER "DJ Test"
+TITLE "The Mix"
+REM GENRE "house"
+FILE "./mix.wav" WAVE
+  TRACK 01 AUDIO
+    TITLE "One"
+    PERFORMER "Artist A"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Two"
+    INDEX 01 00:01:00
+  TRACK 03 AUDIO
+    TITLE "Three"
+    INDEX 01 00:02:00
+"#,
+        )
+        .unwrap();
+        let art = ArtCache::new(dir.join("art"));
+        let (base, recs) = expand_cue(&dir.join("mix.cue"), 10, 100, &art, &Mutex::default())
+            .expect("cue expands");
+        assert_eq!(base, audio.to_string_lossy());
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[0].title, "One");
+        assert_eq!(recs[0].artist, "Artist A");
+        assert_eq!(recs[0].album, "The Mix");
+        assert_eq!(recs[0].genre, "House");
+        assert_eq!(recs[0].duration_ms, 1000);
+        assert_eq!(recs[1].duration_ms, 1000);
+        assert_eq!(recs[2].duration_ms, 1000);
+        assert!(recs[0].path.contains("#cue=1-0-1000"));
+        assert_eq!(recs[1].track_no, Some(2));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

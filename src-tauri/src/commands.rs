@@ -89,7 +89,13 @@ pub async fn get_lyrics(
         .map_err(|e| e.to_string())?
         .join("lyrics");
     let found = tauri::async_runtime::spawn_blocking(move || {
-        let own = crate::library::lyrics(&path);
+        // Lyrics embedded in the long mix are timed against the whole file,
+        // not against an individual cue track, so don't reuse them there.
+        let own = if crate::cue::split_virtual(&path).1.is_some() {
+            None
+        } else {
+            crate::library::lyrics(crate::cue::source_path(&path))
+        };
         if own.as_deref().is_some_and(crate::lyrics_online::is_timed) || !online {
             return own;
         }

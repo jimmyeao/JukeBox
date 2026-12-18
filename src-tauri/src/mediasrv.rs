@@ -52,7 +52,7 @@ pub fn serve(db: &Db, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     let Ok(Some((path, _, _))) = db.track_file(id) else {
         return fail(StatusCode::NOT_FOUND);
     };
-    let Ok(mut f) = std::fs::File::open(&path) else {
+    let Ok(mut f) = std::fs::File::open(crate::cue::source_path(&path)) else {
         return fail(StatusCode::NOT_FOUND);
     };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);

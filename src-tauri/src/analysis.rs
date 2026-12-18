@@ -20,10 +20,11 @@ use std::sync::Arc;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
 
 /// Bump when the algorithm changes, so cached results are redone.
 pub const VERSION: u32 = 2;
@@ -566,9 +567,12 @@ fn find_sections(downbeats: &[usize], frames: usize, f: &Features) -> Vec<Sectio
 
 /// Decodes and analyses a whole file. Takes well under a second for a song.
 pub fn analyse_file(path: &Path) -> Result<Analysis> {
-    let mss = MediaSourceStream::new(crate::stream::open(path)?, Default::default());
+    let raw = path.to_string_lossy().to_string();
+    let (source, segment) = crate::cue::split_virtual(&raw);
+    let source_path = Path::new(source);
+    let mss = MediaSourceStream::new(crate::stream::open(source_path)?, Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = source_path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe().format(
@@ -590,8 +594,23 @@ pub fn analyse_file(path: &Path) -> Result<Analysis> {
         .ok_or_else(|| anyhow!("unknown sample rate"))?;
     let mut decoder =
         symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    let mut skip_frames = 0u64;
+    let mut out_frames = 0u64;
+    let limit_frames = segment.map(|(start, end)| (end - start) * u64::from(rate) / 1000);
+    if let Some((start, _)) = segment.filter(|(start, _)| *start > 0) {
+        if let Ok(seeked) = format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: Time::from(start as f64 / 1000.0),
+                track_id: Some(id),
+            },
+        ) {
+            decoder.reset();
+            skip_frames = seeked.required_ts.saturating_sub(seeked.actual_ts);
+        }
+    }
     let mut feats = Features::new(rate);
-    loop {
+    'outer: loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymError::IoError(_)) => break,
@@ -610,8 +629,23 @@ pub fn analyse_file(path: &Path) -> Result<Analysis> {
         let ch = spec.channels.count().max(1);
         let mut sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         sb.copy_interleaved_ref(decoded);
-        for frame in sb.samples().chunks(ch) {
+        let total = sb.samples().len() / ch;
+        let mut first = 0usize;
+        if skip_frames > 0 {
+            let n = (skip_frames as usize).min(total);
+            first = n;
+            skip_frames -= n as u64;
+        }
+        let mut count = total.saturating_sub(first);
+        if let Some(limit) = limit_frames {
+            count = count.min(limit.saturating_sub(out_frames) as usize);
+        }
+        for frame in sb.samples().chunks(ch).skip(first).take(count) {
             feats.push(frame.iter().sum::<f32>() / ch as f32);
+        }
+        out_frames += count as u64;
+        if limit_frames.is_some_and(|limit| out_frames >= limit) {
+            break 'outer;
         }
     }
     Ok(feats.finish())

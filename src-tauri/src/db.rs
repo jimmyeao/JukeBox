@@ -93,6 +93,7 @@ fn info_row(r: &rusqlite::Row) -> rusqlite::Result<TrackInfo> {
 }
 
 /// What the scanner extracted from one file.
+#[derive(Clone)]
 pub struct TrackRecord {
     pub path: String,
     pub mtime: i64,
