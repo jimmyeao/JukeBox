@@ -343,9 +343,9 @@ impl Player {
     }
 
     /// Shuffle-play `ids` (at most `limit`). With DJ mixing on, the songs go in
-    /// BPM order, slowest first, so each mixes into the next; songs not yet
-    /// analysed start at the end and move into place as a background pass
-    /// measures them.
+    /// BPM order, slowest first, so each mixes into the next. Songs not yet
+    /// analysed are held back while a background pass measures them, then all
+    /// go into their places at once, so the queue never shuffles about.
     pub fn shuffle_play(self: &Arc<Self>, mut ids: Vec<i64>, limit: Option<usize>) -> Result<(), String> {
         fastrand::shuffle(&mut ids);
         let limit = limit.unwrap_or(usize::MAX);
@@ -364,47 +364,68 @@ impl Player {
         let (mut known, unknown): (Vec<i64>, Vec<i64>) = ids.into_iter().partition(|id| key(id).is_some());
         known.sort_by(|a, b| key(a).unwrap().total_cmp(&key(b).unwrap()));
         // Analysed but beatless songs (no usable tempo) go last.
-        let (pending, beatless): (Vec<i64>, Vec<i64>) = unknown.into_iter().partition(|id| !bpms.contains_key(id));
-        let order: Vec<i64> = known.iter().chain(&beatless).chain(&pending).copied().collect();
+        let (mut pending, beatless): (Vec<i64>, Vec<i64>) =
+            unknown.into_iter().partition(|id| !bpms.contains_key(id));
+        let mut order: Vec<i64> = known.iter().chain(&beatless).copied().collect();
+        if order.is_empty() {
+            order.push(pending.remove(0)); // nothing measured yet: start anywhere
+        }
         let round = {
             let mut st = self.lock();
             st.shuffle_gen += 1;
             st.shuffle_gen
         };
         self.play_now(order)?;
-        if !pending.is_empty() {
-            let mut tempos: std::collections::HashMap<i64, f64> =
-                known.iter().map(|id| (*id, key(id).unwrap())).collect();
-            let p = self.clone();
-            std::thread::spawn(move || {
-                for id in pending {
-                    if p.lock().shuffle_gen != round {
-                        return;
-                    }
-                    let Some(bpm) = p.analysis_of(id).as_ref().and_then(crate::mix::sort_bpm) else {
-                        continue;
-                    };
-                    tempos.insert(id, bpm);
-                    // Move it from the end to its place among the tempos (never
-                    // into the next two, which may already be planned).
-                    let mut st = p.lock();
-                    if st.shuffle_gen != round {
-                        return;
-                    }
-                    let Some(from) = st.queue.iter().position(|q| q.id == id && q.guest.is_none()) else {
-                        continue;
-                    };
-                    let item = st.queue.remove(from).unwrap();
-                    let at = st
-                        .queue
-                        .iter()
-                        .position(|q| tempos.get(&q.id).is_none_or(|&t| t > bpm))
-                        .unwrap_or(st.queue.len())
-                        .max(2.min(st.queue.len()));
-                    st.queue.insert(at, item);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut tempos: std::collections::HashMap<i64, f64> =
+            known.iter().map(|id| (*id, key(id).unwrap())).collect();
+        let p = self.clone();
+        std::thread::spawn(move || {
+            // Measure the held-back songs, a few at a time.
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let found = Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&id) = pending.get(i) else { return };
+                        if p.lock().shuffle_gen != round {
+                            return;
+                        }
+                        let bpm = p.analysis_of(id).as_ref().and_then(crate::mix::sort_bpm);
+                        found.lock().unwrap().push((id, bpm));
+                    });
                 }
             });
-        }
+            let mut found = found.into_inner().unwrap();
+            found.sort_by(|a, b| match (a.1, b.1) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (x, y) => y.is_some().cmp(&x.is_some()),
+            });
+            // Then all into place in one go: each among the tempos already
+            // queued (never into the next two, which may already be planned);
+            // songs with no usable tempo at the end.
+            let mut st = p.lock();
+            if st.shuffle_gen != round {
+                return;
+            }
+            for (id, bpm) in found {
+                let at = match bpm {
+                    Some(bpm) => {
+                        tempos.insert(id, bpm);
+                        st.queue
+                            .iter()
+                            .position(|q| tempos.get(&q.id).is_none_or(|&t| t > bpm))
+                            .unwrap_or(st.queue.len())
+                            .max(2.min(st.queue.len()))
+                    }
+                    None => st.queue.len(),
+                };
+                st.queue.insert(at, QItem::plain(id));
+            }
+        });
         Ok(())
     }
 
