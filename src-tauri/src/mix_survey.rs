@@ -25,7 +25,9 @@ fn mix_survey() {
     let genres = std::env::var("JB_GENRES").expect("JB_GENRES");
     let per: usize = std::env::var("JB_PAIRS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
     let measure = |id: i64| -> Option<Analysis> {
-        cached_analysis(&db, id).or_else(|| {
+        // With JB_NO_AI, always the old analyser (the cache may hold AI grids).
+        let cached = if std::env::var_os("JB_NO_AI").is_some() { None } else { cached_analysis(&db, id) };
+        cached.or_else(|| {
             let (p, _, _) = db.track_file(id).ok()??;
             analysis::analyse_file(Path::new(&p)).ok()
         })
@@ -34,27 +36,54 @@ fn mix_survey() {
     // apart / unsteady or unsure / no beat), not measurable.
     let (mut tight, mut slip, mut far, mut unsure, mut beatless, mut other) = (0, 0, 0, 0, 0, 0);
     let mut gaps = Vec::new();
-    for genre in genres.split(';') {
+    // JB_REPLAY: a file of "genre<TAB>from<TAB>to" pairs from an earlier run
+    // (JB_SAVE writes one), so two analysers can be judged on the same songs.
+    let replay: Option<Vec<(String, i64, i64)>> = std::env::var("JB_REPLAY").ok().map(|f| {
+        std::fs::read_to_string(f).unwrap().lines().filter_map(|l| {
+            let mut it = l.split('\t');
+            Some((it.next()?.to_string(), it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        }).collect()
+    });
+    let mut saved = String::new();
+    let genre_list: Vec<String> = match &replay {
+        Some(r) => { let mut g: Vec<String> = r.iter().map(|x| x.0.clone()).collect(); g.dedup(); g }
+        None => genres.split(';').map(String::from).collect(),
+    };
+    for genre in genre_list.iter().map(String::as_str) {
         println!("\n== {genre}");
-        for _ in 0..per {
+        let fixed: Vec<(i64, i64)> = replay.iter().flatten().filter(|x| x.0 == genre).map(|x| (x.1, x.2)).collect();
+        let rounds = if replay.is_some() { fixed.len() } else { per };
+        for round in 0..rounds {
             // Local files only: this test has no Plex connection.
             let local = |id: &i64| db.track_file(*id).ok().flatten().is_some_and(|f| !crate::plex::is_plex(&f.0));
-            let Some(from) = db.random_tracks(Some(genre), &[], 20).unwrap().into_iter().find(|id| local(id)) else { break };
+            let pinned = fixed.get(round).copied();
+            let from = match pinned {
+                Some((f, _)) => f,
+                None => match db.random_tracks(Some(genre), &[], 20).unwrap().into_iter().find(|id| local(id)) {
+                    Some(f) => f,
+                    None => break,
+                },
+            };
             let (pa, da, _) = db.track_file(from).unwrap().unwrap();
             let Some(a) = measure(from) else {
                 println!("  {}: couldn't be read", name(&pa));
                 other += 1;
                 continue;
             };
-            let cands: Vec<i64> = db.random_tracks(Some(genre), &[from], 80).unwrap().into_iter().filter(|id| local(id)).take(40).collect();
-            if cands.is_empty() {
-                break;
-            }
-            let pick = choose_match(&a, &cands, |id| cached_analysis(&db, id), &measure);
-            let (to, gap) = match pick {
-                Some((g, id)) if g <= MAX_BPM => (id, Some(g)),
-                p => (cands[0], p.map(|x| x.0)), // Auto-DJ falls back to the first
+            let (to, gap) = if let Some((_, to)) = pinned {
+                (to, measure(to).and_then(|b| mix::bpm_gap(&a, &b)))
+            } else {
+                let cands: Vec<i64> = db.random_tracks(Some(genre), &[from], 80).unwrap().into_iter().filter(|id| local(id)).take(40).collect();
+                if cands.is_empty() {
+                    break;
+                }
+                let cache = |id| if std::env::var_os("JB_NO_AI").is_some() { None } else { cached_analysis(&db, id) };
+                match choose_match(&a, &cands, cache, &measure) {
+                    Some((g, id)) if g <= MAX_BPM => (id, Some(g)),
+                    p => (cands[0], p.map(|x| x.0)), // Auto-DJ falls back to the first
+                }
             };
+            saved += &format!("{genre}\t{from}\t{to}\n");
             let (pb, dbur, _) = db.track_file(to).unwrap().unwrap();
             let b = measure(to);
             let head = format!(
@@ -118,6 +147,9 @@ fn mix_survey() {
             );
         }
     }
+    if let Ok(f) = std::env::var("JB_SAVE") {
+        std::fs::write(f, &saved).unwrap();
+    }
     let n = tight + slip + far + unsure + beatless + other;
     gaps.sort_by(f64::total_cmp);
     println!(
@@ -149,6 +181,55 @@ fn gapless_shift() {
         println!("{:>5} ms  {}", (d[d.len() / 2] * 1000.0).round(), name(&p));
         n += 1;
         if n == 12 {
+            break;
+        }
+    }
+}
+
+/// The old onset analyser against Beat This!, song by song, with timings.
+#[test]
+#[ignore = "needs JB_DB"]
+fn beat_ai_compare() {
+    let db = Db::open(Path::new(&std::env::var("JB_DB").expect("JB_DB"))).unwrap();
+    let n: usize = std::env::var("JB_N").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+    let mut done = 0;
+    for id in db.random_tracks(None, &[], 200).unwrap() {
+        let (p, _, _) = db.track_file(id).unwrap().unwrap();
+        if crate::plex::is_plex(&p) {
+            continue;
+        }
+        let path = Path::new(&p);
+        // SAFETY: tests here run one at a time (--test-threads=1).
+        unsafe { std::env::set_var("JB_NO_AI", "1") };
+        let t = std::time::Instant::now();
+        let Ok(old) = analysis::analyse_file(path) else { continue };
+        let t_old = t.elapsed();
+        unsafe { std::env::remove_var("JB_NO_AI") };
+        let t = std::time::Instant::now();
+        let Ok(new) = analysis::analyse_file(path) else { continue };
+        let t_new = t.elapsed();
+        let jitter = |a: &Analysis| -> f64 {
+            // Spread of beat times about a line fitted over each 16 beats (ms).
+            let b: Vec<f64> = a.beats.iter().map(|&x| x as f64).collect();
+            let mut e = Vec::new();
+            for w in b.windows(16).step_by(16) {
+                let n = w.len() as f64;
+                let mk = (n - 1.0) / 2.0;
+                let mt = w.iter().sum::<f64>() / n;
+                let p = w.iter().enumerate().map(|(k, t)| (k as f64 - mk) * (t - mt)).sum::<f64>()
+                    / w.iter().enumerate().map(|(k, _)| (k as f64 - mk).powi(2)).sum::<f64>();
+                e.extend(w.iter().enumerate().map(|(k, t)| (t - (mt + p * (k as f64 - mk))).abs()));
+            }
+            e.sort_by(f64::total_cmp);
+            e.get(e.len() / 2).copied().unwrap_or(f64::NAN) * 1000.0
+        };
+        println!(
+            "{:<44} old {:>5.1} BPM c{:>4.1} jitter {:>4.1} ms ({:>4.1}s) | AI {:>5.1} BPM c{:>4.1} jitter {:>4.1} ms, {} bars ({:>4.1}s)",
+            name(&p), old.bpm, old.confidence, jitter(&old), t_old.as_secs_f32(),
+            new.bpm, new.confidence, jitter(&new), new.downbeats.len(), t_new.as_secs_f32()
+        );
+        done += 1;
+        if done == n {
             break;
         }
     }

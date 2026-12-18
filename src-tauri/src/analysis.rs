@@ -27,7 +27,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 /// Bump when the algorithm changes, so cached results are redone.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 const TARGET_RATE: u32 = 11025;
 const N: usize = 1024;
@@ -181,6 +181,39 @@ impl Features {
     }
 
     pub fn finish(self) -> Analysis {
+        self.finish_with(None)
+    }
+
+    /// As [`finish`](Self::finish), taking beats and downbeats (seconds) from
+    /// the AI tracker when it has them; tempo, confidence and sections follow.
+    pub fn finish_with(self, ai: Option<(Vec<f32>, Vec<f32>)>) -> Analysis {
+        if let Some((beats, downbeats)) = ai.filter(|(b, _)| b.len() >= 16) {
+            let n = self.flux.len();
+            let to_frame = |t: f32| (((t * self.sr) as usize).saturating_sub(N * 3 / 4) / HOP).min(n.saturating_sub(1));
+            let db_frames: Vec<usize> = downbeats.iter().map(|&t| to_frame(t)).collect();
+            let sections = find_sections(&db_frames, n, &self);
+            let (first, last) = (beats[0] as f64, beats[beats.len() - 1] as f64);
+            let period = crate::mix::fit_period(&beats, first, last).unwrap_or(0.5);
+            // How regular the beat is: the share of beat gaps within 5% of the
+            // tempo, scaled so the old "usable" mark (1.5) is 15% regular.
+            // (A gap of a whole number of beats is a quiet patch, not a wobble.)
+            let regular = beats
+                .windows(2)
+                .filter(|w| {
+                    let k = (w[1] - w[0]) as f64 / period;
+                    k.round() >= 1.0 && (k - k.round()).abs() < 0.05 * k.round()
+                })
+                .count() as f32
+                / (beats.len() - 1) as f32;
+            return Analysis {
+                version: VERSION,
+                bpm: (60.0 / period) as f32,
+                confidence: 10.0 * regular,
+                beats,
+                downbeats,
+                sections,
+            };
+        }
         let fps = self.fps();
         let n = self.flux.len();
         if n < (fps * 4.0) as usize {
@@ -612,6 +645,9 @@ pub fn analyse_file(path: &Path) -> Result<Analysis> {
         }
     }
     let mut feats = Features::new(rate);
+    // The AI tracker needs the audio itself: kept for songs, not hour-long mixes.
+    let keep = (std::env::var_os("JB_NO_AI").is_none() && beat_ai::available()).then_some(rate as usize * 60 * 20);
+    let mut mono: Vec<f32> = Vec::new();
     'outer: loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -643,14 +679,98 @@ pub fn analyse_file(path: &Path) -> Result<Analysis> {
             count = count.min(limit.saturating_sub(out_frames) as usize);
         }
         for frame in sb.samples().chunks(ch).skip(first).take(count) {
-            feats.push(frame.iter().sum::<f32>() / ch as f32);
+            let m = frame.iter().sum::<f32>() / ch as f32;
+            feats.push(m);
+            if keep.is_some_and(|k| mono.len() < k) {
+                mono.push(m);
+            }
         }
         out_frames += count as u64;
         if limit_frames.is_some_and(|limit| out_frames >= limit) {
             break 'outer;
         }
     }
-    Ok(feats.finish())
+    let ai = keep.filter(|&k| mono.len() < k).and_then(|_| beat_ai::track(&mono, rate));
+    Ok(feats.finish_with(ai))
+}
+
+/// Beat This! (Foscarin, Schlüter & Widmer, ISMIR 2024; MIT): a transformer
+/// that marks beats and downbeats far more reliably than onset autocorrelation.
+/// Its two ONNX models live in a `models` folder beside the app.
+pub mod beat_ai {
+    use beat_this::{BeatThis, RtenRuntime};
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    type Tracker = BeatThis<<RtenRuntime as beat_this::Runtime>::Model>;
+
+    fn models() -> Option<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(d) = std::env::var_os("JB_MODELS") {
+            dirs.push(d.into());
+        }
+        if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+            dirs.push(exe.join("models"));
+        }
+        if let Some(d) = option_env!("CARGO_MANIFEST_DIR") {
+            dirs.push(PathBuf::from(d).join("models")); // dev builds
+        }
+        dirs.into_iter().find(|d| d.join("beat_this.onnx").is_file() && d.join("mel_spectrogram.onnx").is_file())
+    }
+
+    fn tracker() -> &'static Option<Mutex<Tracker>> {
+        static T: OnceLock<Option<Mutex<Tracker>>> = OnceLock::new();
+        T.get_or_init(|| {
+            let dir = models()?;
+            match BeatThis::new(&RtenRuntime, &dir.join("mel_spectrogram.onnx"), &dir.join("beat_this.onnx")) {
+                Ok(t) => Some(Mutex::new(t)),
+                Err(e) => {
+                    log::warn!("beat tracker unavailable: {e:#}");
+                    None
+                }
+            }
+        })
+    }
+
+    pub fn available() -> bool {
+        tracker().is_some()
+    }
+
+    /// Beats and downbeats (seconds) in mono audio, each placed between the
+    /// model's 20 ms frames by fitting a parabola through its scores.
+    pub fn track(mono: &[f32], rate: u32) -> Option<(Vec<f32>, Vec<f32>)> {
+        let t = tracker().as_ref()?;
+        let a = t.lock().unwrap_or_else(|e| e.into_inner()).analyze_audio(mono, rate).ok()?;
+        let fine = |times: &[f32], logits: &[f32]| -> Vec<f32> {
+            times
+                .iter()
+                .map(|&s| {
+                    let i = (s * FPS).round() as usize;
+                    if i == 0 || i + 1 >= logits.len() {
+                        return s;
+                    }
+                    let (l, c, r) = (logits[i - 1], logits[i], logits[i + 1]);
+                    let den = l - 2.0 * c + r;
+                    let d = if den < 0.0 { (0.5 * (l - r) / den).clamp(-0.5, 0.5) } else { 0.0 };
+                    (i as f32 + d) / FPS
+                })
+                .collect()
+        };
+        let beats = fine(&a.beats, &a.beat_logits);
+        // Downbeats sit on beats: take the refined beat nearest each one.
+        let downbeats = a
+            .downbeats
+            .iter()
+            .filter_map(|&d| {
+                let k = a.beats.iter().position(|&b| (b - d).abs() < 0.001)?;
+                Some(beats[k])
+            })
+            .collect();
+        Some((beats, downbeats))
+    }
+
+    /// The model's frame rate.
+    const FPS: f32 = 50.0;
 }
 
 #[cfg(test)]

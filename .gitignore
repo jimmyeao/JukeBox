@@ -30,3 +30,6 @@ dist-ssr
 *.key
 *.key.pub
 /~/
+
+# Beat This! models (~83 MB): copied in, not committed
+/src-tauri/models/
