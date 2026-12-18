@@ -632,7 +632,7 @@ fn describe(e: ureq::Error) -> String {
                 .to_string();
             match (code, reason.as_str()) {
                 (404, _) if reason == "NO_ACTIVE_DEVICE" || msg.to_lowercase().contains("device") => {
-                    "No Spotify device is available. Open Spotify on this PC, your phone or a speaker, then try again.".into()
+                    "No Spotify device is available. Open Spotify on this computer, your phone or a speaker, then try again.".into()
                 }
                 (403, "PREMIUM_REQUIRED") => "Playing songs needs Spotify Premium.".into(),
                 (403, _) if msg.to_lowercase().contains("premium") => "Playing songs needs Spotify Premium.".into(),

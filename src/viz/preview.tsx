@@ -34,7 +34,7 @@ function fake(t: number): AudioFrame {
     const low = 1 - i / 31;
     return Math.min(1, Math.max(0, low * bass * 0.9 + (1 - low) * (0.5 * mid + 0.5 * high) * (0.6 + 0.4 * Math.sin(t * 3 + i))));
   });
-  return { bass, mid, high, energy: 0.3 + 0.5 * sec, kick, bands };
+  return { bass, mid, high, energy: 0.3 + 0.5 * sec, kick, beat: beat % 1, bar: (beat / 4) % 1, bpm: BPM, bands };
 }
 
 function Preview() {

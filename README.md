@@ -1,6 +1,6 @@
 # JukeBox
 
-A party-machine music player for Windows (macOS later). It runs full screen
+A party-machine music player for Windows and macOS. It runs full screen
 on a touchscreen or with a mouse. Guests browse and queue songs, at the
 screen or from their phones, while the host keeps skip, volume and settings
 behind a PIN.
@@ -11,11 +11,47 @@ behind a PIN.
   sample-exact across track joins.
 - **Party mode:** a kiosk with a host PIN and a phone remote over Wi-Fi via a
   QR code, with per-guest limits.
+- **Videos and visuals:** local music videos, plus a three.js visualiser whose
+  scene changes follow the song's beats, bars and musical phrases.
+- **Spotify and Plex:** browse Spotify, control Spotify Connect devices (or play
+  in the app where supported), and build one library from local folders and
+  Plex servers.
 - **Design:** a dark "stage lighting" UI that takes its colours from the cover
   of the song that's playing.
 
 Design decisions, compliance notes for Spotify and Tidal, and the roadmap are
 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Screenshots
+
+| Browse | Spotify playlist |
+| --- | --- |
+| ![Browsing the library](docs/screenshots/browse.jpg) | ![A Spotify playlist](docs/screenshots/spotify-playlist.jpg) |
+
+| Party mode | Party-mode visuals |
+| --- | --- |
+| ![Party mode with phone remote QR code](docs/screenshots/party-mode.jpg) | ![Spotify visuals in party mode](docs/screenshots/party-visuals.jpg) |
+
+## Spotify visuals and system audio
+
+Visuals for ordinary library songs analyse JukeBox's own playback. Spotify's
+audio is DRM-protected, so visuals for Spotify songs are a separate opt-in:
+turn on **Music sources → Spotify → Visuals for Spotify songs**. JukeBox then
+listens to the computer's output — everything that is playing, not only
+Spotify — and analyses it locally in memory. Windows uses WASAPI loopback;
+macOS uses ScreenCaptureKit.
+
+The first time this runs on macOS, approve the Screen Recording/System Audio
+prompt. If you miss it, enable JukeBox in **System Settings → Privacy &
+Security → Screen Recording**, then reopen the visualiser. No video is saved:
+the screen stream is only the smallest possible capture needed to receive
+system audio.
+
+This feature is off by default because Spotify's Developer Policy says apps
+must not analyse Spotify audio. The setting explains that risk in the app;
+only enable it if you accept it. Playback itself still needs Spotify Premium
+and either an available Spotify Connect device or a browser/webview supported
+by Spotify's Web Playback SDK.
 
 ## Develop
 

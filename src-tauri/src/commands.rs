@@ -292,7 +292,7 @@ pub async fn update_install(app: AppHandle, party: Pa<'_>) -> Result<(), String>
 pub fn viz_enable(p: Pl, on: bool) {
     p.set_viz(on);
 }
-/// Visuals from everything the PC plays (for Spotify songs; see loopback.rs).
+/// Visuals from everything the computer plays (for Spotify songs; see loopback.rs).
 #[tauri::command]
 pub fn viz_system_audio(app: AppHandle, l: State<crate::loopback::Loopback>, on: bool) {
     l.set(app, on);

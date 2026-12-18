@@ -121,8 +121,8 @@ export function PartyView({ nav }: { nav: (r: Route) => void }) {
           </button>
         </div>
         <p className="muted small">
-          Phones need to be on the same Wi-Fi as this PC. The first time, Windows may ask whether JukeBox can use the
-          network: allow it on private networks.
+          Phones need to be on the same Wi-Fi as this computer. The first time, your firewall may ask whether JukeBox
+          can use the network: allow it on private networks.
         </p>
       </section>
     );

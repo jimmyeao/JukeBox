@@ -4,7 +4,7 @@ Status: draft v0.2 (2026-12-17). Living document — update when a decision chan
 
 ## 1. Product in one paragraph
 
-A party-machine music player for Windows (macOS later). It runs full-screen on a
+A party-machine music player for Windows and macOS. It runs full-screen on a
 touchscreen or with a mouse. Guests can browse, search and queue songs, and
 can also queue from their phones over the LAN. It plays local and network
 (UNC/SMB) libraries gaplessly, including music videos, and has a striking
@@ -68,7 +68,7 @@ Not shipped in the product: librespot and Tidal downloaders.
 Since compliant in-app DRM playback of Spotify or Tidal isn't available to a
 product like this, we don't need an embedded Chromium with Widevine. That frees
 us to pick the best stack for **local-first, look and feel, gapless playback,
-macOS later, MSI plus auto-update**:
+Windows MSI plus auto-update, macOS from the same code**:
 
 | Layer | Choice | Why |
 |---|---|---|
@@ -287,8 +287,10 @@ queues: Policy III.5–7), and its data is fetched live and kept in memory only
 - Now Playing for Spotify songs: large cover, controls, link back.
 - Visuals for Spotify songs: the user's decision (2026-12-17), opt-in and off
   by default. Spotify's audio is DRM-protected in the web view, so visuals
-  react to WASAPI loopback of the whole PC output (`loopback.rs`), with no
-  beat grid (looks change on a timer, the pulse follows the live kick). The
+  react to system-output loopback (`loopback.rs`): WASAPI on Windows,
+  ScreenCaptureKit on macOS. The analyser tracks bass onsets live, estimates
+  tempo and beat phase, and quantizes look changes so pulses and transitions
+  land on the beat. macOS needs the Screen Recording/System Audio permission. The
   setting says plainly that Policy III.13 forbids analysing Spotify audio and
   that Spotify could switch off the user's developer app.
 - Not built: Spotify songs in JukeBox playlists or the queue, crossfades on

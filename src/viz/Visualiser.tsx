@@ -64,8 +64,10 @@ export type VisualiserProps = {
   pin?: string;
   /** Dev preview: use the WebGL2 backend, as PCs without WebGPU do. */
   forceWebGL?: boolean;
-  /** React to everything the PC plays (Spotify songs) instead of the engine. */
+  /** React to everything the computer plays (Spotify songs) instead of the engine. */
   systemAudio?: boolean;
+  /** System-audio capture failed (usually macOS permission). */
+  onAudioError?: (msg: string) => void;
 };
 
 /**
@@ -75,7 +77,7 @@ export type VisualiserProps = {
  */
 export default function Visualiser(props: VisualiserProps) {
   const box = useRef<HTMLDivElement>(null);
-  const live = useAudioFrames(!props.frames, !!props.systemAudio);
+  const live = useAudioFrames(!props.frames, !!props.systemAudio, props.systemAudio ? props.trackId : 0, props.onAudioError);
   const pr = useRef(props);
   pr.current = props;
   const st = useRef<State | null>(null);
@@ -198,6 +200,7 @@ export default function Visualiser(props: VisualiserProps) {
         last = now;
         const P = pr.current;
         const T = clockNow();
+        const a = P.frames ? P.frames.current : live.current;
 
         // The director: change on cue, prepare the next look ahead of time.
         if (s.ctx) {
@@ -210,10 +213,22 @@ export default function Visualiser(props: VisualiserProps) {
               const cue = s.cues[k];
               const forward = k === s.cueIdx + 1;
               // On cue: finish exactly on the downbeat. A new song: crossfade. A seek: quickly.
-              const dur =
+              let dur =
                 s.cueIdx === -1 && s.shown ? 1200 : forward ? (cue.fade === 0 ? 0 : Math.max(0, cue.at - T) * 1000) : 400;
-              s.cueIdx = k;
-              s.show(cue.preset, dur);
+              let wait = false;
+              if (!s.analysis && forward && s.shown && a.bpm > 0) {
+                const beatLen = 60 / a.bpm;
+                const zero = T - a.beat * beatLen;
+                const after = Math.max(cue.at, T);
+                const target = zero + Math.ceil((after - zero) / beatLen) * beatLen;
+                const start = target - Math.min(Math.max(cue.fade, beatLen), beatLen * 2);
+                wait = T < start;
+                dur = Math.max(0, (target - T) * 1000);
+              }
+              if (!wait) {
+                s.cueIdx = k;
+                s.show(cue.preset, dur);
+              }
             }
             const nx = s.cues[s.cueIdx + 1];
             if (nx && T > nx.at - nx.fade - 4) prepare(nx.preset);
@@ -232,8 +247,12 @@ export default function Visualiser(props: VisualiserProps) {
 
         const cue = s.cues[s.cueIdx];
         const music = musicAt(s.analysis, T, cue?.energy ?? 0.5);
-        const a = P.frames ? P.frames.current : live.current;
-        if (!s.analysis) music.pulse = a.kick; // no beat grid yet: follow the live kick
+        if (!s.analysis) {
+          music.beat = a.beat;
+          music.bar = a.bar;
+          music.bpm = a.bpm;
+          music.pulse = a.bpm > 0 ? Math.max(Math.pow(1 - a.beat, 3), a.kick * 0.85) : a.kick;
+        }
         setAudio(a, music, s.aspect);
         for (const l of [s.shown, s.fade?.to]) {
           if (!l) continue;

@@ -181,7 +181,7 @@ export function SpotifyResults({ q }: { q: string }) {
   );
 }
 
-/** Which Spotify Connect device plays: this PC, a phone, a speaker. */
+/** Which Spotify Connect device plays: this computer, a phone, a speaker. */
 function DevicePicker() {
   const sp = useSpotify();
   const [devices, setDevices] = useState<Awaited<ReturnType<typeof api.spotify.devices>> | null>(null);
@@ -394,7 +394,7 @@ function SpotifyVisualsToggle() {
       <span>
         <strong>Visuals for Spotify songs</strong>
         <span className="track-sub">
-          The visuals react to everything this PC plays, Spotify included. Spotify's developer policy says apps mustn't
+          The visuals react to everything this computer plays, Spotify included. Spotify's developer policy says apps mustn't
           analyse Spotify's audio, so Spotify could switch off your developer app if it objects. Off unless you turn it on.
         </span>
       </span>

@@ -303,13 +303,13 @@ function parseLyrics(raw: string): Lyrics {
 /** Versions without vocals often carry the vocal version's lyrics tag. */
 const INSTRUMENTAL = /\b(instrumental|karaoke|backing track)\b|\(inst\.?\)/i;
 
-/** Setting: visuals for Spotify songs, from the PC's sound (off by default). */
+/** Setting: visuals for Spotify songs, from the computer's sound (off by default). */
 export const SPOTIFY_VISUALS = "jb-sp-visuals";
 
 /**
  * Now Playing for a Spotify song playing in JukeBox: cover, title, controls
  * and a link back to Spotify. Visuals only if the host turned on "Visuals for
- * Spotify songs" (they react to everything the PC plays; see loopback.rs).
+ * Spotify songs" (they react to everything the computer plays; see loopback.rs).
  */
 function SpotifyNowPlayingView({ track: t, onClose }: { track: SpTrack; onClose: () => void }) {
   const sp = useSpotify();
@@ -366,6 +366,7 @@ function SpotifyNowPlayingView({ track: t, onClose }: { track: SpTrack; onClose:
               systemAudio
               colors={hashColors(`${t.artists}${t.album}`)}
               coverUrl={big ?? undefined}
+              onAudioError={toast}
               onFail={() => {
                 setVizFailed(true);
                 toast("Visuals aren't available on this graphics card, so JukeBox shows the album cover.");

@@ -4,6 +4,7 @@
 
 use rustfft::{FftPlanner, num_complex::Complex};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
@@ -21,6 +22,9 @@ pub struct Frame {
     pub energy: f32,
     /// 1 on a kick drum, decaying to 0.
     pub kick: f32,
+    pub beat: f32,
+    pub bar: f32,
+    pub bpm: f32,
     /// Log-spaced spectrum, 40 Hz to 16 kHz, 0..1.
     pub bands: Vec<f32>,
 }
@@ -48,6 +52,145 @@ impl Norm {
     }
 }
 
+struct BeatTracker {
+    onsets: VecDeque<(f64, f32)>,
+    period: f64,
+    zero: f64,
+    confidence: f32,
+}
+
+impl BeatTracker {
+    fn new() -> Self {
+        Self {
+            onsets: VecDeque::new(),
+            period: 0.5,
+            zero: 0.0,
+            confidence: 0.0,
+        }
+    }
+
+    fn onset(&mut self, t: f64, strength: f32) {
+        self.onsets.push_back((t, strength));
+        while self.onsets.front().is_some_and(|&(at, _)| at < t - 8.0) {
+            self.onsets.pop_front();
+        }
+        self.update();
+    }
+
+    fn add(hist: &mut [f32], lag: f64, weight: f32) {
+        const MIN: f64 = 0.32;
+        const BIN: f64 = 0.01;
+        if !(MIN..=0.86).contains(&lag) {
+            return;
+        }
+        let i = ((lag - MIN) / BIN).round() as usize;
+        if i >= hist.len() {
+            return;
+        }
+        hist[i] += weight;
+        if i > 0 {
+            hist[i - 1] += weight * 0.35;
+        }
+        if i + 1 < hist.len() {
+            hist[i + 1] += weight * 0.35;
+        }
+    }
+
+    fn update(&mut self) {
+        if self.onsets.len() < 6 {
+            return;
+        }
+        const MIN: f64 = 0.32;
+        const BIN: f64 = 0.01;
+        let mut hist = vec![0.0f32; ((0.86 - MIN) / BIN).round() as usize + 1];
+        let xs: Vec<_> = self.onsets.iter().copied().collect();
+        for (i, &(ta, sa)) in xs.iter().enumerate() {
+            for &(tb, sb) in &xs[i + 1..] {
+                let dt = tb - ta;
+                let w = (sa * sb).sqrt().clamp(0.05, 2.0);
+                for (div, mul) in [(1.0, 1.0), (2.0, 0.7), (4.0, 0.45)] {
+                    Self::add(&mut hist, dt / div, w * mul);
+                }
+                Self::add(&mut hist, dt * 2.0, w * 0.35);
+            }
+        }
+        let total: f32 = hist.iter().sum();
+        let Some((peak, &peak_w)) = hist
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        else {
+            return;
+        };
+        if total <= 0.0 || peak_w / total < 0.11 {
+            return;
+        }
+        let lo = peak.saturating_sub(1);
+        let hi = (peak + 1).min(hist.len() - 1);
+        let mut weighted = 0.0f64;
+        let mut weights = 0.0f32;
+        for (i, w) in hist.iter().enumerate().take(hi + 1).skip(lo) {
+            weighted += (MIN + i as f64 * BIN) * f64::from(*w);
+            weights += w;
+        }
+        if weights <= 0.0 {
+            return;
+        }
+        let period = weighted / f64::from(weights);
+        let tau = std::f64::consts::TAU;
+        let (mut sin, mut cos, mut wsum) = (0.0f64, 0.0f64, 0.0f64);
+        for &(t, strength) in &xs {
+            let a = tau * t / period;
+            let w = f64::from(strength);
+            sin += w * a.sin();
+            cos += w * a.cos();
+            wsum += w;
+        }
+        let coherence = ((sin * sin + cos * cos).sqrt() / wsum) as f32;
+        if coherence < 0.24 {
+            return;
+        }
+        let share = peak_w / total;
+        let confidence = coherence * (0.5 + share);
+        let reference = (sin.atan2(cos) / tau * period).rem_euclid(period);
+        if self.confidence == 0.0 {
+            self.period = period;
+            self.zero = reference;
+            self.confidence = confidence;
+            return;
+        }
+        let alpha = 0.22;
+        self.period += (period - self.period) * 0.16;
+        let current = self.zero.rem_euclid(period);
+        let diff = (reference - current).rem_euclid(period);
+        let signed = if diff > period / 2.0 {
+            diff - period
+        } else {
+            diff
+        };
+        self.zero += signed * alpha;
+        self.confidence += (confidence - self.confidence) * alpha as f32;
+    }
+
+    fn frame(&mut self, t: f64) -> (f32, f32, f32) {
+        while self.onsets.front().is_some_and(|&(at, _)| at < t - 8.0) {
+            self.onsets.pop_front();
+        }
+        if self.onsets.len() < 3 {
+            self.confidence = 0.0;
+        }
+        if self.confidence < 0.22 || self.onsets.len() < 6 {
+            return (0.0, 0.0, 0.0);
+        }
+        let beats = (t - self.zero) / self.period;
+        (
+            beats.rem_euclid(1.0) as f32,
+            (beats / 4.0).rem_euclid(1.0) as f32,
+            (60.0 / self.period) as f32,
+        )
+    }
+}
+
 pub struct Analyser {
     rate: f32,
     hist: Vec<f32>,
@@ -60,7 +203,11 @@ pub struct Analyser {
     energy: Norm,
     bands: Vec<Norm>,
     band_edges: Vec<(usize, usize)>,
-    bass_avg: f32,
+    bass_prev: Option<f32>,
+    flux_hist: VecDeque<f32>,
+    beats: BeatTracker,
+    quiet: u32,
+    started: Instant,
     kick: f32,
     since_kick: u32,
 }
@@ -93,7 +240,11 @@ impl Analyser {
             energy: Norm::new(),
             bands: (0..BANDS).map(|_| Norm::new()).collect(),
             band_edges,
-            bass_avg: 0.0,
+            bass_prev: None,
+            flux_hist: VecDeque::new(),
+            beats: BeatTracker::new(),
+            quiet: 0,
+            started: Instant::now(),
             kick: 0.0,
             since_kick: 100,
         }
@@ -136,16 +287,38 @@ impl Analyser {
         let (b_raw, m_raw, h_raw) = (sum(30.0, 150.0), sum(150.0, 2000.0), sum(2000.0, 12000.0));
         let e_raw = (b_raw * b_raw + m_raw * m_raw + h_raw * h_raw).sqrt();
 
-        // Kick: bass jumps well above its running average, at most ~4 per second.
+        if e_raw < 1e-5 {
+            self.quiet += 1;
+            if self.quiet == 45 {
+                self.beats = BeatTracker::new();
+            }
+        } else {
+            self.quiet = 0;
+        }
+
+        // Kick: a positive bass transient well above recent noise, at most ~4 per second.
+        let now = self.started.elapsed().as_secs_f64();
+        let jump = self.bass_prev.map(|p| (b_raw - p).max(0.0)).unwrap_or(0.0);
+        self.bass_prev = Some(b_raw);
+        self.flux_hist.push_back(jump);
+        if self.flux_hist.len() > 64 {
+            self.flux_hist.pop_front();
+        }
+        let mut recent: Vec<f32> = self.flux_hist.iter().copied().collect();
+        recent.sort_by(f32::total_cmp);
+        let noise = recent.get(recent.len() / 2).copied().unwrap_or(0.0);
         self.since_kick += 1;
-        let kicked = b_raw > self.bass_avg * 1.45 && b_raw > 1e-3 && self.since_kick > 14;
-        self.bass_avg += (b_raw - self.bass_avg) * 0.08;
+        let floor = noise * 3.0 + (self.bass.peak * 0.002).max(2e-5);
+        let kicked = jump > floor && self.since_kick > 14;
         if kicked {
             self.kick = 1.0;
             self.since_kick = 0;
+            let strength = (jump / (noise + (self.bass.peak * 0.002).max(2e-5))).clamp(0.2, 4.0);
+            self.beats.onset(now, strength);
         } else {
             self.kick *= 0.86;
         }
+        let (beat, bar, bpm) = self.beats.frame(now);
 
         let bands = self
             .band_edges
@@ -162,6 +335,9 @@ impl Analyser {
             high: self.high.step(h_raw, 0.6, 0.15),
             energy: self.energy.step(e_raw, 0.3, 0.05),
             kick: self.kick,
+            beat,
+            bar,
+            bpm,
             bands,
         }
     }
@@ -240,6 +416,35 @@ mod tests {
             .unwrap()
             .0;
         assert!(top < 6, "loudest band {top}");
+    }
+
+    #[test]
+    fn beat_tracker_locks_to_a_regular_pulse() {
+        let mut b = BeatTracker::new();
+        for n in 0..=16 {
+            b.onset(n as f64 * 0.5, 1.0);
+        }
+        let (beat, _, bpm) = b.frame(8.1);
+        assert!((118.0..=122.0).contains(&bpm), "bpm {bpm}");
+        assert!((beat - 0.2).abs() < 0.08, "beat {beat}");
+    }
+
+    #[test]
+    fn beat_tracker_tolerates_jitter_and_syncopation() {
+        let mut b = BeatTracker::new();
+        let p = 60.0 / 128.0;
+        let jitter = [0.0, 0.008, -0.006, 0.01, -0.004];
+        for n in 0..=20 {
+            let t = n as f64 * p + jitter[n % jitter.len()];
+            b.onset(t, 1.0);
+            if n % 4 == 2 {
+                b.onset(t + p * 0.5, 0.3);
+            }
+        }
+        let t = 20.0 * p + 0.1;
+        let (beat, _, bpm) = b.frame(t);
+        assert!((124.0..=132.0).contains(&bpm), "bpm {bpm}");
+        assert!((f64::from(beat) - 0.1 / p).abs() < 0.15, "beat {beat}");
     }
 
     #[test]

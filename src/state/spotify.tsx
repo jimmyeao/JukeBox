@@ -268,7 +268,7 @@ export function SpotifyProvider({ children }: { children: ReactNode }) {
       }
       const devs: SpDevice[] = await api.spotify.devices();
       if (!devs.length) {
-        throw "No Spotify device is available. Open Spotify on this PC, your phone or a speaker, then try again.";
+        throw "No Spotify device is available. Open Spotify on this computer, your phone or a speaker, then try again.";
       }
       const id = devs.find((d) => d.id === device)?.id ?? devs.find((d) => d.active)?.id ?? devs[0].id;
       await api.spotify.play({ ...opts, device: id });

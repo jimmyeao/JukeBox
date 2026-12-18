@@ -125,7 +125,7 @@ function Welcome({ nav }: { nav: Nav }) {
     <section className="welcome">
       <h1 className="hero-title">Bring the music.</h1>
       <p className="hero-sub">
-        Point JukeBox at the folders where your music lives: on this PC or on a network share. It reads your tags,
+        Point JukeBox at the folders where your music lives: on this computer or on a network share. It reads your tags,
         artwork and lyrics, and the party can start queueing.
       </p>
       {scan.running ? (
