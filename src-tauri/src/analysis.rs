@@ -27,7 +27,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 /// Bump when the algorithm changes, so cached results are redone.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 const TARGET_RATE: u32 = 11025;
 const N: usize = 1024;
@@ -578,7 +578,9 @@ pub fn analyse_file(path: &Path) -> Result<Analysis> {
     let probed = symphonia::default::get_probe().format(
         &hint,
         mss,
-        &FormatOptions::default(),
+        // Gapless, as playback decodes: else an MP3's encoder delay (~25 ms)
+        // puts every beat that much late against what's heard.
+        &FormatOptions { enable_gapless: true, ..Default::default() },
         &MetadataOptions::default(),
     )?;
     let mut format = probed.format;

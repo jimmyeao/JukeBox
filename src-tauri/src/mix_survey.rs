@@ -127,3 +127,29 @@ fn mix_survey() {
         gaps.get(gaps.len() / 2).copied().unwrap_or(f64::NAN)
     );
 }
+
+/// Old (non-gapless) saved analyses against a fresh one: MP3 beats should move
+/// earlier by the encoder delay, other formats not at all.
+#[test]
+#[ignore = "needs JB_DB"]
+fn gapless_shift() {
+    let db = Db::open(Path::new(&std::env::var("JB_DB").expect("JB_DB"))).unwrap();
+    let mut n = 0;
+    for id in db.random_tracks(None, &[], 400).unwrap() {
+        let Some(old) = db.analysis(id, 2).and_then(|j| serde_json::from_str::<Analysis>(&j).ok()) else { continue };
+        let (p, _, _) = db.track_file(id).unwrap().unwrap();
+        if crate::plex::is_plex(&p) || old.beats.len() < 32 {
+            continue;
+        }
+        let new = analysis::analyse_file(Path::new(&p)).unwrap();
+        let mut d: Vec<f32> = old.beats.iter().filter_map(|&b| {
+            new.beats.iter().map(|&x| x - b).min_by(|x, y| x.abs().total_cmp(&y.abs()))
+        }).collect();
+        d.sort_by(f32::total_cmp);
+        println!("{:>5} ms  {}", (d[d.len() / 2] * 1000.0).round(), name(&p));
+        n += 1;
+        if n == 12 {
+            break;
+        }
+    }
+}
