@@ -470,6 +470,29 @@ impl Db {
     }
 
     /// Auto-DJ: a random track from the same genre, avoiding recent plays.
+    /// Up to `n` random songs (no videos), from `genre` first, then any.
+    pub fn random_tracks(&self, genre: Option<&str>, avoid: &[i64], n: usize) -> Result<Vec<i64>> {
+        let c = self.c();
+        let not_in = avoid.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let not_in = if not_in.is_empty() { String::new() } else { format!("AND id NOT IN ({not_in})") };
+        let mut out: Vec<i64> = Vec::new();
+        if let Some(g) = genre {
+            let q = format!("SELECT id FROM tracks WHERE genre = ?1 AND is_video = 0 {not_in} ORDER BY RANDOM() LIMIT {n}");
+            let mut st = c.prepare(&q)?;
+            out.extend(st.query_map([g], |r| r.get::<_, i64>(0))?.filter_map(|x| x.ok()));
+        }
+        if out.len() < n {
+            let q = format!("SELECT id FROM tracks WHERE is_video = 0 {not_in} ORDER BY RANDOM() LIMIT {}", n - out.len());
+            let mut st = c.prepare(&q)?;
+            for id in st.query_map([], |r| r.get::<_, i64>(0))?.filter_map(|x| x.ok()) {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn random_track(&self, genre: Option<&str>, avoid: &[i64]) -> Result<Option<i64>> {
         let c = self.c();
         let avoid_sql = avoid

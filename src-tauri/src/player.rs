@@ -55,6 +55,8 @@ struct PState {
     /// The transition last planned (from, to, style), and whether a plan was set.
     mix_key: Option<(i64, i64, MixStyle)>,
     mix_set: bool,
+    /// Auto-DJ is choosing a tempo match in the background.
+    picking: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -177,8 +179,8 @@ impl Player {
         self.track_ref(id)
     }
 
-    /// Auto-DJ's next song: same genre as the last one, not played lately.
-    fn auto_pick(&self, st: &PState) -> Option<i64> {
+    /// The genre Auto-DJ follows, and songs it shouldn't pick.
+    fn pick_context(&self, st: &PState) -> (Option<String>, Vec<i64>) {
         let genre = st
             .tail
             .or(st.current)
@@ -188,7 +190,65 @@ impl Player {
         avoid.extend(st.current);
         avoid.extend(st.tail);
         avoid.extend(st.queue.iter().map(|q| q.id));
+        (genre, avoid)
+    }
+
+    /// Auto-DJ's next song: same genre as the last one, not played lately.
+    fn auto_pick(&self, st: &PState) -> Option<i64> {
+        let (genre, avoid) = self.pick_context(st);
         self.db.random_track(genre.as_deref(), &avoid).ok().flatten()
+    }
+
+    /// A song's beat grid: cached, else analysed now (under a second).
+    fn analysis_of(&self, id: i64) -> Option<crate::analysis::Analysis> {
+        use crate::analysis;
+        if let Some(a) = self.db.analysis(id, analysis::VERSION).and_then(|j| serde_json::from_str(&j).ok()) {
+            return Some(a);
+        }
+        let (path, _, _) = self.db.track_file(id).ok()??;
+        let a = analysis::analyse_file(std::path::Path::new(&path)).ok()?;
+        if let Ok(j) = serde_json::to_string(&a) {
+            let _ = self.db.save_analysis(id, analysis::VERSION, &j);
+        }
+        Some(a)
+    }
+
+    /// For mixing: from a batch of same-genre songs, the one whose tempo is
+    /// closest to `after` (songs already analysed first; a few more analysed
+    /// if none of those fit). Falls back to the first of the batch.
+    fn pick_matching(&self, after: i64, genre: Option<String>, avoid: Vec<i64>) -> Option<i64> {
+        let cands = self.db.random_tracks(genre.as_deref(), &avoid, 40).ok()?;
+        let first = *cands.first()?;
+        let Some(base) = self.analysis_of(after) else { return Some(first) };
+        let good = 0.04;
+        let mut best: Option<(f64, i64)> = None;
+        let consider = |id: i64, a: &crate::analysis::Analysis, best: &mut Option<(f64, i64)>| {
+            if let Some(g) = crate::mix::tempo_gap(&base, a) {
+                if best.is_none_or(|(bg, _)| g < bg) {
+                    *best = Some((g, id));
+                }
+            }
+        };
+        let mut fresh = Vec::new();
+        for &id in &cands {
+            match self
+                .db
+                .analysis(id, crate::analysis::VERSION)
+                .and_then(|j| serde_json::from_str::<crate::analysis::Analysis>(&j).ok())
+            {
+                Some(a) => consider(id, &a, &mut best),
+                None => fresh.push(id),
+            }
+        }
+        for id in fresh.into_iter().take(8) {
+            if best.is_some_and(|(g, _)| g <= good) {
+                break;
+            }
+            if let Some(a) = self.analysis_of(id) {
+                consider(id, &a, &mut best);
+            }
+        }
+        Some(best.filter(|(g, _)| *g <= 0.08).map(|(_, id)| id).unwrap_or(first))
     }
 
     /// Keep the engine's mix plan in step with what's playing and what's next.
@@ -208,11 +268,23 @@ impl Player {
             let Some(from) = status.upcoming.last().copied().or(status.current) else {
                 return clear(&mut st);
             };
-            // With an empty queue, Auto-DJ picks its next song now so it can be mixed in.
+            // With an empty queue, Auto-DJ picks its next song now, at a
+            // tempo that will mix, so it can be planned (in the background).
             if st.queue.is_empty() && st.auto_dj {
-                if let Some(id) = self.auto_pick(&st) {
-                    st.queue.push_back(QItem::plain(id));
+                if !st.picking {
+                    st.picking = true;
+                    let (genre, avoid) = self.pick_context(&st);
+                    let p = self.clone();
+                    std::thread::spawn(move || {
+                        let id = p.pick_matching(from, genre, avoid);
+                        let mut st = p.lock();
+                        st.picking = false;
+                        if let Some(id) = id.filter(|_| st.queue.is_empty()) {
+                            st.queue.push_back(QItem::plain(id));
+                        }
+                    });
                 }
+                return;
             }
             let Some(to) = st.queue.front().map(|q| q.id) else {
                 return clear(&mut st);
@@ -242,24 +314,12 @@ impl Player {
 
     /// Beat grids for both songs (cached, else analysed now), then the plan.
     fn make_plan(&self, from: i64, to: i64, style: MixStyle) -> Option<crate::mix::MixPlan> {
-        use crate::analysis;
-        let info = |id: i64| -> Option<(Option<analysis::Analysis>, f64)> {
-            let (path, dur, _) = self.db.track_file(id).ok()??;
+        let info = |id: i64| -> Option<(Option<crate::analysis::Analysis>, f64)> {
+            let (_, dur, _) = self.db.track_file(id).ok()??;
             if self.db.track_is_video(id) {
                 return None; // music videos keep their hard cuts
             }
-            let cached = self
-                .db
-                .analysis(id, analysis::VERSION)
-                .and_then(|j| serde_json::from_str(&j).ok());
-            let a = cached.or_else(|| {
-                let a = analysis::analyse_file(std::path::Path::new(&path)).ok()?;
-                if let Ok(j) = serde_json::to_string(&a) {
-                    let _ = self.db.save_analysis(id, analysis::VERSION, &j);
-                }
-                Some(a)
-            });
-            Some((a, dur))
+            Some((self.analysis_of(id), dur))
         };
         let (a, da) = info(from)?;
         let (b, db) = info(to)?;

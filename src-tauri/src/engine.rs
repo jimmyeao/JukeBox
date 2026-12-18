@@ -43,6 +43,9 @@ pub struct Boundary {
     pub track_id: i64,
     /// Position within the track at `at` (non-zero after a seek).
     pub offset: f64,
+    /// Only corrects the position of the same song (after a speed change): not
+    /// a song of its own, so never "upcoming" and never re-queued.
+    pub resync: bool,
 }
 
 /// Callbacks into the queue owner. All are invoked on the decoder thread.
@@ -208,7 +211,7 @@ impl Engine {
         let cur = b.front().filter(|x| x.at <= played && !ended).copied();
         let mut upcoming: Vec<i64> = b
             .iter()
-            .filter(|x| x.at > played)
+            .filter(|x| x.at > played && !x.resync)
             .map(|x| x.track_id)
             .collect();
         upcoming.extend(*self.shared.pending.lock().unwrap());
@@ -424,6 +427,10 @@ struct MixState {
     switched: bool,
     /// Incoming output frames still to drop (the resampler's start-up delay).
     skip_b: usize,
+    /// Outgoing position where the overlap began (it plays at normal speed).
+    heard0: f64,
+    base_speed: f64,
+    lock: Option<crate::mix::BeatLock>,
 }
 
 fn open_track(t: &TrackRef) -> Result<Active> {
@@ -586,7 +593,7 @@ impl DecoderThread {
                         .lock()
                         .unwrap()
                         .iter()
-                        .any(|b| b.at > played)
+                        .any(|b| b.at > played && !b.resync)
                 };
                 let in_place = !upcoming && self.cur.as_ref().is_some_and(|c| c.id == track.id);
                 self.flush(false);
@@ -649,7 +656,7 @@ impl DecoderThread {
             if requeue_current {
                 dropped.extend(audible);
             }
-            dropped.extend(b.iter().filter(|x| x.at > played).map(|x| x.track_id));
+            dropped.extend(b.iter().filter(|x| x.at > played && !x.resync).map(|x| x.track_id));
             b.clear();
         }
         dropped.extend(incoming);
@@ -664,11 +671,16 @@ impl DecoderThread {
     }
 
     fn push_boundary(&mut self, id: i64, offset: f64) {
+        self.push_mark(id, offset, false);
+    }
+
+    fn push_mark(&mut self, id: i64, offset: f64, resync: bool) {
         self.sh.end_at.store(u64::MAX, Ordering::Release);
         self.sh.boundaries.lock().unwrap().push_back(Boundary {
             at: self.written,
             track_id: id,
             offset,
+            resync,
         });
     }
 
@@ -745,7 +757,7 @@ impl DecoderThread {
                 if self.written >= self.resync_at + u64::from(self.out_rate / 2) || !off_speed {
                     if let (Some(cur), Some(lane)) = (self.cur.as_ref(), self.lane.as_ref()) {
                         let (id, pos) = (cur.id, cur.pos() - lane.lag());
-                        self.push_boundary(id, pos.max(0.0));
+                        self.push_mark(id, pos.max(0.0), true);
                     }
                     self.resync_at = if off_speed { self.written.max(1) } else { 0 };
                 }
@@ -806,6 +818,7 @@ impl DecoderThread {
         let mixer = Mixer::new((len * rate) as u64, (beat * rate) as u64, plan.style, self.out_rate);
         *self.sh.pending.lock().unwrap() = Some(t.id);
         let skip_b = lane.delay();
+        let lock = if t.id == plan.to { plan.lock.clone() } else { None };
         self.mix = Some(MixState {
             inc,
             lane,
@@ -816,6 +829,9 @@ impl DecoderThread {
             in_ended: false,
             switched: false,
             skip_b,
+            heard0: heard,
+            base_speed: speed,
+            lock,
         });
     }
 
@@ -896,6 +912,17 @@ impl DecoderThread {
         }
         if m.out_ended && m.in_ended && m.a[0].is_empty() {
             return self.finish_mix();
+        }
+        // Ride the beat: compare both songs' places in their beat grids and
+        // nudge the incoming speed (up to 2%) to close any gap.
+        if let Some(lock) = &m.lock {
+            if m.skip_b == 0 && !m.in_ended {
+                let rate = self.out_rate as f64;
+                let out_pos = m.heard0 + m.mixer.done() as f64 / rate;
+                let in_pos = m.inc.pos() - m.lane.lag() - m.b[0].len() as f64 * m.lane.speed_now() / rate;
+                let e = lock.error(out_pos, in_pos);
+                m.lane.set_speed(m.base_speed * (1.0 + (0.5 * e).clamp(-0.02, 0.02)));
+            }
         }
         let n = m.a[0].len().min(m.b[0].len());
         let (mut l, mut r) = (Vec::with_capacity(n), Vec::with_capacity(n));
@@ -1162,6 +1189,7 @@ mod tests {
                 speed: 1.03,
                 style: crate::mix::MixStyle::Filter,
                 beat: 0.1,
+                lock: None,
             })),
             pending: Mutex::new(None),
         });

@@ -55,6 +55,64 @@ pub struct MixPlan {
     pub style: MixStyle,
     /// One beat, in seconds of output: how long the bass swap takes.
     pub beat: f64,
+    /// Beat grids to stay locked to during the overlap (beat-matched mixes).
+    pub lock: Option<BeatLock>,
+}
+
+/// Keeps the incoming song on the outgoing song's beat: the engine compares
+/// where each song is in its own beat grid and nudges the incoming speed, as
+/// a DJ rides the pitch fader. Without it, a tempo estimate that's off by a
+/// fraction of a percent drifts audibly over eight bars.
+#[derive(Clone, Debug)]
+pub struct BeatLock {
+    pub out_beats: Vec<f64>,
+    pub in_beats: Vec<f64>,
+    /// Where the two grids line up: the mix-out and mix-in downbeats.
+    pub out_anchor: f64,
+    pub in_anchor: f64,
+    /// Outgoing beats per incoming beat (2 when the incoming song is counted in half time).
+    pub in_scale: f64,
+    /// One outgoing beat, in seconds.
+    pub period: f64,
+}
+
+impl BeatLock {
+    /// How far the incoming song is behind the beat, in seconds (negative: ahead).
+    pub fn error(&self, out_pos: f64, in_pos: f64) -> f64 {
+        let o = phase(&self.out_beats, out_pos) - phase(&self.out_beats, self.out_anchor);
+        let i = phase(&self.in_beats, in_pos) - phase(&self.in_beats, self.in_anchor);
+        (o - i * self.in_scale) * self.period
+    }
+}
+
+/// Position as a fractional beat number in a grid (extrapolated past its ends).
+fn phase(beats: &[f64], t: f64) -> f64 {
+    let n = beats.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let k = beats.partition_point(|&b| b <= t).clamp(1, n - 1);
+    let (a, b) = (beats[k - 1], beats[k]);
+    (k - 1) as f64 + (t - a) / (b - a).max(1e-6)
+}
+
+/// The beat period around [from, to], by a straight-line fit through the beats
+/// there (steadier than the song-wide tempo estimate).
+fn local_period(beats: &[f32], from: f64, to: f64) -> Option<f64> {
+    let xs: Vec<f64> = beats.iter().map(|&b| b as f64).filter(|&b| b >= from && b <= to).collect();
+    if xs.len() < 8 {
+        return None;
+    }
+    let n = xs.len() as f64;
+    let mi = (n - 1.0) / 2.0;
+    let mt = xs.iter().sum::<f64>() / n;
+    let (mut num, mut den) = (0.0, 0.0);
+    for (i, t) in xs.iter().enumerate() {
+        let di = i as f64 - mi;
+        num += di * (t - mt);
+        den += di * di;
+    }
+    Some(num / den).filter(|p| *p > 0.2 && *p < 2.0)
 }
 
 // ---------- planning ----------
@@ -79,17 +137,27 @@ fn music_end(a: Option<&Analysis>, dur: f64) -> f64 {
     }
 }
 
-/// The incoming speed that lines the beats up, if the tempos are close enough
-/// (counting double and half time).
-fn tempo_match(out: &Analysis, inn: &Analysis) -> Option<f64> {
+/// (speed, outgoing beats per incoming beat) that line the beats up, if the
+/// tempos are close enough, counting double and half time.
+fn tempo_match(out: &Analysis, inn: &Analysis) -> Option<(f64, f64)> {
     if out.confidence < MIN_CONFIDENCE || inn.confidence < MIN_CONFIDENCE || out.bpm <= 0.0 || inn.bpm <= 0.0 {
         return None;
     }
     let r = out.bpm as f64 / inn.bpm as f64;
-    [r, r * 2.0, r / 2.0]
+    [(r, 1.0), (r * 2.0, 0.5), (r / 2.0, 2.0)]
         .into_iter()
-        .min_by(|a, b| (a - 1.0).abs().total_cmp(&(b - 1.0).abs()))
-        .filter(|s| (s - 1.0).abs() <= MAX_SPEED_CHANGE)
+        .min_by(|a, b| (a.0 - 1.0).abs().total_cmp(&(b.0 - 1.0).abs()))
+        .filter(|(s, _)| (s - 1.0).abs() <= MAX_SPEED_CHANGE)
+}
+
+/// How far apart two songs' tempos are (0 = the same), counting double and
+/// half time; None when either beat is unclear. For Auto-DJ's picks.
+pub fn tempo_gap(a: &Analysis, b: &Analysis) -> Option<f64> {
+    if a.confidence < MIN_CONFIDENCE || b.confidence < MIN_CONFIDENCE || a.bpm <= 0.0 || b.bpm <= 0.0 {
+        return None;
+    }
+    let r = a.bpm as f64 / b.bpm as f64;
+    [r, r * 2.0, r / 2.0].into_iter().map(|s| (s - 1.0).abs()).min_by(f64::total_cmp)
 }
 
 /// Plan the transition from `from` into `to`. None: too short to mix, play gaplessly.
@@ -105,7 +173,7 @@ pub fn plan(
     let in_at = inn.and_then(first_downbeat).unwrap_or(0.0);
 
     if let (Some(o), Some(i)) = (out, inn) {
-        if let Some(speed) = tempo_match(o, i) {
+        if let Some((rough, in_scale)) = tempo_match(o, i) {
             let beat = 60.0 / o.bpm as f64;
             let mut bars = 8.0;
             while bars > 2.0 && (bars * 4.0 * beat > 32.0 || bars * 4.0 * beat > dur_out * 0.3 || bars * 4.0 * beat > dur_in * 0.4) {
@@ -117,7 +185,23 @@ pub fn plan(
             let section = o.sections.iter().rev().map(|s| s.start as f64).find(|&d| fits(d));
             let bar = o.downbeats.iter().rev().map(|&d| d as f64).find(|&d| fits(d));
             if let Some(out_at) = section.or(bar) {
-                return Some(MixPlan { from, to, out_at, len, in_at, speed, style, beat });
+                // Refine the speed from the beats right where the songs overlap.
+                let p_out = local_period(&o.beats, out_at - beat, out_at + len + beat).unwrap_or(beat);
+                let in_len = len * rough / in_scale.max(1.0);
+                let p_in = local_period(&i.beats, in_at - 1.0, in_at + in_len + 2.0);
+                let speed = p_in
+                    .map(|p| p * in_scale / p_out)
+                    .filter(|s| (s - 1.0).abs() <= MAX_SPEED_CHANGE + 0.01)
+                    .unwrap_or(rough);
+                let lock = BeatLock {
+                    out_beats: o.beats.iter().map(|&b| b as f64).collect(),
+                    in_beats: i.beats.iter().map(|&b| b as f64).collect(),
+                    out_anchor: out_at,
+                    in_anchor: in_at,
+                    in_scale,
+                    period: p_out,
+                };
+                return Some(MixPlan { from, to, out_at, len, in_at, speed, style, beat, lock: Some(lock) });
             }
         }
     }
@@ -132,6 +216,7 @@ pub fn plan(
         speed: 1.0,
         style,
         beat: 0.5,
+        lock: None,
     })
 }
 
@@ -211,6 +296,13 @@ impl Lane {
 
     pub fn speed_now(&self) -> f64 {
         self.speed
+    }
+
+    /// Change speed now (smoothly, within one chunk): for riding the beat.
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed;
+        self.target = speed;
+        let _ = self.rs.set_resample_ratio_relative(1.0 / speed, true);
     }
 
     pub fn gliding(&self) -> bool {
@@ -330,6 +422,9 @@ impl Mixer {
         }
     }
 
+    pub fn done(&self) -> u64 {
+        self.done
+    }
     pub fn finished(&self) -> bool {
         self.done >= self.total
     }
@@ -393,7 +488,8 @@ mod tests {
     fn beat_matched_mix_lands_on_bars() {
         let (a, b) = (grid(124.0, 240.0, 3.0), grid(120.0, 200.0, 3.0));
         let p = plan((1, Some(&a), 240.0), (2, Some(&b), 200.0), MixStyle::Blend).unwrap();
-        assert!((p.speed - 124.0 / 120.0).abs() < 1e-6, "incoming sped up to match");
+        assert!((p.speed - 124.0 / 120.0).abs() < 1e-4, "incoming sped up to match: {}", p.speed);
+        assert!(p.lock.is_some());
         let beat = 60.0 / 124.0;
         assert!((p.len - 32.0 * beat).abs() < 1e-6, "8 bars");
         assert!(a.downbeats.iter().any(|&d| (d as f64 - p.out_at).abs() < 1e-6), "starts on a bar");
@@ -405,11 +501,21 @@ mod tests {
     fn double_time_counts_and_far_tempos_fade() {
         let (a, b) = (grid(128.0, 240.0, 3.0), grid(65.0, 240.0, 3.0));
         let p = plan((1, Some(&a), 240.0), (2, Some(&b), 240.0), MixStyle::Blend).unwrap();
-        assert!((p.speed - 128.0 / 130.0).abs() < 1e-6);
+        assert!((p.speed - 128.0 / 130.0).abs() < 1e-3, "{}", p.speed);
         let c = grid(90.0, 240.0, 3.0);
         let p = plan((1, Some(&a), 240.0), (2, Some(&c), 240.0), MixStyle::Filter).unwrap();
         assert_eq!((p.speed, p.len), (1.0, 8.0), "no match: a short filter fade");
         assert!(plan((1, None, 20.0), (2, None, 200.0), MixStyle::Blend).is_none(), "too short to mix");
+    }
+
+    #[test]
+    fn beat_lock_measures_drift() {
+        let (a, b) = (grid(120.0, 240.0, 3.0), grid(120.0, 240.0, 3.0));
+        let p = plan((1, Some(&a), 240.0), (2, Some(&b), 240.0), MixStyle::Blend).unwrap();
+        let l = p.lock.unwrap();
+        // In step: no error. Incoming 50 ms late: +50 ms.
+        assert!(l.error(p.out_at + 3.0, p.in_at + 3.0).abs() < 1e-6);
+        assert!((l.error(p.out_at + 3.0, p.in_at + 2.95) - 0.05).abs() < 1e-6);
     }
 
     #[test]
