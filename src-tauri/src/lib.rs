@@ -11,6 +11,8 @@ mod media;
 mod mediasrv;
 mod metadata;
 mod mix;
+#[cfg(test)]
+mod mix_survey;
 mod party;
 mod player;
 mod plex;

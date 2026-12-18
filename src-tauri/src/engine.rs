@@ -1198,6 +1198,8 @@ mod tests {
                 style: crate::mix::MixStyle::Filter,
                 beat: 0.1,
                 matched: true,
+                why: "",
+                steady: true,
             })),
             pending: Mutex::new(None),
         });

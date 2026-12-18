@@ -65,6 +65,11 @@ pub struct MixPlan {
     pub beat: f64,
     /// The beats are matched (else it's a plain fade).
     pub matched: bool,
+    /// Why it fades, when it does (for logs and tests).
+    pub why: &'static str,
+    /// The beat grids look steady through the overlap. When they don't, only
+    /// the kick drums (see [`refine`]) can show the mix will hold.
+    pub steady: bool,
 }
 
 // ---------- planning ----------
@@ -169,6 +174,17 @@ pub fn fit_period(beats: &[f32], from: f64, to: f64) -> Option<f64> {
     Some(p).filter(|p| *p > 0.2 && *p < 2.0)
 }
 
+/// A machine-steady tempo: the song's first and second halves, each fitted over
+/// hundreds of beats, agree to 0.15%. Programmed music does; a live band drifts.
+fn steady_song(a: &Analysis) -> bool {
+    let (Some(&first), Some(&last)) = (a.beats.first(), a.beats.last()) else { return false };
+    let mid = (first + last) as f64 / 2.0;
+    match (fit_period(&a.beats, first as f64, mid), fit_period(&a.beats, mid, last as f64)) {
+        (Some(p1), Some(p2)) => a.beats.len() >= 128 && (p1 / p2 - 1.0).abs() < 0.0015,
+        _ => false,
+    }
+}
+
 /// Plan the transition from `from` into `to`; songs more than `max_bpm` apart
 /// fade rather than beat-match. None: too short to mix, play gaplessly.
 pub fn plan(
@@ -183,9 +199,12 @@ pub fn plan(
     let end = music_end(out, dur_out);
     let in_at = inn.and_then(first_downbeat).unwrap_or(0.0);
 
+    let mut why = "beat unclear";
     if let (Some(o), Some(i)) = (out.filter(|a| usable(a)), inn.filter(|a| usable(a))) {
         let (in_scale, gap) = tempo_relation(o.bpm as f64, i.bpm as f64);
+        why = "tempos too far apart";
         if gap <= max_bpm {
+            why = "no bar to mix from";
             let beat = 60.0 / o.bpm as f64;
             let mut bars = 8.0;
             while bars > 2.0
@@ -220,9 +239,10 @@ pub fn plan(
                 let steady = match halves {
                     (Some(o1), Some(o2), Some(i1), Some(i2)) => (i1 / o1 - i2 / o2).abs() / in_scale <= 0.004,
                     _ => true,
-                };
-                if steady && (speed - 1.0).abs() <= MAX_SPEED_CHANGE {
-                    return Some(MixPlan { from, to, out_at, len, in_at, speed, style, beat, matched: true });
+                } || (steady_song(o) && steady_song(i));
+                why = "speed change too big";
+                if (speed - 1.0).abs() <= MAX_SPEED_CHANGE {
+                    return Some(MixPlan { from, to, out_at, len, in_at, speed, style, beat, matched: true, why: "", steady });
                 }
             }
         }
@@ -239,6 +259,8 @@ pub fn plan(
         style,
         beat: 0.5,
         matched: false,
+        why,
+        steady: true,
     })
 }
 
@@ -325,25 +347,107 @@ pub fn align_kicks(out: &[f32], inn: &[f32], pre: f64, speed: f64, reach: f64) -
     (peak > 0.0 && peak > median * 1.4).then_some(best)
 }
 
-/// Fine-tune a beat-matched plan's entry point so the kick drums land together.
-/// Returns the move made, if the kicks were clear enough to tell.
-pub fn refine(plan: &mut MixPlan, out_path: &std::path::Path, in_path: &std::path::Path) -> Option<f64> {
+/// What the kick drums said about a beat-matched plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KickCheck {
+    /// Locked on: the entry point moved by `moved` seconds and the speed by
+    /// `speed_fix`, so the kicks stay together right through the overlap.
+    Locked { moved: f64, speed_fix: f64 },
+    /// Too few clear kicks to tell; the beat grid is all there is.
+    Unclear,
+    /// The kicks wander apart however the songs are lined up (a live drummer,
+    /// or a tempo misread): fade instead.
+    Drifts,
+}
+
+/// Line the kick drums up through the whole overlap: the entry point, and the
+/// speed, from where the kicks actually fall rather than the beat grid.
+///
+/// Matches the kicks in 4-second windows along the overlap and fits a straight
+/// line through how far each window is off: the line's start is the move, its
+/// slope the speed error. Windows still off that line after the fix mean the
+/// tempo really wanders.
+pub fn refine(plan: &mut MixPlan, out_path: &std::path::Path, in_path: &std::path::Path) -> KickCheck {
     use crate::engine::decode_clip;
     let in_beat = plan.beat * plan.speed;
-    let secs = plan.len.min(16.0);
+    let secs = plan.len;
     let pre = in_beat;
     let a = decode_clip(out_path, plan.out_at, secs);
-    let b = decode_clip(in_path, plan.in_at - pre, secs * plan.speed + 2.0 * pre);
-    let (Some((ra, ca)), Some((rb, cb))) = (a, b) else { return None };
-    let shift = align_kicks(&kick_curve(&ca, ra), &kick_curve(&cb, rb), pre, plan.speed, in_beat * 0.55);
-    match shift {
-        Some(shift) => {
-            log::info!("mix {}->{}: x{:.4}, kicks moved {:+.0} ms", plan.from, plan.to, plan.speed, shift * 1000.0);
-            plan.in_at = (plan.in_at + shift).max(0.0);
+    let b = decode_clip(in_path, plan.in_at - pre, secs * plan.speed * 1.02 + 2.0 * pre);
+    let (Some((ra, ca)), Some((rb, cb))) = (a, b) else { return KickCheck::Unclear };
+    let (ka, kb) = (kick_curve(&ca, ra), kick_curve(&cb, rb));
+    let Some(shift) = align_kicks(&ka, &kb, pre, plan.speed, in_beat * 0.55) else {
+        log::info!("mix {}->{}: x{:.4}, no clear kick; using the beat grid", plan.from, plan.to, plan.speed);
+        return KickCheck::Unclear;
+    };
+    // How far off each window is, after that overall move.
+    let w = (4.0 * KICK_RATE) as usize;
+    let step = (2.0 * KICK_RATE) as usize;
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    let mut start = 0;
+    while start + w <= ka.len() {
+        let t0 = start as f64 / KICK_RATE;
+        if let Some(s) = align_kicks(&ka[start..start + w], &kb, pre + shift + t0 * plan.speed, plan.speed, in_beat * 0.3) {
+            pts.push((t0 + 2.0, s));
         }
-        None => log::info!("mix {}->{}: x{:.4}, no clear kick; using the beat grid", plan.from, plan.to, plan.speed),
+        start += step;
     }
-    shift
+    let fit = |pts: &[(f64, f64)]| -> (f64, f64) {
+        let n = pts.len() as f64;
+        let (mt, ms) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+        let den: f64 = pts.iter().map(|p| (p.0 - mt).powi(2)).sum();
+        let r = if den > 0.0 { pts.iter().map(|p| (p.0 - mt) * (p.1 - ms)).sum::<f64>() / den } else { 0.0 };
+        (ms - r * mt, r)
+    };
+    if pts.len() < 3 {
+        log::info!("mix {}->{}: x{:.4}, kicks moved {:+.0} ms (too few to check the tempo)", plan.from, plan.to, plan.speed, shift * 1000.0);
+        plan.in_at = (plan.in_at + shift).max(0.0);
+        return KickCheck::Locked { moved: shift, speed_fix: 0.0 };
+    }
+    // Fit, drop a window that's far off (a fill, a break), fit again.
+    let (a0, r0) = fit(&pts);
+    let kept: Vec<(f64, f64)> = pts.iter().copied().filter(|p| (p.1 - (a0 + r0 * p.0)).abs() < 0.03).collect();
+    let (a1, r1) = if kept.len() >= 3 { fit(&kept) } else { (a0, r0) };
+    let off = pts.iter().filter(|p| (p.1 - (a1 + r1 * p.0)).abs() > 0.02).count();
+    let speed = plan.speed + r1;
+    let drifts = off * 4 > pts.len() || r1.abs() > 0.015 || (speed - 1.0).abs() > MAX_SPEED_CHANGE;
+    log::info!(
+        "mix {}->{}: x{:.4} -> x{:.4}, kicks moved {:+.0} ms, {} of {} windows off{}",
+        plan.from, plan.to, plan.speed, speed, (shift + a1) * 1000.0, off, pts.len(),
+        if drifts { ": the tempo wanders, fading instead" } else { "" }
+    );
+    if drifts {
+        return KickCheck::Drifts;
+    }
+    plan.in_at = (plan.in_at + shift + a1).max(0.0);
+    plan.speed = speed;
+    KickCheck::Locked { moved: shift + a1, speed_fix: r1 }
+}
+
+/// The whole plan for a pair of songs, as the player makes it: from the beat
+/// grids, then checked against the kick drums, fading if they won't hold.
+pub fn plan_checked(
+    out: (i64, Option<&Analysis>, f64, &std::path::Path),
+    inn: (i64, Option<&Analysis>, f64, &std::path::Path),
+    style: MixStyle,
+    max_bpm: f64,
+) -> Option<(MixPlan, Option<KickCheck>)> {
+    let mut p = plan((out.0, out.1, out.2), (inn.0, inn.1, inn.2), style, max_bpm)?;
+    if !p.matched {
+        return Some((p, None));
+    }
+    let check = refine(&mut p, out.3, inn.3);
+    let hold = match check {
+        KickCheck::Locked { .. } => true,
+        KickCheck::Unclear => p.steady,
+        KickCheck::Drifts => false,
+    };
+    if !hold {
+        let mut f = plan((out.0, out.1, out.2), (inn.0, inn.1, inn.2), style, -1.0)?;
+        f.why = if check == KickCheck::Drifts { "kicks drift apart" } else { "tempo drifts, no clear kicks" };
+        return Some((f, Some(check)));
+    }
+    Some((p, Some(check)))
 }
 
 // ---------- a variable-speed deck ----------
@@ -626,6 +730,38 @@ impl Mixer {
     }
 }
 
+/// Test aid: renders the incoming song through the lane as the engine would
+/// and measures how far its kicks sit from the outgoing song's (ms; positive:
+/// incoming late) over 4-second windows at the start, middle and end of the
+/// overlap. None where a window has no clear kicks.
+#[cfg(test)]
+pub(crate) fn kick_offsets(plan: &MixPlan, pa: &std::path::Path, pb: &std::path::Path) -> Option<Vec<Option<f64>>> {
+    use crate::engine::decode_clip;
+    let (ra, ca) = decode_clip(pa, plan.out_at, plan.len)?;
+    let (rb, cb) = decode_clip(pb, plan.in_at, plan.len * plan.speed + 1.0)?;
+    let mut lane = Lane::new(rb, ra, plan.speed)?;
+    let mut o = [Vec::new(), Vec::new()];
+    for c in cb.chunks(4096) {
+        lane.push(c, c, &mut o);
+    }
+    let inn: Vec<f32> = o[0][lane.delay().min(o[0].len())..].to_vec();
+    let (ka, kb) = (kick_curve(&ca, ra), kick_curve(&inn, ra));
+    let w = (4.0 * KICK_RATE) as usize;
+    if ka.len() < w + 10 {
+        return Some(vec![]);
+    }
+    let mut shifts = Vec::new();
+    for start in [0, ka.len() / 2 - w / 2, ka.len().saturating_sub(w + 10)] {
+        let seg = &ka[start..start + w];
+        let pre = 0.3;
+        let from = (start as f64 / KICK_RATE - pre) * KICK_RATE;
+        let mut padded = vec![0.0; (-from).max(0.0) as usize];
+        padded.extend_from_slice(&kb[from.max(0.0) as usize..((from + w as f64 + 2.0 * pre * KICK_RATE) as usize).min(kb.len())]);
+        shifts.push(align_kicks(seg, &padded, pre, 1.0, plan.beat * 0.55).map(|s| (s * 1000.0).round()));
+    }
+    Some(shifts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,7 +866,6 @@ mod tests {
     #[test]
     #[ignore = "set JB_MIX to out|in[;out|in...]"]
     fn real_mix_stays_on_the_beat() {
-        use crate::engine::decode_clip;
         use std::path::Path;
         let pairs = std::env::var("JB_MIX").expect("JB_MIX");
         for pair in pairs.split(';') {
@@ -738,37 +873,19 @@ mod tests {
             let (pa, pb) = (Path::new(pa), Path::new(pb));
             let (a, b) = (crate::analysis::analyse_file(pa).unwrap(), crate::analysis::analyse_file(pb).unwrap());
             let dur = |a: &Analysis| a.beats.last().copied().unwrap_or(0.0) as f64 + 2.0;
-            let Some(mut plan) = plan((1, Some(&a), dur(&a)), (2, Some(&b), dur(&b)), MixStyle::Blend, 6.0) else {
+            let Some((plan, check)) =
+                plan_checked((1, Some(&a), dur(&a), pa), (2, Some(&b), dur(&b), pb), MixStyle::Blend, 6.0)
+            else {
                 continue;
             };
-            let grid_in = plan.in_at;
-            let moved = refine(&mut plan, pa, pb).map(|s| (s * 1000.0).round());
             println!(
-                "{} BPM -> {} BPM: speed {:.4}, out at {:.2}s, in at {:.3}s (grid {:.3}s, kick move {moved:?} ms), {:.1}s overlap, matched {}",
-                a.bpm, b.bpm, plan.speed, plan.out_at, plan.in_at, grid_in, plan.len, plan.matched
+                "{} BPM -> {} BPM: speed {:.4}, out at {:.2}s, in at {:.3}s ({check:?}), {:.1}s overlap, matched {} {}",
+                a.bpm, b.bpm, plan.speed, plan.out_at, plan.in_at, plan.len, plan.matched, plan.why
             );
             if !plan.matched {
                 continue;
             }
-            let (ra, ca) = decode_clip(pa, plan.out_at, plan.len).unwrap();
-            let (rb, cb) = decode_clip(pb, plan.in_at, plan.len * plan.speed + 1.0).unwrap();
-            let mut lane = Lane::new(rb, ra, plan.speed).unwrap();
-            let mut o = [Vec::new(), Vec::new()];
-            for c in cb.chunks(4096) {
-                lane.push(c, c, &mut o);
-            }
-            let inn: Vec<f32> = o[0][lane.delay().min(o[0].len())..].to_vec();
-            let (ka, kb) = (kick_curve(&ca, ra), kick_curve(&inn, ra));
-            let w = (4.0 * KICK_RATE) as usize;
-            let mut shifts = Vec::new();
-            for start in [0, ka.len() / 2 - w / 2, ka.len().saturating_sub(w + 10)] {
-                let seg = &ka[start..start + w];
-                let pre = 0.3;
-                let from = (start as f64 / KICK_RATE - pre) * KICK_RATE;
-                let mut padded = vec![0.0; (-from).max(0.0) as usize];
-                padded.extend_from_slice(&kb[from.max(0.0) as usize..((from + w as f64 + 2.0 * pre * KICK_RATE) as usize).min(kb.len())]);
-                shifts.push(align_kicks(seg, &padded, pre, 1.0, plan.beat * 0.55).map(|s| (s * 1000.0).round()));
-            }
+            let shifts = kick_offsets(&plan, pa, pb).expect("decode");
             println!("   kick offset (ms) at start / middle / end of the overlap: {shifts:?}");
             // Drift grows steadily; one odd window is a fill or a break.
             let off = shifts.iter().flatten().filter(|s| s.abs() > 15.0).count();

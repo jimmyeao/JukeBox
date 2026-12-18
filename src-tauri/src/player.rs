@@ -93,6 +93,47 @@ pub struct Player {
     app: AppHandle,
 }
 
+/// A song's saved beat analysis, if it's current.
+pub(crate) fn cached_analysis(db: &Db, id: i64) -> Option<crate::analysis::Analysis> {
+    db.analysis(id, crate::analysis::VERSION).and_then(|j| serde_json::from_str(&j).ok())
+}
+
+/// Auto-DJ's tempo match: of `cands`, the song closest in tempo to `base`,
+/// with the gap in BPM. Songs already measured are tried first; then up to 8
+/// more are measured with `fresh`, unless one within 1 BPM has turned up.
+pub(crate) fn choose_match(
+    base: &crate::analysis::Analysis,
+    cands: &[i64],
+    cached: impl Fn(i64) -> Option<crate::analysis::Analysis>,
+    fresh: impl Fn(i64) -> Option<crate::analysis::Analysis>,
+) -> Option<(f64, i64)> {
+    let good = 1.0; // BPM
+    let mut best: Option<(f64, i64)> = None;
+    let consider = |id: i64, a: &crate::analysis::Analysis, best: &mut Option<(f64, i64)>| {
+        if let Some(g) = crate::mix::bpm_gap(base, a) {
+            if best.is_none_or(|(bg, _)| g < bg) {
+                *best = Some((g, id));
+            }
+        }
+    };
+    let mut unmeasured = Vec::new();
+    for &id in cands {
+        match cached(id) {
+            Some(a) => consider(id, &a, &mut best),
+            None => unmeasured.push(id),
+        }
+    }
+    for id in unmeasured.into_iter().take(8) {
+        if best.is_some_and(|(g, _)| g <= good) {
+            break;
+        }
+        if let Some(a) = fresh(id) {
+            consider(id, &a, &mut best);
+        }
+    }
+    best
+}
+
 impl Player {
     pub fn start(app: AppHandle, db: Arc<Db>) -> Arc<Self> {
         let volume = db
@@ -274,34 +315,7 @@ impl Player {
         let cands = self.db.random_tracks(genre.as_deref(), &avoid, 40).ok()?;
         let first = *cands.first()?;
         let Some(base) = self.analysis_of(after) else { return Some(first) };
-        let good = 1.0; // BPM
-        let mut best: Option<(f64, i64)> = None;
-        let consider = |id: i64, a: &crate::analysis::Analysis, best: &mut Option<(f64, i64)>| {
-            if let Some(g) = crate::mix::bpm_gap(&base, a) {
-                if best.is_none_or(|(bg, _)| g < bg) {
-                    *best = Some((g, id));
-                }
-            }
-        };
-        let mut fresh = Vec::new();
-        for &id in &cands {
-            match self
-                .db
-                .analysis(id, crate::analysis::VERSION)
-                .and_then(|j| serde_json::from_str::<crate::analysis::Analysis>(&j).ok())
-            {
-                Some(a) => consider(id, &a, &mut best),
-                None => fresh.push(id),
-            }
-        }
-        for id in fresh.into_iter().take(8) {
-            if best.is_some_and(|(g, _)| g <= good) {
-                break;
-            }
-            if let Some(a) = self.analysis_of(id) {
-                consider(id, &a, &mut best);
-            }
-        }
+        let best = choose_match(&base, &cands, |id| cached_analysis(&self.db, id), |id| self.analysis_of(id));
         Some(best.filter(|(g, _)| *g <= max_bpm).map(|(_, id)| id).unwrap_or(first))
     }
 
@@ -379,11 +393,8 @@ impl Player {
         };
         let (a, da, pa) = info(from)?;
         let (b, db, pb) = info(to)?;
-        let mut plan = mix::plan((from, a.as_ref(), da), (to, b.as_ref(), db), style, max_bpm)?;
-        if plan.matched {
-            let _ = mix::refine(&mut plan, std::path::Path::new(&pa), std::path::Path::new(&pb));
-        }
-        Some(plan)
+        let (pa, pb) = (std::path::Path::new(&pa), std::path::Path::new(&pb));
+        mix::plan_checked((from, a.as_ref(), da, pa), (to, b.as_ref(), db, pb), style, max_bpm).map(|p| p.0)
     }
 
     /// Shuffle-play `ids` (at most `limit`). With DJ mixing on, the songs go in
