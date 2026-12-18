@@ -22,7 +22,7 @@ It is intended to become a product used by other people, likely open source.
 | UI | Dark only, album-art driven, search, genres, full-screen Now Playing with embedded lyrics | Visualisers |
 | Metadata | Embedded tags first, online lookup if missing | |
 | Integration | — | Home Assistant, Music Assistant |
-| Ship | MSI (Win) / PKG (mac), self-updating | |
+| Ship | MSI (Win) / DMG (mac), self-updating | |
 | Licence | Assume open source | |
 
 ## 3. Streaming services — the compliance reality
@@ -174,7 +174,7 @@ Original plan:
    gapless, mixing and visuals all work), internet radio, then Spotify
    (controller of the official app via Connect, bring your own client ID) and
    Tidal (previews).
-9. **Integrations**: Home Assistant and Music Assistant; macOS build (PKG).
+9. **Integrations**: Home Assistant and Music Assistant; macOS build (signed and notarized DMG).
 
 ## 8. Audio engine notes (as built)
 
@@ -205,11 +205,11 @@ Original plan:
   host-only and refused during a party, because it restarts the app. Without a pubkey and endpoint the build reports
   "doesn't check for updates" instead of failing.
 - **Release:** `node scripts/release.mjs X.Y.Z` bumps, tests, tags and pushes. `release.yml` runs tauri-action on
-  windows-latest: it builds, signs the update files and publishes a release with `latest.json`.
+  Windows and macOS: it builds both, signs the update files, signs and notarizes the macOS app, and
+  publishes a release with `latest.json`.
 - **Media keys:** `media.rs` uses souvlaki on the main window's HWND (SMTC), so media keys, the volume flyout and the
   lock screen control JukeBox. It's subject to the party lock.
-- **Not done:** Authenticode code signing (SmartScreen warns on first install; needs a certificate decision), macOS
-  `.pkg` and notarisation.
+- **Not done:** Authenticode code signing (SmartScreen warns on first install; needs a certificate decision).
 
 ## 8c. Music videos and visuals (as built)
 
