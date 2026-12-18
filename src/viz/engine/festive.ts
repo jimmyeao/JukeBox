@@ -65,7 +65,7 @@ type Cloud = { mesh: THREE.InstancedMesh; dispose(): void };
  * Many sprites with up to two vec4s of data each. `build` turns the data
  * nodes into the sprite's centre, colour, size and opacity.
  */
-function cloud(
+export function cloud(
   count: number,
   fill: (i: number, a: Float32Array, b: Float32Array) => void,
   build: (a: N, b: N) => { pos: N; color: N; size: N; alpha?: N },
