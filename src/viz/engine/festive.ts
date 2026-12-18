@@ -393,7 +393,7 @@ export const winter: Engine = {
 export const fireworks: Engine = {
   id: "fireworks",
   create(ctx, p) {
-    const { scene, camera } = scene3d(55);
+    const { scene, camera } = scene3d(p.view === 1 ? 72 : 55);
     const free: (() => void)[] = [];
     const objs: THREE.Object3D[] = [];
     const T = uniform(0);
@@ -401,47 +401,64 @@ export const fireworks: Engine = {
     free.push(sky(scene, new THREE.Color(0x02030f), new THREE.Color(0x141a3c), -90, flash));
     const rand = rng(11);
 
-    // Skyline: boxes with lit windows from a world-space pattern.
-    const city = new THREE.Group();
-    const bmat = new THREE.MeshBasicNodeMaterial();
-    const wp: N = positionWorld;
-    const cell: N = vec2(wp.x.add(wp.z.mul(0.3)).mul(3), wp.y.mul(3.2));
-    const inWin: N = step(0.3, fract(cell.x))
-      .mul(step(0.75, fract(cell.x)).oneMinus())
-      .mul(step(0.35, fract(cell.y)))
-      .mul(step(0.8, fract(cell.y)).oneMinus());
-    const lit: N = step(0.55, hash(cell.x.floor().add(500).add(cell.y.floor().mul(613))));
-    bmat.colorNode = vec3(0.012, 0.015, 0.035).add(vec3(1, 0.68, 0.32).mul(inWin.mul(lit).mul(0.9)));
-    for (let i = 0; i < 46; i++) {
-      const w = 1.5 + rand() * 2.5;
-      const h = 2 + Math.pow(rand(), 2) * 12;
-      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, 2 + rand() * 2), bmat);
-      m.position.set(-46 + i * 2 + rand(), h / 2, -26 - rand() * 6);
-      city.add(m);
-    }
-    scene.add(city);
-    objs.push(city);
+    // 0 harbour (skyline and reflecting water); 1 a field at night, looking up.
+    const field = (p.view ?? 0) === 1;
+    if (field) {
+      // A treeline silhouette along the bottom, lit faintly by the bursts.
+      const geo = new THREE.PlaneGeometry(220, 40);
+      const mat = new THREE.MeshBasicNodeMaterial({ alphaTest: 0.5 });
+      const x: N = uv().x;
+      const crowns: N = mx_fractal_noise_float(vec3(x.mul(60), 0, 0), 3, 2, 0.5).mul(0.08);
+      const ridge: N = mx_fractal_noise_float(vec3(x.mul(5), 3, 0), 2, 2, 0.5).mul(0.12).add(0.5).add(crowns);
+      mat.colorNode = vec3(0.01, 0.012, 0.025).add(vec3(0.06, 0.04, 0.02).mul(flash));
+      mat.opacityNode = step(uv().y, ridge);
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(0, -1, -30);
+      scene.add(m);
+      objs.push(m);
+    } else {
+      // Skyline: boxes with lit windows from a world-space pattern.
+      const city = new THREE.Group();
+      const bmat = new THREE.MeshBasicNodeMaterial();
+      const wp: N = positionWorld;
+      const cell: N = vec2(wp.x.add(wp.z.mul(0.3)).mul(3), wp.y.mul(3.2));
+      const inWin: N = step(0.3, fract(cell.x))
+        .mul(step(0.75, fract(cell.x)).oneMinus())
+        .mul(step(0.35, fract(cell.y)))
+        .mul(step(0.8, fract(cell.y)).oneMinus());
+      const lit: N = step(0.55, hash(cell.x.floor().add(500).add(cell.y.floor().mul(613))));
+      bmat.colorNode = vec3(0.012, 0.015, 0.035).add(vec3(1, 0.68, 0.32).mul(inWin.mul(lit).mul(0.9)));
+      for (let i = 0; i < 46; i++) {
+        const w = 1.5 + rand() * 2.5;
+        const h = 2 + Math.pow(rand(), 2) * 12;
+        const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, 2 + rand() * 2), bmat);
+        m.position.set(-46 + i * 2 + rand(), h / 2, -26 - rand() * 6);
+        city.add(m);
+      }
+      scene.add(city);
+      objs.push(city);
 
-    // Water: a real reflection, rippled.
-    const water = new THREE.Mesh(new THREE.PlaneGeometry(200, 120), new THREE.MeshBasicNodeMaterial());
-    {
-      const r: N = reflector({ resolutionScale: 0.35 });
-      const ripple: N = mx_fractal_noise_float(
-        vec3(positionWorld.x.mul(0.35), positionWorld.z.mul(1.6), T.mul(0.35)),
-        3,
-        2,
-        0.5,
-      );
-      r.uvNode = r.uvNode.add(vec2(ripple.mul(0.012), ripple.mul(0.03)));
-      (water.material as THREE.MeshBasicNodeMaterial).colorNode = r.rgb.mul(0.55).add(vec3(0.01, 0.015, 0.04));
-      r.target.rotateX(-Math.PI / 2);
-      r.target.position.set(0, 0, -20);
-      scene.add(r.target);
+      // Water: a real reflection, rippled.
+      const water = new THREE.Mesh(new THREE.PlaneGeometry(200, 120), new THREE.MeshBasicNodeMaterial());
+      {
+        const r: N = reflector({ resolutionScale: 0.35 });
+        const ripple: N = mx_fractal_noise_float(
+          vec3(positionWorld.x.mul(0.35), positionWorld.z.mul(1.6), T.mul(0.35)),
+          3,
+          2,
+          0.5,
+        );
+        r.uvNode = r.uvNode.add(vec2(ripple.mul(0.012), ripple.mul(0.03)));
+        (water.material as THREE.MeshBasicNodeMaterial).colorNode = r.rgb.mul(0.55).add(vec3(0.01, 0.015, 0.04));
+        r.target.rotateX(-Math.PI / 2);
+        r.target.position.set(0, 0, -20);
+        scene.add(r.target);
+      }
+      water.rotation.x = -Math.PI / 2;
+      water.position.set(0, 0, -20);
+      scene.add(water);
+      objs.push(water);
     }
-    water.rotation.x = -Math.PI / 2;
-    water.position.set(0, 0, -20);
-    scene.add(water);
-    objs.push(water);
 
     // Shells: each spark knows its shell; the shell's launch time and
     // place live in small uniform arrays the CPU fills on kicks.
@@ -499,7 +516,7 @@ export const fireworks: Engine = {
           size: select(
             rising.greaterThan(0.5),
             float(0.14).mul(showRocket),
-            mix(float(0.14), float(0.3), fade).mul(step(0.001, burst)),
+            mix(float(0.14), float(0.3), fade).mul(p.size ?? 1).mul(step(0.001, burst)),
           ),
         };
       },
@@ -515,9 +532,13 @@ export const fireworks: Engine = {
       const s = shellA[next];
       const c = shellC[next];
       next = (next + 1) % SHELLS;
-      const kind = p.willow ? (Math.random() < 0.6 ? 2 : 0) : [0, 0, 1, 2, 3][Math.floor(Math.random() * 5)];
-      s.set(now + delay, (Math.random() - 0.5) * 34, 9 + Math.random() * 7, kind);
-      const col = kind === 2 ? new THREE.Color(1, 0.72, 0.3) : palette[Math.floor(Math.random() * palette.length)];
+      const kind = p.willow ? (Math.random() < 0.8 ? 2 : 3) : [0, 0, 1, 2, 3][Math.floor(Math.random() * 5)];
+      if (field) s.set(now + delay, (Math.random() - 0.5) * 44, 12 + Math.random() * 10, kind);
+      else s.set(now + delay, (Math.random() - 0.5) * 34, 9 + Math.random() * 7, kind);
+      const col =
+        kind === 2 || p.willow
+          ? new THREE.Color(1, 0.62 + Math.random() * 0.15, 0.22 + Math.random() * 0.1)
+          : palette[Math.floor(Math.random() * palette.length)];
       c.set(col.r, col.g, col.b, 0.8 + Math.random() * 0.5);
     };
     let flashV = 0;
@@ -552,8 +573,14 @@ export const fireworks: Engine = {
         camera.aspect = ctx.aspect();
         camera.updateProjectionMatrix();
         const s = t * 0.04 * ctx.motion;
-        camera.position.set(Math.sin(s) * 3, 2.2, 14);
-        camera.lookAt(0, 7.5, -18);
+        if (field) {
+          // Lying back in the grass: steep, wide, slowly turning.
+          camera.position.set(0, 0.5, 6);
+          camera.lookAt(Math.sin(s) * 8, 11, -18);
+        } else {
+          camera.position.set(Math.sin(s) * 3, 2.2, 14);
+          camera.lookAt(0, 7.5, -18);
+        }
       },
       dispose: () => disposeAll(free, objs),
     };

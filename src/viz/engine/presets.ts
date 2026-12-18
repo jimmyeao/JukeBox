@@ -98,7 +98,7 @@ const ROWS: Row[] = [
   ["Spectrum Ring", "skyline", 1, { layout: 1 }],
   // Fireworks (all year: they suit a drop)
   ["Harbour Fireworks", "fireworks", 2, {}],
-  ["Golden Willows", "fireworks", 1, { willow: 1 }],
+  ["Golden Willows", "fireworks", 1, { willow: 1, view: 1, size: 1.8, sparks: 1200 }],
   // Christmas
   ["Alpine Village", "winter", 0, {}, { season: "xmas" }],
   ["Snow Gusts", "winter", 1, { view: 1, wind: 2, chase: 2 }, { season: "xmas" }],
