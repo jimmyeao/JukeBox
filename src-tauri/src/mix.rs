@@ -483,9 +483,11 @@ pub fn ai_check(plan: &mut MixPlan, out_path: &std::path::Path, in_path: &std::p
 /// The whole plan for a pair of songs, as the player makes it: from the beat
 /// grids, then a beat-match only if a second source backs it, else a fade.
 ///
-/// The kick drums, matched through the whole overlap, are the strongest
-/// evidence and decide on their own. Where they're too unclear to (rolling
-/// basslines), Beat This! has to agree with the beat grid instead.
+/// Beat This! has to agree with the beat grid's tempo (its grid then sets
+/// the speed and the entry), and the kick drums, matched through the
+/// overlap, must not show the songs drifting apart. Kicks alone don't
+/// approve a beat-match: heard through the real engine, the mixes they
+/// approved on their own were the ones that slipped, or sat half a beat out.
 pub fn plan_checked(
     out: (i64, Option<&Analysis>, f64, &std::path::Path),
     inn: (i64, Option<&Analysis>, f64, &std::path::Path),
@@ -498,17 +500,13 @@ pub fn plan_checked(
     }
     let ai = ai_check(&mut p, out.3, inn.3);
     let check = refine(&mut p, out.3, inn.3, ai == AiCheck::Agrees);
-    let hold = match check {
-        KickCheck::Locked { .. } => true,
-        KickCheck::Partial { .. } | KickCheck::Unclear => ai == AiCheck::Agrees,
-        KickCheck::Drifts => false,
-    };
+    let hold = ai == AiCheck::Agrees && check != KickCheck::Drifts;
     if !hold {
         let mut f = plan((out.0, out.1, out.2), (inn.0, inn.1, inn.2), style, -1.0)?;
         f.why = match (check, ai) {
             (KickCheck::Drifts, _) => "kicks drift apart",
-            (_, AiCheck::Unavailable) => "no clear kicks to check the beat",
-            _ => "no clear kicks, and Beat This! disagrees",
+            (_, AiCheck::Unavailable) => "Beat This! isn't available to check the beat",
+            _ => "Beat This! disagrees with the beat grid",
         };
         return Some((f, Some(check)));
     }
@@ -756,6 +754,11 @@ impl Mixer {
         }
     }
 
+    #[cfg(test)]
+    pub fn total_frames(&self) -> u64 {
+        self.total
+    }
+
     pub fn finished(&self) -> bool {
         self.done >= self.total
     }
@@ -801,7 +804,7 @@ impl Mixer {
 pub(crate) static AI_OFFSETS: std::sync::OnceLock<std::sync::Mutex<Option<Vec<f64>>>> = std::sync::OnceLock::new();
 
 #[cfg(test)]
-fn ai_offsets(out: &[f32], inn: &[f32], rate: u32) -> Option<Vec<f64>> {
+pub(crate) fn ai_offsets(out: &[f32], inn: &[f32], rate: u32) -> Option<Vec<f64>> {
     let n = out.len().min(inn.len());
     let (ob, _) = crate::analysis::beat_ai::track(&out[..n], rate)?;
     let (ib, _) = crate::analysis::beat_ai::track(&inn[..n], rate)?;
@@ -986,6 +989,81 @@ mod tests {
             // Drift grows steadily; one odd window is a fill or a break.
             let off = shifts.iter().flatten().filter(|s| s.abs() > 15.0).count();
             assert!(off <= 1, "kicks apart: {shifts:?}");
+        }
+    }
+
+    #[test]
+    /// A real song through the lane at normal speed against the same audio
+    /// plainly resampled: how far apart are they, overall and in the bass?
+    /// JB_FILE: a song. cargo test --release --lib lane_vs_plain -- --ignored --nocapture
+    #[ignore = "needs JB_FILE"]
+    fn lane_vs_plain() {
+        use rubato::FftFixedIn;
+        for path in std::env::var("JB_FILE").expect("JB_FILE").split('|') {
+        let (src, x) = crate::engine::decode_clip(std::path::Path::new(&path), 60.0, 20.0).unwrap();
+        println!("{}", std::path::Path::new(path).file_name().unwrap().to_string_lossy());
+        for orate in [48000u32] {
+            for speed in [1.0f64, 0.99, 1.01, 1.03, 0.97] {
+                // Plain: the engine's resampler, delay removed.
+                let plain: Vec<f32> = if src == orate {
+                    x.clone()
+                } else {
+                    let mut rs = FftFixedIn::<f32>::new(src as usize, orate as usize, 1024, 2, 1).unwrap();
+                    let mut o = Vec::new();
+                    for c in x.chunks(1024).filter(|c| c.len() == 1024) {
+                        o.extend(rs.process(&[c.to_vec()], None).unwrap()[0].clone());
+                    }
+                    o[rs.output_delay()..].to_vec()
+                };
+                let mut lane = Lane::new(src, orate, speed).unwrap();
+                let mut o = [Vec::new(), Vec::new()];
+                for c in x.chunks(1000) {
+                    lane.push(c, c, &mut o);
+                }
+                let laned: Vec<f32> = o[0][lane.delay()..].to_vec();
+                // Compare on the plain timeline: lane sample k is song time k*speed.
+                let lag_of = |f: &dyn Fn(&[f32]) -> Vec<f32>| -> f64 {
+                    let (p, l) = (f(&plain), f(&laned));
+                    let mut best = (f64::MIN, 0i64);
+                    let r = (orate / 50) as i64;
+                    for lag in -r..=r {
+                        let mut s = 0.0;
+                        for k in (orate as usize..p.len().min(orate as usize * 15)).step_by(3) {
+                            let j = (k as f64 / speed) as i64 + lag;
+                            if j >= 0 && (j as usize) < l.len() {
+                                s += p[k] as f64 * l[j as usize] as f64;
+                            }
+                        }
+                        if s > best.0 {
+                            best = (s, lag);
+                        }
+                    }
+                    best.1 as f64 * 1000.0 / orate as f64
+                };
+                let low = |v: &[f32]| -> Vec<f32> {
+                    let mut b = Biquad::default();
+                    b.set(orate as f32, 120.0, 0.707, false);
+                    let mut c = b;
+                    v.iter().map(|&s| { let y = b.run(s); c.run(y) }).collect()
+                };
+                // The kick envelope: bass loudness, smoothed (phase-blind).
+                let env = |v: &[f32]| -> Vec<f32> {
+                    let b = low(v);
+                    let a = 1.0 - (-std::f32::consts::TAU * 30.0 / orate as f32).exp();
+                    let mut y = 0.0f32;
+                    let e: Vec<f32> = b.iter().map(|&s| { y += a * (s.abs() - y); y }).collect();
+                    // Rises only: where kicks start.
+                    let mut prev = 0.0f32;
+                    e.iter().map(|&x| { let d = (x - prev).max(0.0); prev = x; d }).collect()
+                };
+                // The filters delay both the same, so their lag cancels.
+                println!(
+                    "{src}->{orate} x{speed}: lane vs plain {:+.2} ms waveform, {:+.2} ms kick envelope (positive: lane late)",
+                    lag_of(&|v: &[f32]| v.to_vec()),
+                    lag_of(&env)
+                );
+            }
+        }
         }
     }
 

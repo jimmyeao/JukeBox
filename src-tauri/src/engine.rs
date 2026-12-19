@@ -549,6 +549,11 @@ struct DecoderThread {
     written: u64,
     rs: Option<(u32, FftFixedIn<f32>)>,
     rs_in: [Vec<f32>; 2],
+    /// Frames into and out of the current resampler. It holds back part of
+    /// each chunk internally (up to ~13 ms at 44.1 to 48 kHz) without saying
+    /// so; these say exactly how much of the song it still holds.
+    rs_fed: u64,
+    rs_made: u64,
     scratch: Vec<f32>,
     /// After a mix, the song keeps playing through its variable-speed lane.
     lane: Option<Lane>,
@@ -570,6 +575,8 @@ impl DecoderThread {
             written: 0,
             rs: None,
             rs_in: [Vec::new(), Vec::new()],
+            rs_fed: 0,
+            rs_made: 0,
             scratch: Vec::new(),
             lane: None,
             mix: None,
@@ -813,7 +820,9 @@ impl DecoderThread {
         }
         match (&self.rs, &self.cur) {
             (Some((rate, rs)), _) => {
-                self.rs_in[0].len() as f64 / *rate as f64 + rs.output_delay() as f64 / self.out_rate as f64
+                let fed = self.rs_fed as f64 / *rate as f64;
+                let out = (self.rs_made as f64 - rs.output_delay() as f64) / self.out_rate as f64;
+                self.rs_in[0].len() as f64 / *rate as f64 + fed - out
             }
             _ => 0.0,
         }
@@ -991,7 +1000,14 @@ impl DecoderThread {
             }
             let a = (m.a[0].pop_front().unwrap(), m.a[1].pop_front().unwrap());
             let b = (m.b[0].pop_front().unwrap(), m.b[1].pop_front().unwrap());
-            let (x, y) = m.mixer.frame(a, b);
+            #[allow(unused_mut)]
+            let (mut x, mut y) = m.mixer.frame(a, b);
+            #[cfg(test)]
+            match tests::SOLO.load(Ordering::Relaxed) {
+                1 => (x, y) = a,
+                2 => (x, y) = b,
+                _ => {}
+            }
             l.push(x);
             r.push(y);
             if !m.switched && switch_at.is_none() && m.mixer.past_half() {
@@ -1076,7 +1092,10 @@ impl DecoderThread {
         if self.rs.as_ref().map(|(r, _)| *r) != Some(rate) {
             self.drain_resampler();
             match FftFixedIn::<f32>::new(rate as usize, self.out_rate as usize, RS_CHUNK, 2, 2) {
-                Ok(rs) => self.rs = Some((rate, rs)),
+                Ok(rs) => {
+                    self.rs = Some((rate, rs));
+                    (self.rs_fed, self.rs_made) = (0, 0);
+                }
                 Err(e) => {
                     log::error!("resampler: {e}");
                     return;
@@ -1092,7 +1111,9 @@ impl DecoderThread {
                 Some((_, rs)) => rs.process(&[a, b], None),
                 None => return,
             };
+            self.rs_fed += RS_CHUNK as u64;
             if let Ok(o) = out {
+                self.rs_made += o[0].len() as u64;
                 self.write(&o[0], &o[1]);
             }
         }
@@ -1153,6 +1174,290 @@ mod tests {
     //! Offline tests of the decode path (no audio device). Fixtures come from
     //! scripts/make-fixtures.sh; tests skip if they haven't been generated.
     use super::*;
+
+    /// Test aid: during a mix, output only the outgoing (1) or incoming (2)
+    /// side, untouched, so the two can be compared beat for beat.
+    pub(super) static SOLO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    /// Test aid: where the engine believed each song was as a mix began
+    /// (outgoing heard, incoming start, incoming speed).
+    static POS: Mutex<Vec<(f64, f64, f64)>> = Mutex::new(Vec::new());
+
+    /// How far `out` (engine output at `rate`) sits from `song` played from
+    /// `t` at `speed` (ms; positive: the engine is late), by cross-correlation
+    /// over five seconds, broadband and in the bass.
+    fn lag_vs_file(out: &[f32], song: &std::path::Path, t: f64, speed: f64, rate: u32) -> Option<(f64, f64)> {
+        let (src, x) = decode_clip(song, t - 0.1, 7.0 * speed + 0.2)?;
+        let n = (rate as usize * 5).min(out.len());
+        // The song resampled onto the output timeline, by linear interpolation.
+        let at = |k: f64| -> f32 {
+            let pos = (0.1 + k * speed / rate as f64) * src as f64;
+            let i = pos.floor() as usize;
+            let f = (pos - i as f64) as f32;
+            match (x.get(i), x.get(i + 1)) {
+                (Some(a), Some(b)) => a + (b - a) * f,
+                _ => 0.0,
+            }
+        };
+        let r = (rate / 25) as i64; // +-40 ms
+        let reference: Vec<f32> = (-r..n as i64 + r).map(|k| at(k as f64)).collect();
+        let lowpass = |v: &[f32]| -> Vec<f32> {
+            let mut y = 0.0f32;
+            let a = 1.0 - (-std::f32::consts::TAU * 120.0 / rate as f32).exp();
+            v.iter().map(|&s| { y += a * (s - y); y }).collect()
+        };
+        let best = |o: &[f32], refr: &[f32]| -> f64 {
+            let mut b = (f64::MIN, 0i64);
+            for lag in -r..=r {
+                // Engine frame k holds the song's frame k - lag.
+                let s: f64 = (0..n).step_by(2).map(|k| o[k] as f64 * refr[(k as i64 - lag + r) as usize] as f64).sum();
+                if s > b.0 {
+                    b = (s, lag);
+                }
+            }
+            b.1 as f64 * 1000.0 / rate as f64
+        };
+        let (lo, lr) = (lowpass(&out[..n]), lowpass(&reference));
+        Some((best(&out[..n], &reference), best(&lo, &lr)))
+    }
+
+    /// Auto-DJ chains through the real engine: A -> B -> C, as the app plays
+    /// them (the second mix leaves a song that itself came in on a mix). Each
+    /// chain is rendered twice, once with only the outgoing side audible
+    /// during the mixes and once with only the incoming; Beat This! compares
+    /// the two over each overlap (ms apart at start / middle / end; positive:
+    /// incoming late).
+    ///
+    /// JB_DB, JB_REPLAY (genre/from/to pairs from mix_survey), JB_CHAINS (how many).
+    /// cargo test --release --lib engine_mix_chain -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "needs JB_DB and JB_REPLAY"]
+    fn engine_mix_chain() {
+        use crate::db::Db;
+        use crate::mix::{self, MixStyle};
+        use crate::player::{cached_analysis, choose_match};
+        use std::path::Path;
+        let db = Db::open(Path::new(&std::env::var("JB_DB").expect("JB_DB"))).unwrap();
+        let pairs: Vec<(String, i64, i64)> = std::fs::read_to_string(std::env::var("JB_REPLAY").expect("JB_REPLAY"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split('\t');
+                Some((it.next()?.to_string(), it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            })
+            .collect();
+        let want: usize = std::env::var("JB_CHAINS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        let measure = |id: i64| {
+            cached_analysis(&db, id).or_else(|| {
+                let (p, _, _) = db.track_file(id).ok()??;
+                crate::analysis::analyse_file(Path::new(&p)).ok()
+            })
+        };
+        let local = |id: &i64| db.track_file(*id).ok().flatten().is_some_and(|f| !crate::plex::is_plex(&f.0));
+        let rate = 48000u32;
+        let mut done = 0;
+        for (genre, a, b) in pairs {
+            if done == want {
+                break;
+            }
+            let (Some(an_a), Some(an_b)) = (measure(a), measure(b)) else { continue };
+            let cands: Vec<i64> = db.random_tracks(Some(&genre), &[a, b], 80).unwrap().into_iter().filter(|id| local(id)).take(30).collect();
+            let Some((gap, c)) = choose_match(&an_b, &cands, |id| cached_analysis(&db, id), &measure) else { continue };
+            if gap > mix::DEFAULT_MAX_BPM {
+                continue;
+            }
+            let an_c = measure(c);
+            let file = |id: i64| db.track_file(id).unwrap().unwrap();
+            let ((pa, da, _), (pb, dbur, _), (pc, dc, _)) = (file(a), file(b), file(c));
+            let Some((p1, c1)) = mix::plan_checked((a, Some(&an_a), da, Path::new(&pa)), (b, Some(&an_b), dbur, Path::new(&pb)), MixStyle::Blend, mix::DEFAULT_MAX_BPM) else { continue };
+            let Some((p2, c2)) = mix::plan_checked((b, Some(&an_b), dbur, Path::new(&pb)), (c, an_c.as_ref(), dc, Path::new(&pc)), MixStyle::Blend, mix::DEFAULT_MAX_BPM) else { continue };
+            if !p1.matched && !p2.matched {
+                continue;
+            }
+            done += 1;
+            let name = |p: &str| Path::new(p).file_stem().unwrap().to_string_lossy().chars().take(40).collect::<String>();
+            println!("\n{genre}: {} -> {} -> {}", name(&pa), name(&pb), name(&pc));
+            // Render both ways; note where each mix starts on the output timeline.
+            let mut renders = Vec::new();
+            let mut starts = Vec::new();
+            for solo in [1u8, 2] {
+                SOLO.store(solo, Ordering::Relaxed);
+                let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(rate as usize * OUT_CH * 4);
+                let sh = Arc::new(Shared {
+                    played: AtomicU64::new(0),
+                    paused: AtomicBool::new(false),
+                    volume: AtomicU32::new(1f32.to_bits()),
+                    flush_req: AtomicU64::new(0),
+                    flush_ack: AtomicU64::new(0),
+                    boundaries: Mutex::new(VecDeque::new()),
+                    end_at: AtomicU64::new(u64::MAX),
+                    tap_on: AtomicBool::new(false),
+                    tap: Mutex::new(None),
+                    mix_plan: Mutex::new(Some(p1.clone())),
+                    pending: Mutex::new(None),
+                });
+                // Plan B -> C once B is the incoming song, as the app does when it starts.
+                let queue = Mutex::new(VecDeque::from([
+                    TrackRef { id: b, path: pb.clone().into() },
+                    TrackRef { id: c, path: pc.clone().into() },
+                ]));
+                let (sh2, p2c) = (sh.clone(), p2.clone());
+                let hooks = Hooks {
+                    next: Box::new(move || {
+                        let t = queue.lock().unwrap().pop_front()?;
+                        if t.id == p2c.from {
+                            *sh2.mix_plan.lock().unwrap() = Some(p2c.clone());
+                        }
+                        Some(t)
+                    }),
+                    requeue: Box::new(|_| {}),
+                    error: Box::new(|_, m| panic!("decode error: {m}")),
+                };
+                let mut d = DecoderThread::new(sh.clone(), prod, rate, 2, hooks);
+                d.handle(Cmd::Load { track: TrackRef { id: a, path: pa.clone().into() }, start: 0.0, play: true, requeue_current: false });
+                let mut out: Vec<f32> = Vec::new();
+                let mut st = Vec::new();
+                let mut was = false;
+                while d.cur.is_some() || d.mix.is_some() {
+                    d.decode_step();
+                    let now = d.mix.is_some();
+                    if now && !was {
+                        let m = d.mix.as_ref().unwrap();
+                        let heard = d.cur.as_ref().unwrap().pos() - d.cur_lag();
+                        let in_pos = m.inc.pos(); // nothing decoded yet: where it starts
+                        st.push((d.written, m.mixer.total_frames()));
+                        if solo == 1 {
+                            POS.lock().unwrap().push((heard, in_pos, m.lane.speed_now()));
+                        }
+                    }
+                    was = now;
+                    let n = cons.slots();
+                    if n > 0 {
+                        let ch = cons.read_chunk(n).unwrap();
+                        let (x, y) = ch.as_slices();
+                        let v: Vec<f32> = x.iter().chain(y).copied().collect();
+                        out.extend(v.chunks(OUT_CH).map(|f| 0.5 * (f[0] + f[1])));
+                        ch.commit_all();
+                    }
+                }
+                renders.push(out);
+                starts = st;
+            }
+            SOLO.store(0, Ordering::Relaxed);
+            let pos = std::mem::take(&mut *POS.lock().unwrap());
+            for (k, &(heard, in_pos, speed)) in pos.iter().enumerate() {
+                let (Some(&(at, _)), from, to) = (starts.get(k), [&pa, &pb][k], [&pb, &pc][k]) else { continue };
+                let at = at as usize;
+                let o = lag_vs_file(&renders[0][at..], Path::new(from), heard, 1.0, rate);
+                let i = lag_vs_file(&renders[1][at..], Path::new(to), in_pos, speed, rate);
+                println!("  mix {}: engine vs file (ms, broadband/bass): outgoing {o:?}, incoming {i:?}", k + 1);
+            }
+            for (k, (plan, &(at, total))) in [&p1, &p2].into_iter().zip(&starts).enumerate() {
+                let label = if k == 0 { "mix 1 (from a song that started normally)" } else { "mix 2 (from a song that came in on a mix)" };
+                if !plan.matched {
+                    println!("  {label}: fade ({})", plan.why);
+                    continue;
+                }
+                let (s, e) = (at as usize, (at + total) as usize);
+                let e = e.min(renders[0].len()).min(renders[1].len());
+                let heard = mix::ai_offsets(&renders[0][s..e], &renders[1][s..e], rate);
+                // The same plan rendered offline, as mix_survey does.
+                let (pf, pt) = if k == 0 { (&pa, &pb) } else { (&pb, &pc) };
+                let cell = mix::AI_OFFSETS.get_or_init(Default::default);
+                *cell.lock().unwrap() = None;
+                let kicks = mix::kick_offsets(plan, Path::new(pf), Path::new(pt)).unwrap_or_default();
+                let offline = cell.lock().unwrap().clone();
+                println!(
+                    "  {label}: speed {:+.1}%, {:.0}s, check {:?}\n      engine: Beat This! apart (ms) {heard:?}\n      offline: Beat This! {offline:?}, kicks {:?}",
+                    (plan.speed - 1.0) * 100.0,
+                    plan.len,
+                    if k == 0 { &c1 } else { &c2 },
+                    kicks.iter().map(|s| s.map(|v| v as i32)).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    /// Where an impulse comes out of the engine's resampler, against where its
+    /// reported delay says it should.
+    #[test]
+    fn resampler_delay_is_what_it_reports() {
+        for (from, to) in [(44100usize, 48000usize), (48000, 44100), (96000, 48000)] {
+            let mut rs = FftFixedIn::<f32>::new(from, to, RS_CHUNK, 2, 2).unwrap();
+            println!("{from}->{to}: wants {} in, gives {} out per call", rs.input_frames_next(), rs.output_frames_next());
+            let at = 5000usize;
+            let mut x = vec![0.0f32; from];
+            x[at] = 1.0;
+            let mut out = Vec::new();
+            for c in x.chunks(RS_CHUNK) {
+                if c.len() == RS_CHUNK {
+                    out.extend(rs.process(&[c.to_vec(), c.to_vec()], None).unwrap()[0].clone());
+                }
+            }
+            let peak = out.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+            let want = at as f64 * to as f64 / from as f64 + rs.output_delay() as f64;
+            println!("{from}->{to}: peak at {peak}, expected {want:.1} (reported delay {}), off by {:.2} ms", rs.output_delay(), (peak as f64 - want) * 1000.0 / to as f64);
+        }
+    }
+
+    /// One song alone through the engine: does its output sit where the
+    /// engine's positions say? (ms late at a few points, net of the resampler
+    /// delay, which positions allow for.) JB_FILES: paths separated by '|'.
+    #[test]
+    #[ignore = "needs JB_FILES"]
+    fn engine_position_check() {
+        let rate = 48000u32;
+        for f in std::env::var("JB_FILES").expect("JB_FILES").split('|') {
+            let path = PathBuf::from(f);
+            let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(rate as usize * OUT_CH * 4);
+            let sh = Arc::new(Shared {
+                played: AtomicU64::new(0),
+                paused: AtomicBool::new(false),
+                volume: AtomicU32::new(1f32.to_bits()),
+                flush_req: AtomicU64::new(0),
+                flush_ack: AtomicU64::new(0),
+                boundaries: Mutex::new(VecDeque::new()),
+                end_at: AtomicU64::new(u64::MAX),
+                tap_on: AtomicBool::new(false),
+                tap: Mutex::new(None),
+                mix_plan: Mutex::new(None),
+                pending: Mutex::new(None),
+            });
+            let hooks = Hooks { next: Box::new(|| None), requeue: Box::new(|_| {}), error: Box::new(|_, m| panic!("{m}")) };
+            let mut d = DecoderThread::new(sh, prod, rate, 2, hooks);
+            d.handle(Cmd::Load { track: TrackRef { id: 1, path: path.clone() }, start: 0.0, play: true, requeue_current: false });
+            let mut out = Vec::new();
+            // (output frame, believed position) every so often.
+            let mut marks = Vec::new();
+            let mut next_mark = 30.0;
+            let mut src_rate = 0;
+            while d.cur.is_some() {
+                d.decode_step();
+                if let Some(c) = d.cur.as_ref() {
+                    src_rate = c.rate;
+                    let heard = c.pos() - d.cur_lag();
+                    if heard >= next_mark {
+                        marks.push((d.written as usize, heard));
+                        next_mark += 30.0;
+                    }
+                }
+                let n = cons.slots();
+                if n > 0 {
+                    let ch = cons.read_chunk(n).unwrap();
+                    let (x, y) = ch.as_slices();
+                    let v: Vec<f32> = x.iter().chain(y).copied().collect();
+                    out.extend(v.chunks(OUT_CH).map(|f| 0.5 * (f[0] + f[1])));
+                    ch.commit_all();
+                }
+            }
+            let lags: Vec<String> = marks
+                .iter()
+                .take(5)
+                .filter_map(|&(at, t)| lag_vs_file(&out[at..], &path, t, 1.0, rate))
+                .map(|(l, _)| format!("{l:+.2}"))
+                .collect();
+            println!("{} Hz  {lags:?}  {}", src_rate, path.file_name().unwrap().to_string_lossy());
+        }
+    }
 
     fn fixture(name: &str) -> Option<PathBuf> {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
