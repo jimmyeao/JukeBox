@@ -671,7 +671,8 @@ pub mod beat_ai {
             dirs.push(d.into());
         }
         if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
-            dirs.push(exe.join("models"));
+            dirs.push(exe.join("models")); // Windows: installed beside the app
+            dirs.push(exe.join("../Resources/models")); // macOS: JukeBox.app/Contents/Resources
         }
         if let Some(d) = option_env!("CARGO_MANIFEST_DIR") {
             dirs.push(PathBuf::from(d).join("models")); // dev builds

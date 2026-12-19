@@ -38,6 +38,10 @@
       "icons/icon.ico"
     ],
     "createUpdaterArtifacts": true,
+    "resources": {
+      "models/beat_this.onnx": "models/beat_this.onnx",
+      "models/mel_spectrogram.onnx": "models/mel_spectrogram.onnx"
+    },
     "publisher": "JukeBox contributors",
     "shortDescription": "Party music player",
     "longDescription": "A party-machine music player: gapless playback, a touch-first kiosk with a host PIN, and a phone remote for guests.",

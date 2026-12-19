@@ -154,6 +154,14 @@ builds keep a stable code-signing identity, so macOS Keychain should not
 reprompt for Spotify/Plex tokens on every update the way ad-hoc development
 builds do.
 
+## Third-party models
+
+AutoMix checks beats with [Beat This!](https://github.com/CPJKU/beat_this)
+(Foscarin, Schlüter and Widmer, ISMIR 2024), using the ONNX models from
+[beat-this-rs](https://github.com/danigb/beat-this-rs). Both are MIT licensed.
+The release builds bundle the models; for a local build, run
+`scripts/fetch-models.sh` once.
+
 ## Licence
 
 JukeBox is free software: you can redistribute it and/or modify it under the
