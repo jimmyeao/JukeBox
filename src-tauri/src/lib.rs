@@ -5,6 +5,7 @@ mod cue;
 mod db;
 mod engine;
 mod library;
+mod logfile;
 mod loopback;
 mod lyrics_online;
 mod media;
@@ -70,6 +71,7 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(dir.join("art"))?;
+            logfile::start(&dir);
             let db = Arc::new(db::Db::open(&dir.join("library.db"))?);
             if let Err(e) = db.normalise_genres(library::normalise_genre) {
                 log::warn!("genre clean-up failed: {e:#}");
@@ -219,6 +221,14 @@ pub fn run() {
             commands::spotify_control,
             commands::spotify_playback,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_, event| match event {
+            tauri::RunEvent::ExitRequested { code, .. } => log::info!("exit requested (code {code:?})"),
+            tauri::RunEvent::Exit => log::info!("JukeBox closed normally"),
+            tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } => {
+                log::info!("window '{label}' closed")
+            }
+            _ => {}
+        });
 }

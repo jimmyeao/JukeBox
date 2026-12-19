@@ -36,7 +36,20 @@ impl HttpSource {
         let plex = crate::plex::get().ok_or_else(|| anyhow!("Plex isn't set up"))?;
         let (server, key) = crate::plex::split(path).context("bad Plex path")?;
         let url = plex.url(server, key)?;
-        Self::from_url(path, url).inspect_err(|_| plex.forget(server))
+        match Self::from_url(path, url) {
+            Ok(me) => Ok(me),
+            Err(e) => {
+                // The address may have gone stale (or a handshake failed):
+                // look the server up again and try once more.
+                log::warn!("Plex stream failed, retrying on a fresh address: {e:#}");
+                plex.forget(server);
+                let url = plex.url(server, key)?;
+                Self::from_url(path, url).inspect_err(|e| {
+                    log::warn!("Plex stream failed again: {e:#}");
+                    plex.forget(server)
+                })
+            }
+        }
     }
 
     pub fn from_url(path: &str, url: String) -> Result<Self> {
@@ -57,7 +70,27 @@ impl HttpSource {
         Ok(me)
     }
 
+    /// Fetch the piece at `at`, retrying a failed request (a dropped
+    /// connection, a TLS hiccup) twice before giving up on the song.
     fn fill(&mut self, at: u64) -> std::io::Result<()> {
+        let mut tries = 0;
+        loop {
+            match self.fill_once(at) {
+                Ok(()) => return Ok(()),
+                Err(e) if tries < 2 => {
+                    tries += 1;
+                    log::warn!("{} (try {tries} of 3)", e);
+                    std::thread::sleep(std::time::Duration::from_millis(300 * tries));
+                }
+                Err(e) => {
+                    log::warn!("{e}");
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn fill_once(&mut self, at: u64) -> std::io::Result<()> {
         let end = at + CHUNK - 1;
         let resp = self
             .agent

@@ -50,14 +50,19 @@ const shuffle = <T,>(xs: T[]) => {
 function Progressive<T>({ items, page = 120, render, className }: { items: T[]; page?: number; render: (x: T) => ReactNode; className: string }) {
   const [n, setN] = useState(page);
   const sentinel = useRef<HTMLDivElement>(null);
-  useEffect(() => setN(page), [items, page]);
+  // Start again from the top only for a different list: views rebuild their
+  // arrays on every render, and resetting on each new copy shrank the list
+  // under the reader, so the page jumped about once past the first page.
+  const first = items[0] as { id?: unknown } | undefined;
+  const listKey = `${items.length}:${String(typeof first === "object" && first !== null ? first.id : first)}`;
+  useEffect(() => setN(page), [listKey, page]);
   useEffect(() => {
     const el = sentinel.current;
     if (!el) return;
     const io = new IntersectionObserver((e) => e[0].isIntersecting && setN((x) => x + page), { rootMargin: "800px" });
     io.observe(el);
     return () => io.disconnect();
-  }, [page, items]);
+  }, [page, listKey, n]);
   return (
     <>
       <div className={className}>{items.slice(0, n).map(render)}</div>
