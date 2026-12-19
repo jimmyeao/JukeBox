@@ -555,6 +555,7 @@ impl Plex {
                 has_lyrics: false,
                 is_video: false,
                 art: cover,
+                server_path: part["file"].as_str().map(String::from),
             });
             if i % 200 == 0 {
                 progress(i, total);

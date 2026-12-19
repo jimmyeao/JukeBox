@@ -458,6 +458,7 @@ fn read_track(
         title: title.unwrap_or(stem_title),
         album_artist: album_artist.unwrap_or_else(|| artist.clone()),
         artist,
+        server_path: None,
         album: album.or(folder).unwrap_or_else(|| "Unknown album".into()),
         genre: genre
             .map(|g| normalise_genre(&g))

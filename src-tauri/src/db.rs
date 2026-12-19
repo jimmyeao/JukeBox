@@ -131,6 +131,8 @@ pub struct TrackRecord {
     pub has_lyrics: bool,
     pub is_video: bool,
     pub art: Option<(String, [String; 2])>,
+    /// Where the file is on its server (Plex songs), for browsing by folder.
+    pub server_path: Option<String>,
 }
 
 pub fn now() -> i64 {
@@ -224,6 +226,17 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        let has_server_path: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'server_path'")?
+            .exists([])?;
+        if !has_server_path {
+            // Plex songs' folders on the server; the next Plex scan re-reads
+            // every song once to fill them in.
+            conn.execute_batch(
+                "ALTER TABLE tracks ADD COLUMN server_path TEXT;
+                 UPDATE tracks SET mtime = -1 WHERE path LIKE 'plex://%';",
+            )?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -257,6 +270,9 @@ impl Db {
     /// A range query on the path index (`>= prefix` and `< prefix` with its
     /// separator bumped), so it stays quick on big libraries.
     pub fn browse_folder(&self, dir: &str) -> Result<FolderListing> {
+        if let Some((source, rel)) = dir.split_once("::") {
+            return self.browse_server_folder(source, rel);
+        }
         let sep = if dir.contains('\\') || !dir.contains('/') { '\\' } else { '/' };
         let prefix = format!("{}{}", dir.trim_end_matches(['\\', '/']), sep);
         let upper = format!("{}{}", &prefix[..prefix.len() - 1], (sep as u8 + 1) as char);
@@ -289,6 +305,56 @@ impl Db {
                             count: 0,
                             sample_id: *id,
                         });
+                        folders.len() - 1
+                    });
+                    folders[k].count += 1;
+                }
+                None => track_ids.push(*id),
+            }
+        }
+        folders.sort_by_key(|f| f.name.to_lowercase());
+        Ok(FolderListing { folders, track_ids, all_ids })
+    }
+
+    /// One level of a Plex library's folders, from where its files are on
+    /// the server. `dir` is "<source>::<folder>", the folder relative to the
+    /// deepest one all the library's files share, '/'-separated.
+    fn browse_server_folder(&self, source: &str, rel: &str) -> Result<FolderListing> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT t.id, t.server_path, COALESCE(t.disc_no, 0), COALESCE(t.track_no, 0)
+             FROM tracks t JOIN sources s ON s.id = t.source_id
+             WHERE s.path = ?1 AND t.server_path IS NOT NULL",
+        )?;
+        let mut rows: Vec<(i64, String, i64, i64)> = st
+            .query_map([source], |r| Ok((r.get(0)?, r.get::<_, String>(1)?.replace('\\', "/"), r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        // The folder every file shares.
+        let mut common: &str = rows.first().map(|r| r.1.as_str()).unwrap_or("");
+        for r in &rows {
+            let n = common.char_indices().zip(r.1.chars()).take_while(|((_, a), b)| a == b).count();
+            common = &common[..common.char_indices().nth(n).map_or(common.len(), |(i, _)| i)];
+        }
+        let base = common.rfind('/').map_or(0, |i| i + 1);
+        let rel = rel.trim_matches('/');
+        let want = if rel.is_empty() { String::new() } else { format!("{}/", rel.to_lowercase()) };
+        rows.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+        let mut folders: Vec<FolderDto> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let (mut track_ids, mut all_ids) = (Vec::new(), Vec::new());
+        for (id, path, _, _) in &rows {
+            let below = &path[base..];
+            if !below.to_lowercase().starts_with(&want) {
+                continue;
+            }
+            all_ids.push(*id);
+            let rest = &below[want.len()..];
+            match rest.find('/') {
+                Some(i) => {
+                    let name = &rest[..i];
+                    let k = *index.entry(name.to_lowercase()).or_insert_with(|| {
+                        let sub = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
+                        folders.push(FolderDto { name: name.to_string(), path: format!("{source}::{sub}"), count: 0, sample_id: *id });
                         folders.len() - 1
                     });
                     folders[k].count += 1;
@@ -367,17 +433,17 @@ impl Db {
             )?;
             tx.execute(
                 "INSERT INTO tracks(source_id, path, mtime, size, title, artist, album_id, track_no,
-                    disc_no, year, genre, duration_ms, has_lyrics, is_video, added_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                    disc_no, year, genre, duration_ms, has_lyrics, is_video, added_at, server_path)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
                  ON CONFLICT(path) DO UPDATE SET
                     mtime=excluded.mtime, size=excluded.size, title=excluded.title,
                     artist=excluded.artist, album_id=excluded.album_id, track_no=excluded.track_no,
                     disc_no=excluded.disc_no, year=excluded.year, genre=excluded.genre,
                     duration_ms=excluded.duration_ms, has_lyrics=excluded.has_lyrics,
-                    is_video=excluded.is_video",
+                    is_video=excluded.is_video, server_path=excluded.server_path",
                 params![
                     source_id, r.path, r.mtime, r.size, r.title, r.artist, album_id, r.track_no,
-                    r.disc_no, r.year, r.genre, r.duration_ms, r.has_lyrics, r.is_video, ts
+                    r.disc_no, r.year, r.genre, r.duration_ms, r.has_lyrics, r.is_video, ts, r.server_path
                 ],
             )?;
         }
@@ -1011,6 +1077,7 @@ mod tests {
             has_lyrics: false,
             is_video: false,
             art: None,
+            server_path: None,
         }
     }
 
@@ -1043,6 +1110,39 @@ mod tests {
         let mix = db.browse_folder(r"Z:\Music\Mix").unwrap();
         assert!(mix.folders.is_empty());
         assert_eq!(mix.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Cue1", "Cue2"]);
+    }
+
+    #[test]
+    fn plex_songs_browse_by_their_folders_on_the_server() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let source = "plex://abc/3";
+        let src = db.add_source(source).unwrap();
+        let on = |key: &str, file: &str, title: &str| TrackRecord {
+            server_path: Some(file.into()),
+            ..rec(&format!("plex://abc/library/parts/{key}/file.flac"), title)
+        };
+        let recs = [
+            on("1", r"D:\Media\Music\Abba\Gold\01.flac", "G1"),
+            on("2", r"D:\Media\Music\Abba\Gold\02.flac", "G2"),
+            on("3", r"D:\Media\Music\Abba\live.flac", "Live"),
+            on("4", r"D:\Media\Music\Moby\Play\01.flac", "P1"),
+        ];
+        db.write_batch(src, &recs, &[]).unwrap();
+        let title = |id: i64| db.tracks().unwrap().into_iter().find(|t| t.id == id).unwrap().title;
+
+        let top = db.browse_folder(&format!("{source}::")).unwrap();
+        let names: Vec<_> = top.folders.iter().map(|f| (f.name.as_str(), f.count)).collect();
+        assert_eq!(names, vec![("Abba", 3), ("Moby", 1)], "starts below the folder every file shares");
+        assert!(top.track_ids.is_empty());
+        assert_eq!(top.all_ids.len(), 4);
+
+        let abba = db.browse_folder(&top.folders[0].path).unwrap();
+        assert_eq!(top.folders[0].path, "plex://abc/3::Abba");
+        assert_eq!(abba.folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["Gold"]);
+        assert_eq!(abba.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Live"]);
+
+        let gold = db.browse_folder(&abba.folders[0].path).unwrap();
+        assert_eq!(gold.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["G1", "G2"]);
     }
 
     #[test]

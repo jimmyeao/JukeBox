@@ -588,8 +588,13 @@ function Sources() {
 }
 
 /** Folder sources (not Plex): the roots of the folder tree. */
+/** Music folders, and Plex libraries (browsed by their folders on the server, as "<source>::"). */
 function folderRoots(sources: { path: string; label: string | null; trackCount: number }[]) {
-  return sources.filter((s) => !s.label && !/^[a-z]+:\/\//i.test(s.path));
+  return sources.flatMap((s) => {
+    if (s.path.startsWith("plex://")) return [{ path: `${s.path}::`, name: s.label ?? "Plex", trackCount: s.trackCount }];
+    if (s.label || /^[a-z]+:\/\//i.test(s.path)) return [];
+    return [{ path: s.path, name: lastPart(s.path), trackCount: s.trackCount }];
+  });
 }
 const lastPart = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
 
@@ -632,7 +637,7 @@ function Folders({ path, nav }: { path?: string; nav: Nav }) {
         {roots.length ? (
           <div className="album-grid">
             {roots.map((r) => (
-              <FolderTile key={r.path} name={lastPart(r.path)} count={r.trackCount} onOpen={() => nav({ view: "folders", path: r.path })} />
+              <FolderTile key={r.path} name={r.name} count={r.trackCount} onOpen={() => nav({ view: "folders", path: r.path })} />
             ))}
           </div>
         ) : (
@@ -646,7 +651,15 @@ function Folders({ path, nav }: { path?: string; nav: Nav }) {
   const norm = (p: string) => p.replace(/[\\/]+$/, "").toLowerCase();
   const root = roots.find((r) => norm(path).startsWith(norm(r.path)));
   const crumbs: { name: string; path?: string }[] = [{ name: "Folders" }];
-  if (root) {
+  if (root?.path.endsWith("::")) {
+    // A Plex library: "<source>::a/b/c", relative to its top folder.
+    crumbs.push({ name: root.name, path: root.path });
+    let acc = "";
+    for (const part of path.slice(root.path.length).split("/").filter(Boolean)) {
+      acc = acc ? `${acc}/${part}` : part;
+      crumbs.push({ name: part, path: `${root.path}${acc}` });
+    }
+  } else if (root) {
     const base = root.path.replace(/[\\/]+$/, "");
     crumbs.push({ name: lastPart(base), path: base });
     const rest = path.slice(base.length).split(/[\\/]/).filter(Boolean);
