@@ -11,8 +11,15 @@ struct FileLog(Mutex<File>);
 
 impl log::Log for FileLog {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        let ours = m.target().starts_with("jukebox");
-        m.level() <= if ours { log::Level::Info } else { log::Level::Warn }
+        let t = m.target();
+        let level = if t.starts_with("jukebox") {
+            log::Level::Info
+        } else if t.starts_with("symphonia") {
+            log::Level::Error // it warns about every damaged MP3 frame
+        } else {
+            log::Level::Warn
+        };
+        m.level() <= level
     }
 
     fn log(&self, r: &log::Record) {
