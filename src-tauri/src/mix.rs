@@ -223,7 +223,7 @@ pub fn plan(
         }
     }
     // No shared beat: a short fade off the end of the music.
-    let len = 8.0f64.min(dur_out * 0.2);
+    let len = FADE_SECS.min(dur_out * 0.2);
     Some(MixPlan {
         from,
         to,
@@ -239,6 +239,10 @@ pub fn plan(
     })
 }
 
+/// Length of a plain fade (no shared beat): short, since two unrelated
+/// rhythms sound like a clash for as long as they overlap.
+pub const FADE_SECS: f64 = 5.0;
+
 // ---------- lining up the kicks ----------
 
 /// Frames per second of the kick-drum curve.
@@ -251,9 +255,15 @@ pub fn kick_curve(mono: &[f32], rate: u32) -> Vec<f32> {
     for b in &mut lp {
         b.set(rate as f32, 120.0, std::f32::consts::FRAC_1_SQRT_2, false);
     }
-    let hop = (rate as f64 / KICK_RATE).round().max(1.0) as usize;
-    let mut raw = Vec::with_capacity(mono.len() / hop + 1);
-    for c in mono.chunks(hop) {
+    // Frame k covers samples round(k * rate / KICK_RATE) onwards: exactly
+    // KICK_RATE frames a second at any sample rate (a whole-sample hop runs
+    // 0.2% slow at 44.1 kHz, ~36 ms over a mix against a 48 kHz song).
+    let edge = |k: usize| ((k as f64 * rate as f64 / KICK_RATE).round() as usize).min(mono.len());
+    let mut raw = Vec::with_capacity((mono.len() as f64 * KICK_RATE / rate as f64) as usize + 1);
+    let mut k = 0;
+    while edge(k) < mono.len() {
+        let c = &mono[edge(k)..edge(k + 1)];
+        k += 1;
         let mut e = 0.0f32;
         for &x in c {
             let m = lp[0].run(x);
@@ -335,7 +345,15 @@ pub enum KickCheck {
     /// The kicks wander apart however the songs are lined up (a live drummer,
     /// or a tempo misread): fade instead.
     Drifts,
+    /// The kicks hold together, but `by` seconds away from where Beat This!
+    /// put the beat: more than a nudge, so one of them is wrong. Fade.
+    Misplaced { by: f64 },
 }
+
+/// The most the kicks may move a plan Beat This! placed (seconds).
+const NUDGE: f64 = 0.025;
+/// The most the kicks may drift apart over an overlap (seconds).
+const MAX_DRIFT: f64 = 0.020;
 
 /// Line the kick drums up through the whole overlap: the entry point, and the
 /// speed, from where the kicks actually fall rather than the beat grid.
@@ -345,9 +363,10 @@ pub enum KickCheck {
 /// slope the speed error. Windows still off that line after the fix mean the
 /// tempo really wanders.
 ///
-/// With `keep_speed` (Beat This! has placed the beats, more precisely than the
-/// kick curve can, which basslines blur), nothing moves: the kicks only check
-/// that the mix holds.
+/// With `keep_speed` (Beat This! has set the speed), the speed stays; the
+/// kicks must stay within [`MAX_DRIFT`] of each other across the overlap, and
+/// may nudge the entry by up to [`NUDGE`] when enough windows agree. Further
+/// off than that, the kicks and Beat This! disagree, and the mix fades.
 pub fn refine(plan: &mut MixPlan, out_path: &std::path::Path, in_path: &std::path::Path, keep_speed: bool) -> KickCheck {
     use crate::engine::decode_clip;
     let in_beat = plan.beat * plan.speed;
@@ -383,7 +402,8 @@ pub fn refine(plan: &mut MixPlan, out_path: &std::path::Path, in_path: &std::pat
     if pts.len() < 3 {
         log::info!("mix {}->{}: x{:.4}, kicks moved {:+.0} ms (too few to check the tempo)", plan.from, plan.to, plan.speed, shift * 1000.0);
         if keep_speed {
-            return KickCheck::Partial { moved: 0.0 };
+            // Too few windows to trust a move, but enough to veto one.
+            return if shift.abs() > NUDGE { KickCheck::Misplaced { by: shift } } else { KickCheck::Partial { moved: 0.0 } };
         }
         plan.in_at = (plan.in_at + shift).max(0.0);
         return KickCheck::Partial { moved: shift };
@@ -404,7 +424,16 @@ pub fn refine(plan: &mut MixPlan, out_path: &std::path::Path, in_path: &std::pat
         return KickCheck::Drifts;
     }
     if keep_speed {
-        return KickCheck::Locked { moved: 0.0, speed_fix: 0.0 };
+        // As planned, the kicks sit shift + a1 + r1*t apart at t seconds in.
+        let mid = shift + a1 + r1 * secs / 2.0;
+        if (r1 * secs).abs() > MAX_DRIFT {
+            return KickCheck::Drifts;
+        }
+        if mid.abs() > NUDGE {
+            return KickCheck::Misplaced { by: mid };
+        }
+        plan.in_at = (plan.in_at + mid).max(0.0);
+        return KickCheck::Locked { moved: mid, speed_fix: 0.0 };
     }
     plan.in_at = (plan.in_at + shift + a1).max(0.0);
     plan.speed = speed;
@@ -500,11 +529,12 @@ pub fn plan_checked(
     }
     let ai = ai_check(&mut p, out.3, inn.3);
     let check = refine(&mut p, out.3, inn.3, ai == AiCheck::Agrees);
-    let hold = ai == AiCheck::Agrees && check != KickCheck::Drifts;
+    let hold = ai == AiCheck::Agrees && !matches!(check, KickCheck::Drifts | KickCheck::Misplaced { .. });
     if !hold {
         let mut f = plan((out.0, out.1, out.2), (inn.0, inn.1, inn.2), style, -1.0)?;
         f.why = match (check, ai) {
             (KickCheck::Drifts, _) => "kicks drift apart",
+            (KickCheck::Misplaced { .. }, _) => "the kicks and Beat This! disagree on where the beat is",
             (_, AiCheck::Unavailable) => "Beat This! isn't available to check the beat",
             _ => "Beat This! disagrees with the beat grid",
         };
@@ -695,22 +725,25 @@ impl Biquad {
     }
 }
 
-/// Splits off the bass (two cascaded low-passes); `x - low` is everything
-/// else, so `high + low` is exactly `x`.
+/// Takes the bass out of a song: a 4th-order (Linkwitz-Riley) high-pass at
+/// 180 Hz, blended with the untouched signal. Fully cut, a 60 Hz kick is
+/// ~38 dB down; with the bass all there it's the song itself, untouched (a
+/// subtract-the-low-pass split, as before, left the kick in and boosted
+/// 80-180 Hz by up to 4 dB).
 #[derive(Clone, Copy)]
-struct Split([Biquad; 2]);
+struct Cut([Biquad; 2]);
 
-impl Split {
+impl Cut {
     fn new(fs: f32) -> Self {
         let mut b = Biquad::default();
-        b.set(fs, 180.0, std::f32::consts::FRAC_1_SQRT_2, false);
+        b.set(fs, 180.0, std::f32::consts::FRAC_1_SQRT_2, true);
         Self([b, b])
     }
-    /// The signal with its bass scaled by `g`.
+    /// The signal with `g` of its bass (1: untouched, 0: bass gone).
     fn bass(&mut self, x: f32, g: f32) -> f32 {
-        let mid = self.0[0].run(x);
-        let low = self.0[1].run(mid);
-        x - low + g * low
+        let first = self.0[0].run(x);
+        let high = self.0[1].run(first);
+        g * x + (1.0 - g) * high
     }
 }
 
@@ -732,13 +765,15 @@ pub struct Mixer {
     /// Bass swap length, as a fraction of the mix.
     swap: f64,
     fs: f32,
-    split_out: [Split; 2],
-    split_in: [Split; 2],
+    /// A plain equal-power fade: no shared beat, so no bass swap or filter.
+    plain: bool,
+    cut_out: [Cut; 2],
+    cut_in: [Cut; 2],
     hp: [Biquad; 2],
 }
 
 impl Mixer {
-    pub fn new(total: u64, beat_frames: u64, style: MixStyle, fs: u32) -> Self {
+    pub fn new(total: u64, beat_frames: u64, style: MixStyle, fs: u32, plain: bool) -> Self {
         let fs = fs as f32;
         let mut hp = Biquad::default();
         hp.set(fs, 20.0, 1.6, true);
@@ -748,8 +783,9 @@ impl Mixer {
             style,
             swap: (beat_frames as f64 / total.max(1) as f64).max(0.005),
             fs,
-            split_out: [Split::new(fs), Split::new(fs)],
-            split_in: [Split::new(fs), Split::new(fs)],
+            plain,
+            cut_out: [Cut::new(fs), Cut::new(fs)],
+            cut_in: [Cut::new(fs), Cut::new(fs)],
             hp: [hp; 2],
         }
     }
@@ -770,14 +806,19 @@ impl Mixer {
     pub fn frame(&mut self, a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
         let t = self.done as f64 / self.total as f64;
         self.done += 1;
+        if self.plain {
+            // Equal power: each at -3 dB halfway, never both at full.
+            let (g_out, g_in) = ((t * std::f64::consts::FRAC_PI_2).cos() as f32, (t * std::f64::consts::FRAC_PI_2).sin() as f32);
+            return (soft(a.0 * g_out + b.0 * g_in), soft(a.1 * g_out + b.1 * g_in));
+        }
         let swap = smooth((t - 0.5) / self.swap);
         let (g_in, g_out) = match self.style {
             MixStyle::Blend => (smooth(t / 0.35), 1.0 - smooth((t - 0.6) / 0.4)),
             MixStyle::Filter => (smooth(t / 0.5), 1.0 - smooth((t - 0.7) / 0.3)),
         };
         let (mut ol, mut or) = (
-            self.split_out[0].bass(a.0, 1.0 - swap),
-            self.split_out[1].bass(a.1, 1.0 - swap),
+            self.cut_out[0].bass(a.0, 1.0 - swap),
+            self.cut_out[1].bass(a.1, 1.0 - swap),
         );
         if self.style == MixStyle::Filter {
             if self.done % 32 == 1 {
@@ -792,8 +833,8 @@ impl Mixer {
             ol = self.hp[0].run(ol);
             or = self.hp[1].run(or);
         }
-        let il = self.split_in[0].bass(b.0, swap);
-        let ir = self.split_in[1].bass(b.1, swap);
+        let il = self.cut_in[0].bass(b.0, swap);
+        let ir = self.cut_in[1].bass(b.1, swap);
         (soft(ol * g_out + il * g_in), soft(or * g_out + ir * g_in))
     }
 }
@@ -802,6 +843,20 @@ impl Mixer {
 /// (ms; start / middle / end thirds), set by [`kick_offsets`] when asked for.
 #[cfg(test)]
 pub(crate) static AI_OFFSETS: std::sync::OnceLock<std::sync::Mutex<Option<Vec<f64>>>> = std::sync::OnceLock::new();
+
+/// Test aid: for every beat Beat This! hears in `out`, how far the nearest
+/// beat it hears in `inn` is (ms; positive: incoming late).
+#[cfg(test)]
+pub(crate) fn ai_beat_errors(out: &[f32], inn: &[f32], rate: u32) -> Option<Vec<f64>> {
+    let n = out.len().min(inn.len());
+    let (ob, _) = crate::analysis::beat_ai::track(&out[..n], rate)?;
+    let (ib, _) = crate::analysis::beat_ai::track(&inn[..n], rate)?;
+    Some(
+        ob.iter()
+            .filter_map(|&b| ib.iter().map(|&x| (x - b) as f64 * 1000.0).min_by(|x, y| x.abs().total_cmp(&y.abs())))
+            .collect(),
+    )
+}
 
 #[cfg(test)]
 pub(crate) fn ai_offsets(out: &[f32], inn: &[f32], rate: u32) -> Option<Vec<f64>> {
@@ -905,7 +960,7 @@ mod tests {
         let c = grid(120.0, 240.0, 3.0);
         let p = plan((1, Some(&a), 240.0), (2, Some(&c), 240.0), MixStyle::Filter, 6.0).unwrap();
         assert!(!p.matched);
-        assert_eq!((p.speed, p.len), (1.0, 8.0));
+        assert_eq!((p.speed, p.len), (1.0, FADE_SECS));
         assert!(plan((1, Some(&a), 240.0), (2, Some(&c), 240.0), MixStyle::Filter, 10.0).unwrap().matched);
         assert!(plan((1, None, 20.0), (2, None, 200.0), MixStyle::Blend, 6.0).is_none(), "too short to mix");
     }
@@ -943,9 +998,56 @@ mod tests {
         assert!((shift - 0.23).abs() < 0.011, "{shift}");
     }
 
+    /// The bass cut really cuts the bass, and leaves the song untouched when
+    /// the bass is all there.
+    #[test]
+    fn bass_cut_removes_the_kick() {
+        let fs = 48000.0f32;
+        let gain = |f: f32, g: f32| -> f32 {
+            let mut c = Cut::new(fs);
+            let (mut peak_in, mut peak_out) = (0.0f32, 0.0f32);
+            for i in 0..(fs as usize) {
+                let x = (std::f32::consts::TAU * f * i as f32 / fs).sin();
+                let y = c.bass(x, g);
+                if i > fs as usize / 2 {
+                    peak_in = peak_in.max(x.abs());
+                    peak_out = peak_out.max(y.abs());
+                }
+            }
+            20.0 * (peak_out / peak_in).log10()
+        };
+        for f in [50.0, 60.0, 100.0, 1000.0, 5000.0] {
+            println!("{f} Hz: cut {:+.1} dB, half {:+.1} dB, full {:+.1} dB", gain(f, 0.0), gain(f, 0.5), gain(f, 1.0));
+        }
+        assert!(gain(60.0, 0.0) < -30.0, "a 60 Hz kick is gone");
+        assert!(gain(100.0, 0.0) < -10.0);
+        assert!(gain(120.0, 0.0) < 0.0, "nothing in the bass is boosted");
+        assert!(gain(1000.0, 0.0).abs() < 0.5, "the rest is untouched");
+        for f in [50.0, 120.0, 1000.0] {
+            assert!(gain(f, 1.0).abs() < 0.01, "with the bass all there, the song itself");
+        }
+    }
+
+    /// A plain fade is equal-power: never both songs at full.
+    #[test]
+    fn plain_fade_never_stacks_both_songs() {
+        let mut m = Mixer::new(1000, 250, MixStyle::Blend, 48000, true);
+        for i in 0..1000 {
+            let (l, _) = m.frame((0.5, 0.5), (0.0, 0.0));
+            let (r, _) = {
+                let t = i as f64 / 1000.0;
+                (((t * std::f64::consts::FRAC_PI_2).sin() * 0.5) as f32, 0.0)
+            };
+            let g_out = l / 0.5;
+            let g_in = r / 0.5;
+            assert!((g_out * g_out + g_in * g_in - 1.0).abs() < 1e-3, "equal power at {i}");
+            assert!(!(g_out > 0.8 && g_in > 0.8));
+        }
+    }
+
     #[test]
     fn mixer_ends_on_the_untouched_incoming_song() {
-        let mut m = Mixer::new(48000, 12000, MixStyle::Filter, 48000);
+        let mut m = Mixer::new(48000, 12000, MixStyle::Filter, 48000, false);
         let sig = |i: u64| ((i as f32 * 0.013).sin() * 0.5, (i as f32 * 0.021).cos() * 0.5);
         let mut last = (0.0, 0.0);
         for i in 0..48000 {

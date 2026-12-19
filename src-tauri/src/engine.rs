@@ -870,11 +870,13 @@ impl DecoderThread {
         }
         *self.sh.mix_plan.lock().unwrap() = None;
         let Some(t) = (self.hooks.next)() else { return };
+        let plain = t.id != plan.to || fade_now || !plan.matched;
+        let fade = crate::mix::FADE_SECS;
         let (in_at, speed, len, beat) = if t.id != plan.to {
             // The queue changed since planning: still mix, but plainly.
-            (0.0, 1.0, plan.len.min(8.0).min(left.max(0.5)), 0.5)
+            (0.0, 1.0, plan.len.min(fade).min(left.max(0.5)), 0.5)
         } else if fade_now {
-            (plan.in_at, 1.0, left.min(6.0), 0.5)
+            (plan.in_at, 1.0, left.min(fade), 0.5)
         } else {
             (plan.in_at + late * plan.speed, plan.speed, plan.len - late, plan.beat)
         };
@@ -897,7 +899,7 @@ impl DecoderThread {
             return;
         };
         let rate = self.out_rate as f64;
-        let mixer = Mixer::new((len * rate) as u64, (beat * rate) as u64, plan.style, self.out_rate);
+        let mixer = Mixer::new((len * rate) as u64, (beat * rate) as u64, plan.style, self.out_rate, plain);
         *self.sh.pending.lock().unwrap() = Some(t.id);
         let skip_b = lane.delay();
         self.mix = Some(MixState {
@@ -1279,7 +1281,8 @@ mod tests {
             // Render both ways; note where each mix starts on the output timeline.
             let mut renders = Vec::new();
             let mut starts = Vec::new();
-            for solo in [1u8, 2] {
+            let mut mixed: Vec<f32> = Vec::new();
+            for solo in [1u8, 2, 0] {
                 SOLO.store(solo, Ordering::Relaxed);
                 let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(rate as usize * OUT_CH * 4);
                 let sh = Arc::new(Shared {
@@ -1335,9 +1338,16 @@ mod tests {
                         let ch = cons.read_chunk(n).unwrap();
                         let (x, y) = ch.as_slices();
                         let v: Vec<f32> = x.iter().chain(y).copied().collect();
-                        out.extend(v.chunks(OUT_CH).map(|f| 0.5 * (f[0] + f[1])));
+                        if solo == 0 {
+                            mixed.extend(&v);
+                        } else {
+                            out.extend(v.chunks(OUT_CH).map(|f| 0.5 * (f[0] + f[1])));
+                        }
                         ch.commit_all();
                     }
+                }
+                if solo == 0 {
+                    break;
                 }
                 renders.push(out);
                 starts = st;
@@ -1360,6 +1370,19 @@ mod tests {
                 let (s, e) = (at as usize, (at + total) as usize);
                 let e = e.min(renders[0].len()).min(renders[1].len());
                 let heard = mix::ai_offsets(&renders[0][s..e], &renders[1][s..e], rate);
+                // Every beat, not just the medians: how bad the worst ones get.
+                if let Some(mut errs) = mix::ai_beat_errors(&renders[0][s..e], &renders[1][s..e], rate) {
+                    errs.iter_mut().for_each(|x| *x = x.abs());
+                    errs.sort_by(f64::total_cmp);
+                    let q = |f: f64| errs.get(((errs.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(f64::NAN);
+                    println!("      every beat (ms, absolute): median {:.0}, 90% {:.0}, worst {:.0} of {}", q(0.5), q(0.9), q(1.0), errs.len());
+                }
+                // The mix as heard, 4 s either side, for listening.
+                if let Ok(dir) = std::env::var("JB_WAV") {
+                    let (a, z) = (s.saturating_sub(4 * rate as usize) * OUT_CH, ((e + 4 * rate as usize) * OUT_CH).min(mixed.len()));
+                    let file = format!("{dir}/{:02}-mix{}-{}.wav", done, k + 1, name(if k == 0 { &pb } else { &pc }).replace(|c: char| !c.is_alphanumeric() && c != ' ', ""));
+                    write_wav(Path::new(&file), rate, &mixed[a..z]);
+                }
                 // The same plan rendered offline, as mix_survey does.
                 let (pf, pt) = if k == 0 { (&pa, &pb) } else { (&pb, &pc) };
                 let cell = mix::AI_OFFSETS.get_or_init(Default::default);
@@ -1757,6 +1780,26 @@ mod tests {
             .unwrap();
         assert_eq!(s.required_ts, 110_250);
         assert!(s.actual_ts <= s.required_ts);
+    }
+
+    /// 16-bit stereo WAV from interleaved samples.
+    fn write_wav(path: &std::path::Path, rate: u32, lr: &[f32]) {
+        let data: Vec<u8> = lr.iter().flat_map(|&x| ((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        std::fs::write(path, out).unwrap();
     }
 
     fn write_test_wav(path: &std::path::Path, rate: u32, secs: f32) {
