@@ -7,15 +7,20 @@ set -euo pipefail
 dir="$(cd "$(dirname "$0")/.." && pwd)/src-tauri/models"
 mkdir -p "$dir"
 
+# SHA-256 of a file (sha256sum on Linux/Windows, shasum on macOS).
+hash() {
+  if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+
 fetch() { # name url sha256
   local name=$1 url=$2 sum=$3 file="$dir/$1"
-  if [ -f "$file" ] && echo "$sum  $file" | sha256sum -c --status 2>/dev/null; then
+  if [ -f "$file" ] && [ "$(hash "$file")" = "$sum" ]; then
     echo "$name: already there"
     return
   fi
   echo "$name: downloading"
   curl -fsSL --retry 3 -o "$file.part" "$url"
-  echo "$sum  $file.part" | sha256sum -c --status || { echo "$name: checksum mismatch" >&2; rm -f "$file.part"; exit 1; }
+  [ "$(hash "$file.part")" = "$sum" ] || { echo "$name: checksum mismatch" >&2; rm -f "$file.part"; exit 1; }
   mv "$file.part" "$file"
 }
 
