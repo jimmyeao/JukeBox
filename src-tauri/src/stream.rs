@@ -53,9 +53,14 @@ impl HttpSource {
     }
 
     pub fn from_url(path: &str, url: String) -> Result<Self> {
+        // A fresh connection for each piece: Plex closes idle keep-alive
+        // connections without a TLS goodbye, and a piece asked for on one of
+        // those fails at once ("peer closed connection without close_notify").
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(std::time::Duration::from_secs(5))
             .timeout_read(std::time::Duration::from_secs(20))
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .build();
         let mut me = Self {
             path: path.to_string(),

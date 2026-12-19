@@ -135,6 +135,19 @@ pub struct TrackRecord {
     pub server_path: Option<String>,
 }
 
+/// SQL that leaves out the `avoid` songs and any copy of them (the same
+/// title and artist in another file or folder).
+fn avoid_clause(avoid: &[i64]) -> String {
+    if avoid.is_empty() {
+        return String::new();
+    }
+    let ids = avoid.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    format!(
+        "AND id NOT IN ({ids}) AND lower(title) || char(31) || lower(artist) NOT IN
+           (SELECT lower(title) || char(31) || lower(artist) FROM tracks WHERE id IN ({ids}))"
+    )
+}
+
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -608,8 +621,7 @@ impl Db {
     /// Up to `n` random songs (no videos), from `genre` first, then any.
     pub fn random_tracks(&self, genre: Option<&str>, avoid: &[i64], n: usize) -> Result<Vec<i64>> {
         let c = self.c();
-        let not_in = avoid.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-        let not_in = if not_in.is_empty() { String::new() } else { format!("AND id NOT IN ({not_in})") };
+        let not_in = avoid_clause(avoid);
         let mut out: Vec<i64> = Vec::new();
         if let Some(g) = genre {
             let q = format!("SELECT id FROM tracks WHERE genre = ?1 AND is_video = 0 {not_in} ORDER BY RANDOM() LIMIT {n}");
@@ -630,16 +642,7 @@ impl Db {
 
     pub fn random_track(&self, genre: Option<&str>, avoid: &[i64]) -> Result<Option<i64>> {
         let c = self.c();
-        let avoid_sql = avoid
-            .iter()
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let not_in = if avoid_sql.is_empty() {
-            String::new()
-        } else {
-            format!("AND id NOT IN ({avoid_sql})")
-        };
+        let not_in = avoid_clause(avoid);
         if let Some(g) = genre {
             let q = format!(
                 "SELECT id FROM tracks WHERE genre = ?1 AND is_video = 0 {not_in} ORDER BY RANDOM() LIMIT 1"
@@ -1142,6 +1145,19 @@ mod tests {
         let mix = db.browse_folder(r"Z:\Music\Mix").unwrap();
         assert!(mix.folders.is_empty());
         assert_eq!(mix.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Cue1", "Cue2"]);
+    }
+
+    #[test]
+    fn auto_dj_skips_copies_of_songs_it_avoids() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let src = db.add_source("C:/music").unwrap();
+        db.write_batch(src, &[rec("C:/music/00s/adagio.mp3", "Adagio"), rec("C:/music/Trance/adagio.mp3", "adagio"), rec("C:/music/b.mp3", "Other")], &[]).unwrap();
+        let id = |p: &str| db.tracks().unwrap().into_iter().find(|t| t.title == p).unwrap().id;
+        let playing = id("Adagio");
+        for _ in 0..20 {
+            assert_eq!(db.random_track(None, &[playing]).unwrap(), Some(id("Other")));
+            assert_eq!(db.random_tracks(None, &[playing], 5).unwrap(), vec![id("Other")]);
+        }
     }
 
     #[test]
