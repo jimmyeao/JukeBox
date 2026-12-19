@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions};
+use symphonia::core::codecs::{CODEC_TYPE_MP3, CODEC_TYPE_NULL, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
@@ -311,6 +311,14 @@ struct Active {
     limit_frames: Option<u64>,
     /// Position in the song where `out_frames` started counting.
     pos0: f64,
+    /// An MP3: symphonia seeks some of these 26-80 ms away from where they
+    /// play from the start.
+    mp3: bool,
+    /// A local file (not a Plex stream), so decoding from the start is cheap.
+    local: bool,
+    /// The position is known to the sample: false after a seek that may be
+    /// off (an MP3 seeked rather than decoded to), so beats can't be matched.
+    exact: bool,
 }
 
 impl Active {
@@ -391,8 +399,17 @@ fn read(cur: &mut Active) -> Got {
     Got::Audio(cur.rate, l, r, at_end)
 }
 
+/// Furthest into a song (seconds) an MP3 is decoded to rather than seeked:
+/// about 0.7 s of decoding, there.
+const EXACT_SEEK_MAX: f64 = 600.0;
+
 /// Seek a freshly opened song to `start` seconds; returns where it landed.
+/// A local MP3 is decoded to the point instead (exact); where it has to be
+/// seeked, its position is marked as not exact.
 fn seek_to(a: &mut Active, start: f64) -> f64 {
+    if a.mp3 && a.local && a.seg_start <= 0.0 && start > 0.0 && start <= EXACT_SEEK_MAX {
+        return skip_to(a, start);
+    }
     let mut offset = 0.0;
     let target = a.seg_start + start;
     if target > 0.0 {
@@ -406,6 +423,7 @@ fn seek_to(a: &mut Active, start: f64) -> f64 {
             a.decoder.reset();
             a.skip_frames = s.required_ts.saturating_sub(s.actual_ts);
             offset = start;
+            a.exact = !a.mp3;
         }
     }
     a.limit_frames = cue_limit_from_position(a.segment_frames, a.rate, offset);
@@ -506,6 +524,7 @@ fn open_track(t: &TrackRef) -> Result<Active> {
         .codec_params
         .sample_rate
         .ok_or_else(|| anyhow!("unknown sample rate"))?;
+    let mp3 = track.codec_params.codec == CODEC_TYPE_MP3;
     let decoder =
         symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
     let (seg_start, limit_frames) = segment
@@ -529,6 +548,9 @@ fn open_track(t: &TrackRef) -> Result<Active> {
         segment_frames: limit_frames,
         limit_frames,
         pos0: 0.0,
+        mp3,
+        local: !crate::plex::is_plex(source),
+        exact: true,
     })
 }
 
@@ -641,7 +663,10 @@ impl DecoderThread {
                         .iter()
                         .any(|b| b.at > played && !b.resync)
                 };
-                let in_place = !upcoming && self.cur.as_ref().is_some_and(|c| c.id == track.id);
+                // A local MP3 is reopened and decoded to the point (exact)
+                // rather than seeked in place.
+                let in_place = !upcoming
+                    && self.cur.as_ref().is_some_and(|c| c.id == track.id && !(c.mp3 && c.local && c.seg_start <= 0.0 && secs <= EXACT_SEEK_MAX));
                 self.flush(false);
                 if !in_place {
                     // The decoder had already moved on (or stopped): reopen the audible track.
@@ -660,6 +685,7 @@ impl DecoderThread {
                     );
                     cur.decoder.reset();
                     cur.out_frames = 0;
+                    cur.exact = !cur.mp3 || secs <= 0.0;
                     cur.limit_frames = cue_limit_from_position(cur.segment_frames, cur.rate, secs);
                     let offset = match res {
                         Ok(s) => {
@@ -868,11 +894,21 @@ impl DecoderThread {
             }
             fade_now = true;
         }
+        // A song that came in on a mix is still easing back to normal speed:
+        // the plan assumed it already had, so its beats won't line up. Fade.
+        if plan.matched && !self.cur.as_ref().is_some_and(|c| c.exact) {
+            log::info!("mix {}->{}: outgoing position uncertain after a seek, fading instead", plan.from, plan.to);
+            fade_now = true;
+        }
+        if plan.matched && self.lane.as_ref().is_some_and(|l| l.gliding()) {
+            log::info!("mix {}->{}: outgoing song still changing speed, fading instead", plan.from, plan.to);
+            fade_now = true;
+        }
         *self.sh.mix_plan.lock().unwrap() = None;
         let Some(t) = (self.hooks.next)() else { return };
-        let plain = t.id != plan.to || fade_now || !plan.matched;
+        let mut plain = t.id != plan.to || fade_now || !plan.matched;
         let fade = crate::mix::FADE_SECS;
-        let (in_at, speed, len, beat) = if t.id != plan.to {
+        let (in_at, mut speed, mut len, mut beat) = if t.id != plan.to {
             // The queue changed since planning: still mix, but plainly.
             (0.0, 1.0, plan.len.min(fade).min(left.max(0.5)), 0.5)
         } else if fade_now {
@@ -894,12 +930,17 @@ impl DecoderThread {
         } else {
             seek_to(&mut inc, in_at);
         }
+        if !plain && !inc.exact {
+            log::info!("mix {}->{}: incoming position uncertain after a seek, fading instead", plan.from, plan.to);
+            (plain, speed, len, beat) = (true, 1.0, len.min(fade), 0.5);
+        }
         let Some(lane) = Lane::new(inc.rate, self.out_rate, speed) else {
             (self.hooks.requeue)(vec![t.id]);
             return;
         };
         let rate = self.out_rate as f64;
-        let mixer = Mixer::new((len * rate) as u64, (beat * rate) as u64, plan.style, self.out_rate, plain);
+        let trim = if t.id == plan.to { plan.trim } else { 1.0 };
+        let mixer = Mixer::new((len * rate) as u64, (beat * rate) as u64, plan.style, self.out_rate, plain, trim);
         *self.sh.pending.lock().unwrap() = Some(t.id);
         let skip_b = lane.delay();
         self.mix = Some(MixState {
@@ -1429,7 +1470,7 @@ mod tests {
     #[ignore = "needs JB_FILES"]
     fn engine_position_check() {
         let rate = 48000u32;
-        for f in std::env::var("JB_FILES").expect("JB_FILES").split('|') {
+        for (f, start) in std::env::var("JB_FILES").expect("JB_FILES").split('|').flat_map(|f| [(f, 0.0), (f, 95.55)]) {
             let path = PathBuf::from(f);
             let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(rate as usize * OUT_CH * 4);
             let sh = Arc::new(Shared {
@@ -1447,11 +1488,11 @@ mod tests {
             });
             let hooks = Hooks { next: Box::new(|| None), requeue: Box::new(|_| {}), error: Box::new(|_, m| panic!("{m}")) };
             let mut d = DecoderThread::new(sh, prod, rate, 2, hooks);
-            d.handle(Cmd::Load { track: TrackRef { id: 1, path: path.clone() }, start: 0.0, play: true, requeue_current: false });
+            d.handle(Cmd::Load { track: TrackRef { id: 1, path: path.clone() }, start, play: true, requeue_current: false });
             let mut out = Vec::new();
             // (output frame, believed position) every so often.
             let mut marks = Vec::new();
-            let mut next_mark = 30.0;
+            let mut next_mark = start + 10.0;
             let mut src_rate = 0;
             while d.cur.is_some() {
                 d.decode_step();
@@ -1478,8 +1519,18 @@ mod tests {
                 .filter_map(|&(at, t)| lag_vs_file(&out[at..], &path, t, 1.0, rate))
                 .map(|(l, _)| format!("{l:+.2}"))
                 .collect();
-            println!("{} Hz  {lags:?}  {}", src_rate, path.file_name().unwrap().to_string_lossy());
+            println!("{} Hz from {start:>5}s  {lags:?}  {}", src_rate, path.file_name().unwrap().to_string_lossy());
         }
+    }
+
+    /// How long decoding from the start takes, to reach a point 3 minutes in.
+    #[test]
+    #[ignore = "needs JB_FILE"]
+    fn exact_seek_cost() {
+        let p = PathBuf::from(std::env::var("JB_FILE").unwrap());
+        let t = std::time::Instant::now();
+        decode_clip(&p, 180.0, 0.5).unwrap();
+        println!("decode to 3:00: {:?}", t.elapsed());
     }
 
     fn fixture(name: &str) -> Option<PathBuf> {
@@ -1578,6 +1629,7 @@ mod tests {
                 matched: true,
                 why: "",
                 end: 100.0,
+                trim: 1.0,
             })),
             pending: Mutex::new(None),
         });
@@ -1653,6 +1705,7 @@ mod tests {
                     matched: true,
                     why: "",
                     end: len_a,
+                    trim: 1.0,
                 })),
                 pending: Mutex::new(None),
             });

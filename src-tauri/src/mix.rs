@@ -70,6 +70,9 @@ pub struct MixPlan {
     /// Where the outgoing song's music ends (seconds): a mix started late, after
     /// a skip, must be over by then.
     pub end: f64,
+    /// Gain the outgoing song eases to as the incoming one comes in, so the
+    /// level moves smoothly from one song's to the other's (1: no change).
+    pub trim: f32,
 }
 
 // ---------- planning ----------
@@ -174,6 +177,43 @@ pub fn fit_period(beats: &[f32], from: f64, to: f64) -> Option<f64> {
     Some(p).filter(|p| *p > 0.2 && *p < 2.0)
 }
 
+/// Where in the outgoing song to start an overlap of `len` seconds: on a
+/// phrase (a section start, or 8 bars on from one), between `lo` and the end
+/// of the music. Late is better, so a song isn't cut short; so is quiet (an
+/// outro or a breakdown); a louder section (a chorus, a drop) starting during
+/// the overlap is worse. Without a phrase that fits, the last bar that does.
+fn choose_out_point(o: &Analysis, len: f64, beat: f64, lo: f64, end: f64) -> Option<f64> {
+    let fits = |d: f64| d + len <= end + beat * 0.25 && d >= lo;
+    let bars: Vec<f64> = o.downbeats.iter().map(|&d| d as f64).collect();
+    let bar_of = |t: f64| bars.iter().position(|&d| (d - t).abs() < beat * 0.5);
+    let hi = (end - len).max(lo + 1.0);
+    let section_at = |t: f64| o.sections.iter().rev().find(|s| s.start as f64 <= t + beat * 0.5);
+    let mut best: Option<(f64, f64)> = None;
+    for (k, &d) in bars.iter().enumerate() {
+        if !fits(d) {
+            continue;
+        }
+        let Some(sec) = section_at(d) else { continue };
+        let starts = (sec.start as f64 - d).abs() < beat * 0.5;
+        let on_phrase = starts || bar_of(sec.start as f64).is_some_and(|b| k >= b && (k - b) % 8 == 0);
+        if !on_phrase {
+            continue;
+        }
+        let late = ((d - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let rise = o
+            .sections
+            .iter()
+            .filter(|s| (s.start as f64) > d + beat && (s.start as f64) < d + len - beat)
+            .map(|s| (s.energy - sec.energy).max(0.0) as f64)
+            .fold(0.0, f64::max);
+        let score = 1.5 * late + (1.0 - sec.energy as f64) + if starts { 0.3 } else { 0.0 } - 2.0 * rise;
+        if best.is_none_or(|b| score > b.1) {
+            best = Some((d, score));
+        }
+    }
+    best.map(|b| b.0).or_else(|| bars.iter().rev().copied().find(|&d| fits(d)))
+}
+
 /// Plan the transition from `from` into `to`; songs more than `max_bpm` apart
 /// fade rather than beat-match. None: too short to mix, play gaplessly.
 pub fn plan(
@@ -195,29 +235,46 @@ pub fn plan(
         if gap <= max_bpm {
             why = "no bar to mix from";
             let beat = 60.0 / o.bpm as f64;
+            let ib = 60.0 / i.bpm as f64;
+            // Seconds of the incoming song that `bars` of overlap cover.
+            let in_secs = |bars: f64| bars * 4.0 * ib / in_scale;
             let mut bars = 8.0;
             while bars > 2.0
                 && (bars * 4.0 * beat > 32.0 || bars * 4.0 * beat > dur_out * 0.3 || bars * 4.0 * beat > dur_in * 0.4)
             {
                 bars /= 2.0;
             }
+            // Mix over the incoming song's intro, as a DJ would: no longer
+            // than the intro, and with a long intro, come in late enough that
+            // the song proper starts as the outgoing one leaves. A song with
+            // no intro gets a short overlap.
+            let mut in_at = in_at;
+            if let Some(ie) = i.sections.iter().map(|s| s.start as f64).find(|&s| s > in_at + ib) {
+                let intro = ie - in_at;
+                while bars > 2.0 && in_secs(bars) > intro + 0.25 * ib {
+                    bars /= 2.0;
+                }
+                if in_secs(bars) < intro - 0.5 * ib {
+                    let want = ie - in_secs(bars);
+                    if let Some(d) = i.downbeats.iter().map(|&d| d as f64).filter(|&d| d >= in_at)
+                        .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()))
+                    {
+                        in_at = d;
+                    }
+                }
+            }
             let len = bars * 4.0 * beat;
-            let fits = |d: f64| d + len <= end + beat * 0.25 && d >= dur_out * 0.4;
-            // Best: a section start (where the outro begins); else the last bar that fits.
-            let section = o.sections.iter().rev().map(|s| s.start as f64).find(|&d| fits(d));
-            let bar = o.downbeats.iter().rev().map(|&d| d as f64).find(|&d| fits(d));
-            if let Some(out_at) = section.or(bar) {
+            if let Some(out_at) = choose_out_point(o, len, beat, dur_out * 0.4, end) {
                 // Each song's tempo through the overlap and 16 beats either side:
                 // enough beats to average out the tracker's jitter, local enough
                 // to catch a live drummer's tempo at that point.
-                let ib = 60.0 / i.bpm as f64;
                 let in_len = len * o.bpm as f64 / (i.bpm as f64 * in_scale);
                 let p_out = fit_period(&o.beats, out_at - 16.0 * beat, out_at + len + 16.0 * beat).unwrap_or(beat);
                 let p_in = fit_period(&i.beats, in_at - 16.0 * ib, in_at + in_len + 16.0 * ib).unwrap_or(ib);
                 let speed = p_in / (in_scale * p_out);
                 why = "speed change too big";
                 if (speed - 1.0).abs() <= MAX_SPEED_CHANGE {
-                    return Some(MixPlan { from, to, out_at, len, in_at, speed, style, beat, matched: true, why: "", end });
+                    return Some(MixPlan { from, to, out_at, len, in_at, speed, style, beat, matched: true, why: "", end, trim: 1.0 });
                 }
             }
         }
@@ -236,6 +293,7 @@ pub fn plan(
         matched: false,
         why,
         end,
+        trim: 1.0,
     })
 }
 
@@ -525,6 +583,7 @@ pub fn plan_checked(
 ) -> Option<(MixPlan, Option<KickCheck>)> {
     let mut p = plan((out.0, out.1, out.2), (inn.0, inn.1, inn.2), style, max_bpm)?;
     if !p.matched {
+        p.trim = level_match(&p, out.3, inn.3);
         return Some((p, None));
     }
     let ai = ai_check(&mut p, out.3, inn.3);
@@ -538,9 +597,45 @@ pub fn plan_checked(
             (_, AiCheck::Unavailable) => "Beat This! isn't available to check the beat",
             _ => "Beat This! disagrees with the beat grid",
         };
+        f.trim = level_match(&f, out.3, inn.3);
         return Some((f, Some(check)));
     }
+    p.trim = level_match(&p, out.3, inn.3);
     Some((p, Some(check)))
+}
+
+/// How loud a stretch of music is: RMS above the deep bass (a high-pass at
+/// 100 Hz, so a heavy kick doesn't count for more than it sounds).
+fn loudness(mono: &[f32], rate: u32) -> f32 {
+    let mut hp = [Biquad::default(); 2];
+    for b in &mut hp {
+        b.set(rate as f32, 100.0, std::f32::consts::FRAC_1_SQRT_2, true);
+    }
+    let sum: f64 = mono.iter().map(|&x| {
+        let m = hp[0].run(x);
+        let y = hp[1].run(m) as f64;
+        y * y
+    }).sum();
+    (sum / mono.len().max(1) as f64).sqrt() as f32
+}
+
+/// The outgoing song's gain by the time the incoming one is fully in: its
+/// level (the 15 s before the mix and the overlap) eased to the incoming
+/// song's (the overlap and 15 s after), at most 6 dB either way.
+pub fn level_match(p: &MixPlan, out_path: &std::path::Path, in_path: &std::path::Path) -> f32 {
+    use crate::engine::decode_clip;
+    let from = (p.out_at - 15.0).max(0.0);
+    let (Some((ra, a)), Some((rb, b))) = (
+        decode_clip(out_path, from, p.out_at + p.len - from),
+        decode_clip(in_path, p.in_at, p.len * p.speed + 15.0),
+    ) else {
+        return 1.0;
+    };
+    let (la, lb) = (loudness(&a, ra), loudness(&b, rb));
+    if la < 1e-4 || lb < 1e-4 {
+        return 1.0;
+    }
+    (lb / la).clamp(0.5, 2.0)
 }
 
 // ---------- a variable-speed deck ----------
@@ -767,13 +862,15 @@ pub struct Mixer {
     fs: f32,
     /// A plain equal-power fade: no shared beat, so no bass swap or filter.
     plain: bool,
+    /// The outgoing song's gain once the incoming one is in (see MixPlan::trim).
+    trim: f32,
     cut_out: [Cut; 2],
     cut_in: [Cut; 2],
     hp: [Biquad; 2],
 }
 
 impl Mixer {
-    pub fn new(total: u64, beat_frames: u64, style: MixStyle, fs: u32, plain: bool) -> Self {
+    pub fn new(total: u64, beat_frames: u64, style: MixStyle, fs: u32, plain: bool, trim: f32) -> Self {
         let fs = fs as f32;
         let mut hp = Biquad::default();
         hp.set(fs, 20.0, 1.6, true);
@@ -784,6 +881,7 @@ impl Mixer {
             swap: (beat_frames as f64 / total.max(1) as f64).max(0.005),
             fs,
             plain,
+            trim,
             cut_out: [Cut::new(fs), Cut::new(fs)],
             cut_in: [Cut::new(fs), Cut::new(fs)],
             hp: [hp; 2],
@@ -806,9 +904,11 @@ impl Mixer {
     pub fn frame(&mut self, a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
         let t = self.done as f64 / self.total as f64;
         self.done += 1;
+        // The outgoing song eases to the incoming song's level as it comes in.
+        let trim = 1.0 + (self.trim - 1.0) * smooth(t / 0.35);
         if self.plain {
             // Equal power: each at -3 dB halfway, never both at full.
-            let (g_out, g_in) = ((t * std::f64::consts::FRAC_PI_2).cos() as f32, (t * std::f64::consts::FRAC_PI_2).sin() as f32);
+            let (g_out, g_in) = ((t * std::f64::consts::FRAC_PI_2).cos() as f32 * trim, (t * std::f64::consts::FRAC_PI_2).sin() as f32);
             return (soft(a.0 * g_out + b.0 * g_in), soft(a.1 * g_out + b.1 * g_in));
         }
         let swap = smooth((t - 0.5) / self.swap);
@@ -835,6 +935,7 @@ impl Mixer {
         }
         let il = self.cut_in[0].bass(b.0, swap);
         let ir = self.cut_in[1].bass(b.1, swap);
+        let g_out = g_out * trim;
         (soft(ol * g_out + il * g_in), soft(or * g_out + ir * g_in))
     }
 }
@@ -946,7 +1047,53 @@ mod tests {
         assert!((p.len - 32.0 * beat).abs() < 1e-6, "8 bars");
         assert!(a.downbeats.iter().any(|&d| (d as f64 - p.out_at).abs() < 1e-6), "starts on a bar");
         assert!(p.out_at + p.len <= 240.0, "ends before the song does");
+        // Over the end of the incoming intro: in on a downbeat, the next
+        // section starting just as the overlap ends.
+        assert!(b.downbeats.iter().any(|&d| (d as f64 - p.in_at).abs() < 1e-6), "in on a bar");
+        let next = b.sections[1].start as f64;
+        let in_len = p.len * p.speed;
+        assert!((p.in_at + in_len - next).abs() < 60.0 / 120.0, "{} + {in_len} vs {next}", p.in_at);
+    }
+
+    /// A song that starts straight in (no intro) gets a short overlap; one
+    /// with a 4-bar intro, 4 bars.
+    #[test]
+    fn overlap_fits_the_incoming_intro() {
+        let a = grid(124.0, 240.0, 3.0);
+        let mut b = grid(124.0, 240.0, 3.0);
+        b.sections = vec![Section { start: b.downbeats[0], energy: 0.3 }, Section { start: b.downbeats[4], energy: 0.8 }];
+        let p = plan((1, Some(&a), 240.0), (2, Some(&b), 240.0), MixStyle::Blend, 6.0).unwrap();
+        let bar = 4.0 * 60.0 / 124.0;
+        assert!((p.len - 4.0 * bar).abs() < 1e-6, "4 bars: {}", p.len / bar);
         assert_eq!(p.in_at, b.downbeats[0] as f64);
+        b.sections = vec![Section { start: b.downbeats[0], energy: 0.9 }, Section { start: b.downbeats[1], energy: 0.9 }];
+        let p = plan((1, Some(&a), 240.0), (2, Some(&b), 240.0), MixStyle::Blend, 6.0).unwrap();
+        assert!((p.len - 2.0 * bar).abs() < 1e-6, "no intro, 2 bars: {}", p.len / bar);
+    }
+
+    /// The outgoing song leaves on a phrase, not into a louder section: with
+    /// a chorus starting late in the song, the mix starts after it, or well
+    /// before so the overlap is over by then.
+    #[test]
+    fn mix_out_avoids_a_rising_section() {
+        let mut a = grid(124.0, 240.0, 3.0);
+        let d = &a.downbeats;
+        let n = d.len();
+        // Verse, quiet breakdown, then a loud last chorus right up to the end.
+        a.sections = vec![
+            Section { start: d[0], energy: 0.5 },
+            Section { start: d[n - 24], energy: 0.2 },
+            Section { start: d[n - 12], energy: 0.9 },
+        ];
+        let b = grid(124.0, 240.0, 3.0);
+        let p = plan((1, Some(&a), 240.0), (2, Some(&b), 240.0), MixStyle::Blend, 6.0).unwrap();
+        let chorus = d[n - 12] as f64;
+        assert!(
+            p.out_at >= chorus - 0.01 || p.out_at + p.len <= chorus + 0.01,
+            "overlap {:.1}..{:.1} straddles the chorus at {chorus:.1}",
+            p.out_at,
+            p.out_at + p.len
+        );
     }
 
     #[test]
@@ -1031,7 +1178,7 @@ mod tests {
     /// A plain fade is equal-power: never both songs at full.
     #[test]
     fn plain_fade_never_stacks_both_songs() {
-        let mut m = Mixer::new(1000, 250, MixStyle::Blend, 48000, true);
+        let mut m = Mixer::new(1000, 250, MixStyle::Blend, 48000, true, 1.0);
         for i in 0..1000 {
             let (l, _) = m.frame((0.5, 0.5), (0.0, 0.0));
             let (r, _) = {
@@ -1047,7 +1194,7 @@ mod tests {
 
     #[test]
     fn mixer_ends_on_the_untouched_incoming_song() {
-        let mut m = Mixer::new(48000, 12000, MixStyle::Filter, 48000, false);
+        let mut m = Mixer::new(48000, 12000, MixStyle::Filter, 48000, false, 1.0);
         let sig = |i: u64| ((i as f32 * 0.013).sin() * 0.5, (i as f32 * 0.021).cos() * 0.5);
         let mut last = (0.0, 0.0);
         for i in 0..48000 {

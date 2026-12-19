@@ -434,6 +434,9 @@ impl Player {
             unknown.into_iter().partition(|id| !bpms.contains_key(id));
         let mut order: Vec<i64> = known.iter().chain(&beatless).copied().collect();
         if order.is_empty() {
+            if pending.is_empty() {
+                return Ok(()); // nothing to play
+            }
             order.push(pending.remove(0)); // nothing measured yet: start anywhere
         }
         let round = {
