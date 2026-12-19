@@ -122,6 +122,9 @@ h1, h2, p { margin: 0; }
 
 /* ---------- Top bar & search ---------- */
 .topbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   position: sticky;
   top: 0;
   z-index: 5;
@@ -383,6 +386,7 @@ h1, h2, p { margin: 0; }
 .np-mini { display: flex; align-items: center; gap: 16px; min-width: 0; border-radius: var(--r-sm); }
 .np-mini svg { box-shadow: 0 0 34px -4px color-mix(in oklab, var(--amb-a) 70%, transparent); }
 .player-center { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.scan-hold { font-size: 0.85rem; color: var(--muted); }
 .transport { display: flex; align-items: center; gap: 14px; }
 .transport .icon-btn { color: var(--text); }
 .play-btn {
@@ -1094,3 +1098,5 @@ input[type="range"]::-webkit-slider-thumb {
   color: var(--muted);
   font-size: 0.85rem;
 }
+.topbar .search { flex: 1; }
+.fullscreen-btn { order: 2; margin-left: auto; color: var(--text); }

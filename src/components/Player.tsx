@@ -217,6 +217,11 @@ export function PlayerBar() {
         </div>
       )}
       <div className="player-center">
+        {s.scanning && (
+          <span className="scan-hold" role="status">
+            Updating your library. Music plays when it's done.
+          </span>
+        )}
         <Transport />
         <Seek />
       </div>

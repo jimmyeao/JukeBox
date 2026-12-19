@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub const AUDIO_EXT: &[&str] = &[
     "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "aif", "aiff", "mka",
@@ -67,7 +67,13 @@ impl Library {
             return;
         }
         let me = self.clone();
+        let hold = |app: &AppHandle, on: bool| {
+            if let Some(p) = app.try_state::<Arc<crate::player::Player>>() {
+                p.set_scanning(on);
+            }
+        };
         std::thread::spawn(move || {
+            hold(&app, true);
             loop {
                 if let Err(e) = me.scan_all(&app) {
                     log::error!("scan failed: {e:#}");
@@ -77,6 +83,7 @@ impl Library {
                     me.set_status(&app, ScanStatus::default());
                     let _ = app.emit("library://changed", ());
                     let _ = app.emit("library://scan-done", ());
+                    hold(&app, false);
                     break;
                 }
             }

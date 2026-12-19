@@ -91,6 +91,8 @@ export type PlayerState = {
   /** Songs whose tempo the background pass hasn't measured yet. */
   tempoLeft: number;
   audioOk: boolean;
+  /** A library scan is running; playback waits for it. */
+  scanning: boolean;
 };
 
 export type UpdateStatus = {

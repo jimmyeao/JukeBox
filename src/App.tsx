@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { AudioLines, Disc3, Folder, FolderOpen, Home, ListMusic, Mic2, Music, PartyPopper, Search, Shapes } from "lucide-react";
+import { AudioLines, Disc3, Folder, FolderOpen, Home, ListMusic, Maximize, Mic2, Minimize, Music, PartyPopper, Search, Shapes } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "@fontsource-variable/unbounded";
 import "@fontsource-variable/manrope";
 import "./App.css";
@@ -121,6 +122,7 @@ function Shell() {
       </nav>
       <main className="main">
         <div className="topbar">
+          {!locked && <FullscreenButton />}
           <label className="search">
             <Search size={22} />
             <input
@@ -142,6 +144,46 @@ function Shell() {
       <PlayerBar />
       <NowPlaying />
     </div>
+  );
+}
+
+/** Full screen on and off (also F11). Remembered for next time. */
+function FullscreenButton() {
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    const w = getCurrentWindow();
+    if (localStorage.getItem("fullscreen") === "1") w.setFullscreen(true).catch(() => {});
+    // Party mode and F11 change it too: follow the window.
+    const sync = () => w.isFullscreen().then(setFull).catch(() => {});
+    sync();
+    const u = w.onResized(sync);
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "F11") return;
+      e.preventDefault();
+      w.isFullscreen().then((f) => {
+        localStorage.setItem("fullscreen", f ? "0" : "1");
+        w.setFullscreen(!f).catch(() => {});
+      });
+    };
+    window.addEventListener("keydown", key);
+    return () => {
+      u.then((f) => f());
+      window.removeEventListener("keydown", key);
+    };
+  }, []);
+  const toggle = () => {
+    localStorage.setItem("fullscreen", full ? "0" : "1");
+    getCurrentWindow().setFullscreen(!full).catch(() => {});
+  };
+  return (
+    <button
+      className="icon-btn fullscreen-btn"
+      onClick={toggle}
+      aria-label={full ? "Leave full screen" : "Full screen"}
+      title={full ? "Leave full screen (F11)" : "Full screen (F11)"}
+    >
+      {full ? <Minimize size={22} /> : <Maximize size={22} />}
+    </button>
   );
 }
 

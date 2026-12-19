@@ -63,6 +63,11 @@ struct PState {
     shuffle_gen: u64,
     /// Songs still to be measured for tempo by the background pass.
     tempo_left: usize,
+    /// A library scan is running: playback waits for it (on Wi-Fi the scan
+    /// and the stream can't both keep up).
+    scanning: bool,
+    /// Play when the scan finishes (it paused a song, or someone pressed play).
+    resume: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -84,6 +89,8 @@ pub struct PlayerState {
     pub mix_bpm: u32,
     /// Songs whose tempo hasn't been measured yet (counted while mixing is on).
     pub tempo_left: usize,
+    /// Playback is held while the library is scanned.
+    pub scanning: bool,
 }
 
 pub struct Player {
@@ -553,6 +560,7 @@ impl Player {
             mix_style: st.mix_style.unwrap_or(MixStyle::Blend),
             mix_bpm: st.mix_bpm,
             tempo_left: st.tempo_left,
+            scanning: st.scanning,
         }
     }
 
@@ -587,7 +595,8 @@ impl Player {
             }
             st.tail = Some(first);
         }
-        e.load(t, 0.0, true, false);
+        let play = self.may_play();
+        e.load(t, 0.0, play, false);
         Ok(())
     }
 
@@ -605,7 +614,7 @@ impl Player {
         }
         // A jukebox that's gone quiet starts again when someone queues a song.
         if self.idle() {
-            e.set_paused(false);
+            e.set_paused(!self.may_play());
             e.next();
         }
         Ok(())
@@ -658,7 +667,7 @@ impl Player {
             });
         }
         if self.idle() {
-            e.set_paused(false);
+            e.set_paused(!self.may_play());
             e.next();
         }
         Ok(())
@@ -720,12 +729,25 @@ impl Player {
         let t = self
             .track_ref(prev)
             .ok_or("That song is no longer in the library.")?;
-        e.load(t, 0.0, !e.paused(), true);
+        let play = !e.paused() || self.lock().resume;
+        e.load(t, 0.0, play && self.may_play(), true);
         Ok(())
     }
 
     pub fn toggle(&self) -> Result<(), String> {
         let e = self.engine()?;
+        {
+            // While scanning, play/pause only says whether to play afterwards.
+            let mut st = self.lock();
+            if st.scanning {
+                st.resume = !st.resume;
+                drop(st);
+                if self.idle() {
+                    e.next(); // load the next song, still paused
+                }
+                return Ok(());
+            }
+        }
         if self.idle() {
             e.set_paused(false);
             e.next();
@@ -733,6 +755,47 @@ impl Player {
             e.set_paused(!e.paused());
         }
         Ok(())
+    }
+
+    /// Whether a song may start now. While a library scan runs it may not:
+    /// the request is remembered and it plays when the scan finishes.
+    fn may_play(&self) -> bool {
+        let mut st = self.lock();
+        if st.scanning {
+            st.resume = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Hold playback for a library scan (pausing what's playing), or carry
+    /// on afterwards if something was playing or asked for.
+    pub fn set_scanning(&self, on: bool) {
+        let Some(e) = self.engine.as_ref() else { return };
+        let mut st = self.lock();
+        if on == st.scanning {
+            return;
+        }
+        st.scanning = on;
+        if on {
+            st.resume = !e.paused() && e.status().current.is_some();
+            e.set_paused(true);
+            log::info!("library scan: playback held");
+        } else {
+            let resume = std::mem::take(&mut st.resume);
+            drop(st);
+            if resume {
+                if self.idle() {
+                    e.set_paused(false);
+                    e.next();
+                } else {
+                    e.set_paused(false);
+                }
+            }
+            log::info!("library scan done: playback {}", if resume { "resumed" } else { "stays paused" });
+        }
+        // The state goes out with the next 250 ms broadcast.
     }
 
     pub fn seek(&self, secs: f64) -> Result<(), String> {

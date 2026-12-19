@@ -28,6 +28,7 @@ const initial: PlayerState = {
   mixStyle: "blend",
   mixBpm: 6,
   tempoLeft: 0,
+  scanning: false,
   audioOk: true,
 };
 
