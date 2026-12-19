@@ -215,6 +215,12 @@ pub fn player_mix(p: Pl, party: Pa, on: bool, style: String, bpm: u32) -> Result
     Ok(())
 }
 #[tauri::command]
+pub fn player_level(p: Pl, party: Pa, on: bool) -> Result<(), String> {
+    party.require_host()?;
+    p.set_level(on);
+    Ok(())
+}
+#[tauri::command]
 pub fn player_shuffle(p: Pl, party: Pa, ids: Vec<i64>, limit: Option<usize>) -> Result<(), String> {
     party.require_host()?;
     p.shuffle_play(ids, limit)

@@ -6,7 +6,7 @@ use crate::db::Db;
 use crate::engine::{Engine, Hooks, Status, TrackRef};
 use crate::mix::MixStyle;
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -68,6 +68,8 @@ struct PState {
     scanning: bool,
     /// Play when the scan finishes (it paused a song, or someone pressed play).
     resume: bool,
+    /// Even out loudness between songs.
+    level_on: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -91,6 +93,8 @@ pub struct PlayerState {
     pub tempo_left: usize,
     /// Playback is held while the library is scanned.
     pub scanning: bool,
+    /// Loudness levelling is on.
+    pub level: bool,
 }
 
 pub struct Player {
@@ -149,6 +153,7 @@ impl Player {
             .unwrap_or(0.7f32);
         let auto_dj = db.setting("auto_dj").map(|v| v != "0").unwrap_or(true);
         let mix_on = db.setting("dj_mix").is_some_and(|v| v == "1");
+        let level_on = db.setting("level").map(|v| v != "0").unwrap_or(true);
         let mix_style = MixStyle::parse(&db.setting("dj_mix_style").unwrap_or_default());
         let mix_bpm = db
             .setting("dj_mix_bpm")
@@ -199,6 +204,7 @@ impl Player {
                     mix_on,
                     mix_style: Some(mix_style),
                     mix_bpm,
+                    level_on,
                     ..Default::default()
                 }),
                 db: db.clone(),
@@ -218,7 +224,74 @@ impl Player {
             .name("tempo-scan".into())
             .spawn(move || Self::tempo_scan(w))
             .ok();
+        if let Some(e) = &player.engine {
+            e.set_levelling(level_on);
+        }
+        let w = Arc::downgrade(&player);
+        std::thread::Builder::new()
+            .name("loudness".into())
+            .spawn(move || Self::level_scan(w))
+            .ok();
         player
+    }
+
+    /// Loudness levelling: give the engine the gain of the song playing and
+    /// the next few queued, measuring (once, then stored) any not yet
+    /// measured. Songs are measured before they play where possible; one
+    /// measured late eases to its level in its first seconds.
+    fn level_scan(w: Weak<Self>) {
+        let mut sent: HashSet<i64> = HashSet::new();
+        let mut failed: HashSet<i64> = HashSet::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let Some(p) = w.upgrade() else { return };
+            let Some(e) = &p.engine else { return };
+            let ids: Vec<i64> = {
+                let status = e.status();
+                let st = p.lock();
+                if !st.level_on {
+                    continue;
+                }
+                status.current.into_iter().chain(status.upcoming).chain(st.queue.iter().take(4).map(|q| q.id)).collect()
+            };
+            for id in ids {
+                if sent.contains(&id) || failed.contains(&id) {
+                    continue;
+                }
+                let found = p.db.loudness(id).or_else(|| {
+                    // Leave the network to the library scan.
+                    if p.lock().scanning {
+                        return None;
+                    }
+                    let path = p.db.track_file(id).ok()??.0;
+                    let t = std::time::Instant::now();
+                    match crate::loudness::measure(std::path::Path::new(&path)) {
+                        Ok(Some((lufs, peak))) => {
+                            p.db.set_loudness(id, lufs, peak);
+                            log::info!("loudness {id}: {lufs:.1} LUFS, peak {peak:.2} ({} ms)", t.elapsed().as_millis());
+                            Some((lufs, peak))
+                        }
+                        Ok(None) => {
+                            failed.insert(id);
+                            None
+                        }
+                        Err(err) => {
+                            log::warn!("loudness {id}: {err:#}");
+                            failed.insert(id);
+                            None
+                        }
+                    }
+                });
+                if let Some((lufs, peak)) = found {
+                    e.set_gain(id, crate::loudness::gain_for(lufs, peak));
+                    sent.insert(id);
+                }
+                break; // one song per pass: the list may have changed
+            }
+            if sent.len() > 2000 {
+                sent.clear(); // the engine forgets old songs too
+            }
+        }
     }
 
     /// While DJ mixing is on, measure every song's tempo in the background,
@@ -528,6 +601,16 @@ impl Player {
             }
         }
         self.plan_mix(&status);
+        {
+            // Auto-DJ picks its next song ahead (mixing does this itself) so
+            // its loudness can be measured before it plays.
+            let mut st = self.lock();
+            if !st.mix_on && st.auto_dj && st.level_on && st.queue.is_empty() && status.current.is_some() {
+                if let Some(id) = self.auto_pick(&st) {
+                    st.queue.push_back(QItem::plain(id));
+                }
+            }
+        }
         let _ = self.app.emit("player://state", self.state());
     }
 
@@ -561,6 +644,7 @@ impl Player {
             mix_bpm: st.mix_bpm,
             tempo_left: st.tempo_left,
             scanning: st.scanning,
+            level: st.level_on,
         }
     }
 
@@ -812,6 +896,15 @@ impl Player {
         self.lock().volume = v;
         self.db.set_setting("volume", &format!("{v:.3}"));
         Ok(())
+    }
+
+    /// Loudness levelling on or off.
+    pub fn set_level(&self, on: bool) {
+        self.lock().level_on = on;
+        if let Some(e) = &self.engine {
+            e.set_levelling(on);
+        }
+        self.db.set_setting("level", if on { "1" } else { "0" });
     }
 
     pub fn set_mix(&self, on: bool, style: MixStyle, bpm: u32) {

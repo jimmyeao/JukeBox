@@ -93,6 +93,8 @@ export type PlayerState = {
   audioOk: boolean;
   /** A library scan is running; playback waits for it. */
   scanning: boolean;
+  /** Songs are levelled to the same loudness. */
+  level: boolean;
 };
 
 export type UpdateStatus = {
@@ -163,6 +165,7 @@ export const api = {
   seek: (secs: number) => invoke<void>("player_seek", { secs }),
   volume: (volume: number) => invoke<void>("player_volume", { volume }),
   autoDj: (on: boolean) => invoke<void>("player_auto_dj", { on }),
+  level: (on: boolean) => invoke<void>("player_level", { on }),
   mix: (on: boolean, style: "blend" | "filter", bpm: number) => invoke<void>("player_mix", { on, style, bpm }),
   /** Shuffle-play; with DJ mixing on, the songs go in BPM order. */
   shuffle: (ids: number[], limit?: number) => invoke<void>("player_shuffle", { ids, limit: limit ?? null }),

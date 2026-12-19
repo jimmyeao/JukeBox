@@ -1,4 +1,5 @@
 mod analysis;
+mod loudness;
 mod art;
 mod commands;
 mod cue;
@@ -177,6 +178,7 @@ pub fn run() {
             commands::player_volume,
             commands::player_auto_dj,
             commands::player_mix,
+            commands::player_level,
             commands::player_shuffle,
             commands::viz_enable,
             commands::viz_system_audio,

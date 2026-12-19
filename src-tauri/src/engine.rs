@@ -16,7 +16,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender};
 use crate::mix::{Lane, MixPlan, Mixer};
 use rubato::{FftFixedIn, Resampler};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -90,6 +90,19 @@ struct Shared {
     mix_plan: Mutex<Option<MixPlan>>,
     /// The incoming song during the first half of a mix (it has no boundary yet).
     pending: Mutex<Option<i64>>,
+    /// Loudness levelling: each song's gain (1.0 if not measured yet).
+    gains: Mutex<HashMap<i64, f32>>,
+    level: AtomicBool,
+}
+
+impl Shared {
+    /// The gain a song plays at.
+    fn gain(&self, id: i64) -> f32 {
+        if !self.level.load(Ordering::Relaxed) {
+            return 1.0;
+        }
+        self.gains.lock().unwrap().get(&id).copied().unwrap_or(1.0)
+    }
 }
 
 pub struct Engine {
@@ -121,6 +134,8 @@ impl Engine {
             tap: Mutex::new(None),
             mix_plan: Mutex::new(None),
             pending: Mutex::new(None),
+            gains: Default::default(),
+            level: AtomicBool::new(true),
         });
         let (tx, rx) = crossbeam_channel::unbounded();
         let (rate_tx, rate_rx) = crossbeam_channel::bounded(1);
@@ -166,6 +181,18 @@ impl Engine {
     }
     pub fn set_paused(&self, p: bool) {
         self.shared.paused.store(p, Ordering::SeqCst);
+    }
+    /// A song's levelling gain; a song already playing eases to it.
+    pub fn set_gain(&self, id: i64, gain: f32) {
+        let mut g = self.shared.gains.lock().unwrap();
+        if g.len() > 5000 {
+            g.clear(); // only a handful are ever playing; the player resends
+        }
+        g.insert(id, gain);
+    }
+    /// Levelling on or off (songs ease to their new level).
+    pub fn set_levelling(&self, on: bool) {
+        self.shared.level.store(on, Ordering::Relaxed);
     }
     pub fn paused(&self) -> bool {
         self.shared.paused.load(Ordering::SeqCst)
@@ -319,6 +346,8 @@ struct Active {
     /// The position is known to the sample: false after a seek that may be
     /// off (an MP3 seeked rather than decoded to), so beats can't be matched.
     exact: bool,
+    /// Levelling gain being applied (NaN until the first audio).
+    gain_now: f32,
 }
 
 impl Active {
@@ -551,7 +580,29 @@ fn open_track(t: &TrackRef) -> Result<Active> {
         mp3,
         local: !crate::plex::is_plex(source),
         exact: true,
+        gain_now: f32::NAN,
     })
+}
+
+/// Apply a song's levelling gain, easing towards a new value (0.4 s time
+/// constant) so a measurement that arrives mid-song doesn't jump.
+fn level(a: &mut Active, target: f32, l: &mut [f32], r: &mut [f32]) {
+    if a.gain_now.is_nan() {
+        a.gain_now = target; // a song starts at its level
+    }
+    if (a.gain_now - target).abs() < 1e-4 {
+        a.gain_now = target;
+        if target != 1.0 {
+            l.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= target);
+        }
+        return;
+    }
+    let k = 1.0 - (-1.0 / (a.rate as f32 * 0.4)).exp();
+    for (x, y) in l.iter_mut().zip(r.iter_mut()) {
+        a.gain_now += (target - a.gain_now) * k;
+        *x *= a.gain_now;
+        *y *= a.gain_now;
+    }
 }
 
 fn cue_limit_from_position(total: Option<u64>, rate: u32, position: f64) -> Option<u64> {
@@ -808,7 +859,8 @@ impl DecoderThread {
         match read(cur) {
             Got::Nothing => {}
             Got::End => self.advance(),
-            Got::Audio(rate, l, r, end) => {
+            Got::Audio(rate, mut l, mut r, end) => {
+                level(cur, self.sh.gain(cur.id), &mut l, &mut r);
                 self.play_cur(rate, l, r);
                 if end {
                     self.advance();
@@ -939,7 +991,13 @@ impl DecoderThread {
             return;
         };
         let rate = self.out_rate as f64;
-        let trim = if t.id == plan.to { plan.trim } else { 1.0 };
+        // The trim matches the incoming song to the outgoing one as recorded;
+        // levelling already moves each, so allow for their gains.
+        let trim = if t.id == plan.to {
+            (plan.trim * self.sh.gain(plan.from) / self.sh.gain(plan.to)).clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
         let mixer = Mixer::new((len * rate) as u64, (beat * rate) as u64, plan.style, self.out_rate, plain, trim);
         *self.sh.pending.lock().unwrap() = Some(t.id);
         let skip_b = lane.delay();
@@ -963,7 +1021,13 @@ impl DecoderThread {
         };
         if need_a && !out_ended {
             let got = match self.cur.as_mut() {
-                Some(c) => read(c),
+                Some(c) => match read(c) {
+                    Got::Audio(rate, mut l, mut r, end) => {
+                        level(c, self.sh.gain(c.id), &mut l, &mut r);
+                        Got::Audio(rate, l, r, end)
+                    }
+                    other => other,
+                },
                 None => Got::End,
             };
             match got {
@@ -986,7 +1050,9 @@ impl DecoderThread {
                         m.in_ended = true;
                         m.lane.drain(&mut o);
                     }
-                    Got::Audio(_, l, r, end) => {
+                    Got::Audio(_, mut l, mut r, end) => {
+                        let g = self.sh.gain(m.inc.id);
+                        level(&mut m.inc, g, &mut l, &mut r);
                         m.lane.push(&l, &r, &mut o);
                         if end {
                             m.in_ended = true;
@@ -1338,6 +1404,8 @@ mod tests {
                     tap: Mutex::new(None),
                     mix_plan: Mutex::new(Some(p1.clone())),
                     pending: Mutex::new(None),
+                    gains: Default::default(),
+                    level: AtomicBool::new(true),
                 });
                 // Plan B -> C once B is the incoming song, as the app does when it starts.
                 let queue = Mutex::new(VecDeque::from([
@@ -1485,6 +1553,8 @@ mod tests {
                 tap: Mutex::new(None),
                 mix_plan: Mutex::new(None),
                 pending: Mutex::new(None),
+                gains: Default::default(),
+                level: AtomicBool::new(true),
             });
             let hooks = Hooks { next: Box::new(|| None), requeue: Box::new(|_| {}), error: Box::new(|_, m| panic!("{m}")) };
             let mut d = DecoderThread::new(sh, prod, rate, 2, hooks);
@@ -1569,6 +1639,8 @@ mod tests {
             tap: Mutex::new(None),
             mix_plan: Mutex::new(None),
             pending: Mutex::new(None),
+            gains: Default::default(),
+            level: AtomicBool::new(true),
         });
         let hooks = Hooks {
             next: Box::new(move || rest.lock().unwrap().pop_front()),
@@ -1632,6 +1704,8 @@ mod tests {
                 trim: 1.0,
             })),
             pending: Mutex::new(None),
+            gains: Default::default(),
+            level: AtomicBool::new(true),
         });
         let next = Mutex::new(Some(TrackRef { id: 1, path: b }));
         let hooks = Hooks {
@@ -1708,6 +1782,8 @@ mod tests {
                     trim: 1.0,
                 })),
                 pending: Mutex::new(None),
+                gains: Default::default(),
+                level: AtomicBool::new(true),
             });
             let next = Mutex::new(Some(TrackRef { id: 1, path: b.clone() }));
             let hooks = Hooks {
@@ -1935,6 +2011,8 @@ mod tests {
             tap: Mutex::new(None),
             mix_plan: Mutex::new(None),
             pending: Mutex::new(None),
+            gains: Default::default(),
+            level: AtomicBool::new(true),
         });
         let hooks = Hooks {
             next: Box::new(|| None),

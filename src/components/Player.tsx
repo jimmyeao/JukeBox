@@ -321,6 +321,14 @@ export function QueueRail() {
       {!locked && (
         <>
           <label className="toggle">
+            <input type="checkbox" checked={s.level} onChange={(e) => run(api.level(e.target.checked))} />
+            <span className="toggle-ui" aria-hidden />
+            <span>
+              <strong>Even out volume</strong>
+              <span className="track-sub">Plays every song at the same loudness, so quiet ones aren't lost and loud ones don't blast</span>
+            </span>
+          </label>
+          <label className="toggle">
             <input type="checkbox" checked={s.mix} onChange={(e) => run(api.mix(e.target.checked, s.mixStyle, s.mixBpm))} />
             <span className="toggle-ui" aria-hidden />
             <span>

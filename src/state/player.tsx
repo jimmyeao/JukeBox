@@ -29,6 +29,7 @@ const initial: PlayerState = {
   mixBpm: 6,
   tempoLeft: 0,
   scanning: false,
+  level: true,
   audioOk: true,
 };
 

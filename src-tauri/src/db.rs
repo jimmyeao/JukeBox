@@ -229,6 +229,16 @@ impl Db {
         let has_server_path: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'server_path'")?
             .exists([])?;
+        let has_loudness: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'loudness'")?
+            .exists([])?;
+        if !has_loudness {
+            // Measured as songs come up to play (loudness.rs).
+            conn.execute_batch(
+                "ALTER TABLE tracks ADD COLUMN loudness REAL;
+                 ALTER TABLE tracks ADD COLUMN peak REAL;",
+            )?;
+        }
         if !has_server_path {
             // Plex songs' folders on the server; the next Plex scan re-reads
             // every song once to fill them in.
@@ -366,6 +376,24 @@ impl Db {
         Ok(FolderListing { folders, track_ids, all_ids })
     }
 
+    /// A song's measured loudness (LUFS) and peak, if measured.
+    pub fn loudness(&self, id: i64) -> Option<(f32, f32)> {
+        self.c()
+            .query_row(
+                "SELECT loudness, peak FROM tracks WHERE id = ?1 AND loudness IS NOT NULL",
+                [id],
+                |r| Ok((r.get::<_, f64>(0)? as f32, r.get::<_, f64>(1)? as f32)),
+            )
+            .ok()
+    }
+
+    pub fn set_loudness(&self, id: i64, lufs: f32, peak: f32) {
+        let _ = self.c().execute(
+            "UPDATE tracks SET loudness = ?2, peak = ?3 WHERE id = ?1",
+            params![id, lufs as f64, peak as f64],
+        );
+    }
+
     pub fn add_source(&self, path: &str) -> Result<i64> {
         let c = self.c();
         c.execute(
@@ -440,7 +468,11 @@ impl Db {
                     artist=excluded.artist, album_id=excluded.album_id, track_no=excluded.track_no,
                     disc_no=excluded.disc_no, year=excluded.year, genre=excluded.genre,
                     duration_ms=excluded.duration_ms, has_lyrics=excluded.has_lyrics,
-                    is_video=excluded.is_video, server_path=excluded.server_path",
+                    is_video=excluded.is_video, server_path=excluded.server_path,
+                    loudness=CASE WHEN tracks.mtime = excluded.mtime AND tracks.size = excluded.size
+                                  THEN tracks.loudness END,
+                    peak=CASE WHEN tracks.mtime = excluded.mtime AND tracks.size = excluded.size
+                              THEN tracks.peak END",
                 params![
                     source_id, r.path, r.mtime, r.size, r.title, r.artist, album_id, r.track_no,
                     r.disc_no, r.year, r.genre, r.duration_ms, r.has_lyrics, r.is_video, ts, r.server_path
@@ -1110,6 +1142,21 @@ mod tests {
         let mix = db.browse_folder(r"Z:\Music\Mix").unwrap();
         assert!(mix.folders.is_empty());
         assert_eq!(mix.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Cue1", "Cue2"]);
+    }
+
+    #[test]
+    fn loudness_survives_rescans_until_the_file_changes() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let src = db.add_source("C:/music").unwrap();
+        db.write_batch(src, &[rec("C:/music/a.mp3", "A")], &[]).unwrap();
+        let id = db.tracks().unwrap()[0].id;
+        assert_eq!(db.loudness(id), None);
+        db.set_loudness(id, -9.5, 0.98);
+        db.write_batch(src, &[rec("C:/music/a.mp3", "A")], &[]).unwrap();
+        assert_eq!(db.loudness(id), Some((-9.5, 0.98)), "same file: kept");
+        let changed = TrackRecord { mtime: 5, ..rec("C:/music/a.mp3", "A") };
+        db.write_batch(src, &[changed], &[]).unwrap();
+        assert_eq!(db.loudness(id), None, "file changed: measured again");
     }
 
     #[test]

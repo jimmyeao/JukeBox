@@ -567,6 +567,20 @@ fn find_sections(downbeats: &[usize], frames: usize, f: &Features) -> Vec<Sectio
 
 /// Decodes and analyses a whole file. Takes well under a second for a song.
 pub fn analyse_file(path: &Path) -> Result<Analysis> {
+    let mut feats: Option<Features> = None;
+    for_each_block(path, |rate, ch, samples| {
+        let f = feats.get_or_insert_with(|| Features::new(rate));
+        for frame in samples.chunks(ch) {
+            f.push(frame.iter().sum::<f32>() / ch as f32);
+        }
+    })?;
+    Ok(feats.unwrap_or_else(|| Features::new(44_100)).finish())
+}
+
+/// Decode a song (a file, a Plex stream or a cue-sheet track) from start to
+/// end as playback does, gaplessly, handing each block of interleaved samples
+/// to `f` with its sample rate and channel count.
+pub(crate) fn for_each_block(path: &Path, mut f: impl FnMut(u32, usize, &[f32])) -> Result<()> {
     let raw = path.to_string_lossy().to_string();
     let (source, segment) = crate::cue::split_virtual(&raw);
     let source_path = Path::new(source);
@@ -611,7 +625,6 @@ pub fn analyse_file(path: &Path) -> Result<Analysis> {
             skip_frames = seeked.required_ts.saturating_sub(seeked.actual_ts);
         }
     }
-    let mut feats = Features::new(rate);
     'outer: loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -642,15 +655,15 @@ pub fn analyse_file(path: &Path) -> Result<Analysis> {
         if let Some(limit) = limit_frames {
             count = count.min(limit.saturating_sub(out_frames) as usize);
         }
-        for frame in sb.samples().chunks(ch).skip(first).take(count) {
-            feats.push(frame.iter().sum::<f32>() / ch as f32);
+        if count > 0 {
+            f(rate, ch, &sb.samples()[first * ch..(first + count) * ch]);
         }
         out_frames += count as u64;
         if limit_frames.is_some_and(|limit| out_frames >= limit) {
             break 'outer;
         }
     }
-    Ok(feats.finish())
+    Ok(())
 }
 
 /// Beat This! (Foscarin, Schlüter & Widmer, ISMIR 2024; MIT): a transformer
