@@ -615,12 +615,21 @@ impl Db {
             .flatten()
     }
 
-    /// Every word must match title, artist or album (case-insensitive).
+    /// Every word must match title, artist or album (case-insensitive). A
+    /// quote or dash in a word matches any one character, so "can't" finds
+    /// Plex's "Can’t" (curly apostrophe), and the other way round.
     pub fn search(&self, q: &str, limit: usize) -> Result<Vec<TrackInfo>> {
         let words: Vec<String> = q
             .split_whitespace()
             .take(6)
-            .map(|w| format!("%{}%", w.replace(['%', '_'], "")))
+            .map(|w| {
+                let w: String = w
+                    .replace(['%', '_'], "")
+                    .chars()
+                    .map(|c| if "'\"`´‘’‚‛“”„-‐‑‒–—―".contains(c) { '_' } else { c })
+                    .collect();
+                format!("%{w}%")
+            })
             .collect();
         if words.is_empty() {
             return Ok(Vec::new());

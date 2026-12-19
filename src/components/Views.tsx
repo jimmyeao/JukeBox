@@ -36,6 +36,15 @@ export type Route =
 
 type Nav = (r: Route) => void;
 
+/** Text for matching: lower case, no accents, one kind of quote and dash. */
+const fold = (s: string) =>
+  s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\u2018\u2019\u201a\u201b\u2032\u00b4`]/g, "'")
+    .replace(/[\u201c\u201d\u201e\u2033]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .toLowerCase();
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 const shuffle = <T,>(xs: T[]) => {
   const a = [...xs];
@@ -786,11 +795,17 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
     case "songs":
       return <TrackPage title="Songs" list={lib.tracks} actions={<ShuffleButton tracks={lib.tracks} />} />;
     case "search": {
-      const q = route.q.toLowerCase();
-      const albums = lib.albums.filter((a) => a.title.toLowerCase().includes(q) || a.artist.toLowerCase().includes(q));
+      // Every word, anywhere in the song's details; accents, curly quotes
+      // and dash types ignored (Plex's tags are full of them).
+      const words = fold(route.q).split(/\s+/).filter(Boolean);
+      const matches = (fields: string[]) => {
+        const hay = fold(fields.join(" "));
+        return words.every((w) => hay.includes(w));
+      };
+      const albums = lib.albums.filter((a) => matches([a.title, a.artist]));
       const list = lib.tracks.filter((t) => {
         const al = lib.album(t.albumId);
-        return [t.title, t.artist, al?.title ?? "", t.genre].some((f) => f.toLowerCase().includes(q));
+        return matches([t.title, t.artist, al?.title ?? "", al?.artist ?? "", t.genre]);
       });
       return (
         <>
