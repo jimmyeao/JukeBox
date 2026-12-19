@@ -92,7 +92,10 @@ fn run(
                 .and_then(|t| t.art.as_ref())
                 .map(|h| art_dir.join(format!("{h}.jpg")))
                 .filter(|p| p.exists())
-                .map(|p| format!("file:///{}", p.to_string_lossy().replace('\\', "/")));
+                // souvlaki strips "file://" and hands the rest to Windows'
+                // StorageFile, which needs a plain native path ("file:///C:/…"
+                // left "/C:/…", failed, and no song details were sent at all).
+                .map(|p| format!("file://{}", p.to_string_lossy()));
             let md = match &info {
                 Some(t) => MediaMetadata {
                     title: Some(&t.title),
@@ -103,7 +106,13 @@ fn run(
                 },
                 None => MediaMetadata::default(),
             };
-            let _ = controls.set_metadata(md);
+            if let Err(e) = controls.set_metadata(md.clone()) {
+                log::warn!("now playing: {e:?}; sending it without the cover");
+                let md = MediaMetadata { cover_url: None, ..md };
+                if let Err(e) = controls.set_metadata(md) {
+                    log::warn!("now playing: {e:?}");
+                }
+            }
             was_playing = None; // force a state update for the new song
         }
         let moved = (s.position - last_pos_sent).abs() > 3.0;
