@@ -111,8 +111,9 @@ pub fn run() {
                     hwnd,
                 );
             }
-            // Pick up changes made while we were closed.
-            lib.scan(app.handle().clone());
+            // Picks up changes made while we were closed; started below, once
+            // the player is registered so the scan can hold playback.
+            let startup_scan = lib.clone();
             if db.setting("art_checked").as_deref() != Some("1") {
                 // One-off: find covers cached before damaged images were detected.
                 let (db, lib, handle, dir) = (
@@ -146,6 +147,7 @@ pub fn run() {
             app.manage(lib);
             app.manage(player);
             app.manage(party);
+            startup_scan.scan(app.handle().clone());
             app.manage(updates::Updates::new(app.handle()));
             updates::Updates::start(app.handle().clone());
             app.manage(lookup);
