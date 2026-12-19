@@ -107,10 +107,22 @@ impl HttpSource {
                 .unwrap_or(0);
         }
         let partial = resp.status() == 206;
+        let expected: Option<u64> = resp.header("Content-Length").and_then(|n| n.parse().ok());
         let mut data = Vec::with_capacity(CHUNK as usize);
-        resp.into_reader()
+        let read = resp
+            .into_reader()
             .take(if partial { CHUNK } else { u64::MAX })
-            .read_to_end(&mut data)?;
+            .read_to_end(&mut data);
+        if let Err(e) = read {
+            // Plex often hangs up without a TLS goodbye (close_notify) once it
+            // has sent everything; rustls reports that as an error. Keep the
+            // piece if every byte arrived.
+            let complete = e.kind() == std::io::ErrorKind::UnexpectedEof
+                && expected.is_some_and(|n| n > 0 && data.len() as u64 >= n.min(if partial { CHUNK } else { n }));
+            if !complete {
+                return Err(std::io::Error::new(e.kind(), format!("{}: {e}", self.path)));
+            }
+        }
         if partial {
             self.buf_start = at;
             self.buf = data;
