@@ -288,23 +288,54 @@ impl Plex {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow!("That Plex server isn't on your Plex account any more."))?;
-        let quick = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(3))
-            .build();
-        for uri in &s.connections {
-            let ok = quick
-                .get(&format!("{uri}/identity"))
-                .set("X-Plex-Token", &s.token)
-                .set("Accept", "application/json")
-                .call()
-                .is_ok();
-            if ok {
-                if let Some(x) = self.servers.lock().unwrap().get_mut(id) {
-                    x.uri = Some(uri.clone());
+        // Try every address at once (one at a time, each dead one cost 3 s)
+        // and take the first that answers, preferring a better-ranked one
+        // (local before remote before relay) that answers within a moment.
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (rank, uri) in s.connections.iter().enumerate() {
+            let (tx, uri, token) = (tx.clone(), uri.clone(), s.token.clone());
+            std::thread::spawn(move || {
+                let quick = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+                let ok = quick
+                    .get(&format!("{uri}/identity"))
+                    .set("X-Plex-Token", &token)
+                    .set("Accept", "application/json")
+                    .call()
+                    .is_ok();
+                let _ = tx.send((rank, uri, ok));
+            });
+        }
+        drop(tx);
+        let started = Instant::now();
+        let mut best: Option<(usize, String)> = None;
+        let mut first_ok: Option<Instant> = None;
+        loop {
+            let wait = match first_ok {
+                Some(t) => Duration::from_millis(250).saturating_sub(t.elapsed()),
+                None => Duration::from_secs(4),
+            };
+            match rx.recv_timeout(wait) {
+                Ok((rank, uri, true)) => {
+                    first_ok.get_or_insert_with(Instant::now);
+                    if best.as_ref().is_none_or(|b| rank < b.0) {
+                        best = Some((rank, uri));
+                    }
+                    if rank == 0 {
+                        break;
+                    }
                 }
-                return Ok((uri.clone(), s.token.clone()));
+                Ok(_) => {}
+                Err(_) => break, // all answered, or the moment is up
             }
         }
+        if let Some((_, uri)) = best {
+            log::info!("Plex server \"{}\" at {uri} ({} ms)", s.name, started.elapsed().as_millis());
+            if let Some(x) = self.servers.lock().unwrap().get_mut(id) {
+                x.uri = Some(uri.clone());
+            }
+            return Ok((uri, s.token.clone()));
+        }
+        log::warn!("Plex server \"{}\": none of {} addresses answered", s.name, s.connections.len());
         bail!(
             "Can't reach the Plex server \"{}\". Check that it's on.",
             s.name
@@ -351,9 +382,17 @@ impl Plex {
             .iter()
             .map(|(k, v)| (k.clone(), v.name.clone()))
             .collect();
+        // Every server at once: one that's off mustn't hold up the rest.
+        let answers: Vec<(String, String, Result<Value>)> = std::thread::scope(|sc| {
+            let jobs: Vec<_> = servers
+                .into_iter()
+                .map(|(id, name)| sc.spawn(move || { let r = self.server_get(&id, "/library/sections"); (id, name, r) }))
+                .collect();
+            jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+        });
         let mut out = Vec::new();
-        for (id, name) in servers {
-            match self.server_get(&id, "/library/sections") {
+        for (id, name, answer) in answers {
+            match answer {
                 Ok(v) => {
                     for d in v["MediaContainer"]["Directory"]
                         .as_array()
