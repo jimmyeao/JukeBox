@@ -14,15 +14,17 @@
 //! write (a dropped Wi-Fi link to a NAS) leaves the original as it was.
 
 use anyhow::{Context, Result, anyhow, bail};
+use lofty::TextEncoding;
 use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
 use lofty::file::AudioFile;
 use lofty::flac::FlacFile;
-use lofty::id3::v2::{ExtendedTextFrame, Frame, FrameId, Id3v2Tag, Id3v2Version, TextInformationFrame};
+use lofty::id3::v2::{
+    ExtendedTextFrame, Frame, FrameId, Id3v2Tag, Id3v2Version, TextInformationFrame,
+};
 use lofty::io::{Length, Truncate};
 use lofty::mpeg::MpegFile;
 use lofty::ogg::{OggPictureStorage, VorbisComments};
 use lofty::tag::TagExt;
-use lofty::TextEncoding;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -36,7 +38,11 @@ pub fn writable(path: &str) -> bool {
     if crate::plex::is_plex(path) || path.contains("#cue=") {
         return false;
     }
-    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
     matches!(ext.as_str(), "mp3" | "flac")
 }
 
@@ -64,13 +70,19 @@ pub fn dj_bpm(mut bpm: f32) -> f32 {
 
 /// The standard BPM text as written for MP3 (whole numbers) or FLAC.
 fn std_text(bpm: f32, flac: bool) -> String {
-    if flac { format!("{bpm:.2}") } else { format!("{}", bpm.round() as u32) }
+    if flac {
+        format!("{bpm:.2}")
+    } else {
+        format!("{}", bpm.round() as u32)
+    }
 }
 
 /// Standard BPM texts JukeBox may have written along with an earlier entry:
 /// a BPM tag holding one of these is ours to correct.
 fn ours_std(entry: &str, flac: bool) -> Vec<String> {
-    parse(entry).map_or(Vec::new(), |(b, _, _)| vec![std_text(b, flac), std_text(dj_bpm(b), flac)])
+    parse(entry).map_or(Vec::new(), |(b, _, _)| {
+        vec![std_text(b, flac), std_text(dj_bpm(b), flac)]
+    })
 }
 
 pub fn parse(s: &str) -> Option<(f32, f32, u32)> {
@@ -79,6 +91,26 @@ pub fn parse(s: &str) -> Option<(f32, f32, u32)> {
     let conf = it.next()?.strip_prefix('c')?.parse().ok()?;
     let ver = it.next()?.strip_prefix('v')?.parse().ok()?;
     Some((bpm, conf, ver))
+}
+
+#[derive(Debug)]
+pub struct UnsafeEdit(&'static str);
+impl std::fmt::Display for UnsafeEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for UnsafeEdit {}
+
+fn verify_source(path: &Path, expected: (i64, i64), modified: std::time::SystemTime) -> Result<()> {
+    let md = std::fs::metadata(path)?;
+    anyhow::ensure!(
+        md.modified()? == modified
+            && md.len() as i64 == expected.1
+            && modified.duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64 == expected.0,
+        "track changed since it was indexed"
+    );
+    Ok(())
 }
 
 /// Save a tempo into the file. `standard` also fills in the standard BPM tag
@@ -90,30 +122,54 @@ pub fn parse(s: &str) -> Option<(f32, f32, u32)> {
 /// `standard` is the tempo for the standard BPM tag (filled in only if the
 /// file has none; None for an unsure measurement): the DJ-range tempo, where
 /// `bpm` may be the half or double time the beat grid uses.
-pub fn write(path: &Path, bpm: f32, confidence: f32, version: u32, standard: Option<f32>) -> Result<Option<(i64, i64)>> {
-    let file = OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("open {}", path.display()))?;
+pub fn write(
+    path: &Path,
+    expected: (i64, i64),
+    bpm: f32,
+    confidence: f32,
+    version: u32,
+    standard: Option<f32>,
+) -> Result<Option<(i64, i64)>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let modified = file.metadata()?.modified()?;
+    verify_source(path, expected, modified)?;
     // Every handle on the file is closed before it's replaced (a NAS refuses
     // to rename over an open file).
     match prepare(file, path, bpm, confidence, version, standard)? {
-        None => Ok(None),
-        Some(ov) => ov.commit(path).map(Some),
+        None => {
+            verify_source(path, expected, modified)?;
+            Ok(None)
+        }
+        Some(ov) => ov.commit(path, expected, modified).map(Some),
     }
 }
 
 /// What saving a tempo would do, without writing (the file is opened read-only).
 #[cfg(test)]
-fn trial(path: &Path, bpm: f32, confidence: f32, version: u32, standard: Option<f32>) -> Result<Outcome> {
+fn trial(
+    path: &Path,
+    bpm: f32,
+    confidence: f32,
+    version: u32,
+    standard: Option<f32>,
+) -> Result<Outcome> {
     let file = File::open(path)?;
-    Ok(match prepare(file, path, bpm, confidence, version, standard)? {
-        None => Outcome::Same,
-        Some(mut ov) => {
-            if ov.in_place() {
-                Outcome::InPlace
-            } else {
-                Outcome::Rewritten
+    Ok(
+        match prepare(file, path, bpm, confidence, version, standard)? {
+            None => Outcome::Same,
+            Some(mut ov) => {
+                if ov.in_place() {
+                    Outcome::InPlace
+                } else {
+                    Outcome::Rewritten
+                }
             }
-        }
-    })
+        },
+    )
 }
 
 /// What a write did (or, in a trial, would do).
@@ -127,11 +183,22 @@ enum Outcome {
 
 /// The checked new file, staged in memory: None if nothing needs changing.
 /// Takes the file so that only the returned overlay's handle stays open.
-fn prepare(file: File, path: &Path, bpm: f32, confidence: f32, version: u32, standard: Option<f32>) -> Result<Option<Overlay>> {
+fn prepare(
+    file: File,
+    path: &Path,
+    bpm: f32,
+    confidence: f32,
+    version: u32,
+    standard: Option<f32>,
+) -> Result<Option<Overlay>> {
     let ours = format(bpm, confidence, version);
     // From here `bpm` is only the standard tag's.
     let (bpm, standard) = (standard.unwrap_or(bpm), standard.is_some());
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
     let done = |ov: Overlay| -> Result<Option<Overlay>> { Ok(Some(ov)) };
     if ext == "mp3" {
         // Best: our frames put into the tag's spare space, every other frame
@@ -157,7 +224,7 @@ fn prepare(file: File, path: &Path, bpm: f32, confidence: f32, version: u32, sta
     edit.apply(&mut ov, Some(0))?;
     let spare = orig_len as i64 - ov.len as i64;
     for pad in [spare, spare - 4] {
-        if pad < 0 || pad > 1 << 20 {
+        if !(0..=1 << 20).contains(&pad) {
             continue;
         }
         let mut ov = Overlay::new(file.try_clone()?)?;
@@ -215,13 +282,26 @@ fn shrink_flac_padding(b: &mut Vec<u8>, by: usize) -> bool {
 /// The tag a file will have, and what it had (to check nothing is lost).
 enum Edit {
     /// `fixed`: a BPM tag JukeBox wrote earlier is corrected.
-    Mp3 { before: Option<Id3v2Tag>, tag: Id3v2Tag, v23: bool, fixed: bool },
-    Flac { before: Option<VorbisComments>, pics_before: usize, file: Box<FlacFile>, fixed: bool },
+    Mp3 {
+        before: Option<Id3v2Tag>,
+        tag: Id3v2Tag,
+        v23: bool,
+        fixed: bool,
+    },
+    Flac {
+        before: Option<VorbisComments>,
+        pics_before: usize,
+        file: Box<FlacFile>,
+        fixed: bool,
+    },
 }
 
 /// Strict: a frame lofty can't read would be dropped on writing.
 fn parse_opts() -> ParseOptions {
-    ParseOptions::new().parsing_mode(ParsingMode::Strict).read_properties(false).read_cover_art(true)
+    ParseOptions::new()
+        .parsing_mode(ParsingMode::Strict)
+        .read_properties(false)
+        .read_cover_art(true)
 }
 
 impl Edit {
@@ -232,7 +312,9 @@ impl Edit {
         let tbpm = FrameId::Valid("TBPM".into());
         let fixed = standard
             && tag.get_user_text(KEY).is_some_and(|old| {
-                tag.get_text(&tbpm).is_some_and(|t| t != std_text(bpm, false) && ours_std(old, false).iter().any(|o| o == t))
+                tag.get_text(&tbpm).is_some_and(|t| {
+                    t != std_text(bpm, false) && ours_std(old, false).iter().any(|o| o == t)
+                })
             });
         if fixed {
             let _ = tag.remove(&tbpm).count();
@@ -241,7 +323,11 @@ impl Edit {
             return Ok(None);
         }
         // Latin-1: plain digits, and ID3v2.3 has no UTF-8.
-        tag.insert(Frame::UserText(ExtendedTextFrame::new(TextEncoding::Latin1, KEY.into(), ours.into())));
+        tag.insert(Frame::UserText(ExtendedTextFrame::new(
+            TextEncoding::Latin1,
+            KEY.into(),
+            ours.into(),
+        )));
         if standard && !has_bpm_id3(&tag) {
             tag.insert(Frame::Text(TextInformationFrame::new(
                 FrameId::Valid("TBPM".into()),
@@ -249,7 +335,9 @@ impl Edit {
                 std_text(bpm, false),
             )));
         }
-        let v23 = before.as_ref().is_some_and(|t| t.original_version() == Id3v2Version::V3);
+        let v23 = before
+            .as_ref()
+            .is_some_and(|t| t.original_version() == Id3v2Version::V3);
         if v23 {
             // lofty writes an empty UTF-16 picture description back to ID3v2.3
             // without its byte-order mark, which no reader accepts: store such
@@ -258,7 +346,10 @@ impl Edit {
                 .clone()
                 .into_iter()
                 .filter_map(|f| match f {
-                    Frame::Picture(mut p) if p.encoding != TextEncoding::Latin1 && p.picture.description().is_none_or(str::is_empty) => {
+                    Frame::Picture(mut p)
+                        if p.encoding != TextEncoding::Latin1
+                            && p.picture.description().is_none_or(str::is_empty) =>
+                    {
                         p.encoding = TextEncoding::Latin1;
                         Some(Frame::Picture(p))
                     }
@@ -272,7 +363,12 @@ impl Edit {
                 }
             }
         }
-        Ok(Some(Edit::Mp3 { before, tag, v23, fixed }))
+        Ok(Some(Edit::Mp3 {
+            before,
+            tag,
+            v23,
+            fixed,
+        }))
     }
 
     fn flac(ov: &mut Overlay, ours: &str, bpm: f32, standard: bool) -> Result<Option<Edit>> {
@@ -282,7 +378,9 @@ impl Edit {
         let mut vc = before.clone().unwrap_or_default();
         let fixed = standard
             && vc.get(KEY).is_some_and(|old| {
-                vc.get("BPM").is_some_and(|t| t != std_text(bpm, true) && ours_std(old, true).iter().any(|o| o == t))
+                vc.get("BPM").is_some_and(|t| {
+                    t != std_text(bpm, true) && ours_std(old, true).iter().any(|o| o == t)
+                })
             });
         if fixed {
             let _ = vc.remove("BPM").count();
@@ -295,7 +393,12 @@ impl Edit {
             vc.insert("BPM".into(), std_text(bpm, true));
         }
         ff.set_vorbis_comments(vc);
-        Ok(Some(Edit::Flac { before, pics_before, file: Box::new(ff), fixed }))
+        Ok(Some(Edit::Flac {
+            before,
+            pics_before,
+            file: Box::new(ff),
+            fixed,
+        }))
     }
 
     /// Write the new tag into the overlay.
@@ -306,7 +409,9 @@ impl Edit {
         }
         ov.rewind()?;
         match self {
-            Edit::Mp3 { tag, v23, .. } => tag.save_to(ov, opts.use_id3v23(*v23)).context("write tags")?,
+            Edit::Mp3 { tag, v23, .. } => tag
+                .save_to(ov, opts.use_id3v23(*v23))
+                .context("write tags")?,
             Edit::Flac { file, .. } => file.save_to(ov, opts).context("write tags")?,
         }
         Ok(())
@@ -319,18 +424,25 @@ impl Edit {
         match self {
             Edit::Mp3 { before, fixed, .. } => {
                 let after = MpegFile::read_from(ov, parse_opts()).context("re-read tags")?;
-                let new = after.id3v2().ok_or_else(|| anyhow!("tag missing after writing"))?;
+                let new = after
+                    .id3v2()
+                    .ok_or_else(|| anyhow!("tag missing after writing"))?;
                 if new.get_user_text(KEY) != Some(ours) {
-                    bail!("our entry didn't read back");
+                    bail!(crate::tempo_tag::UnsafeEdit("our entry did not read back"));
                 }
                 if let Some(old) = before {
                     let have: Vec<Frame<'static>> = new.clone().into_iter().collect();
                     for f in old.clone() {
                         let keep = match &f {
-                            Frame::UserText(u) => u.description == KEY || new.get_user_text(&u.description) == Some(u.content.as_str()),
+                            Frame::UserText(u) => {
+                                u.description == KEY
+                                    || new.get_user_text(&u.description) == Some(u.content.as_str())
+                            }
                             Frame::Text(_) if *fixed && f.id().as_str() == "TBPM" => true,
                             // The same picture, whatever its description's encoding.
-                            Frame::Picture(p) => have.iter().any(|g| matches!(g, Frame::Picture(q) if q.picture == p.picture)),
+                            Frame::Picture(p) => have
+                                .iter()
+                                .any(|g| matches!(g, Frame::Picture(q) if q.picture == p.picture)),
                             _ => have.contains(&f),
                         };
                         if !keep {
@@ -339,19 +451,30 @@ impl Edit {
                     }
                 }
                 if mp3_audio(&ov.original()?)? != mp3_audio(&ov.contents()?)? {
-                    bail!("the audio would change");
+                    bail!(UnsafeEdit("the audio would change"));
                 }
             }
-            Edit::Flac { before, pics_before, fixed, .. } => {
+            Edit::Flac {
+                before,
+                pics_before,
+                fixed,
+                ..
+            } => {
                 let after = FlacFile::read_from(ov, parse_opts()).context("re-read tags")?;
-                let new = after.vorbis_comments().ok_or_else(|| anyhow!("tag missing after writing"))?;
+                let new = after
+                    .vorbis_comments()
+                    .ok_or_else(|| anyhow!("tag missing after writing"))?;
                 if new.get(KEY) != Some(ours) {
-                    bail!("our entry didn't read back");
+                    bail!(crate::tempo_tag::UnsafeEdit("our entry did not read back"));
                 }
                 if let Some(old) = before {
-                    let have: HashSet<(String, String)> = new.items().map(|(k, v)| (k.to_uppercase(), v.to_string())).collect();
+                    let have: HashSet<(String, String)> = new
+                        .items()
+                        .map(|(k, v)| (k.to_uppercase(), v.to_string()))
+                        .collect();
                     for (k, v) in old.items() {
-                        let ours = k.eq_ignore_ascii_case(KEY) || (*fixed && k.eq_ignore_ascii_case("BPM"));
+                        let ours = k.eq_ignore_ascii_case(KEY)
+                            || (*fixed && k.eq_ignore_ascii_case("BPM"));
                         if !ours && !have.contains(&(k.to_uppercase(), v.to_string())) {
                             bail!("a tag entry ({k}) wouldn't survive");
                         }
@@ -362,7 +485,7 @@ impl Edit {
                     bail!("pictures would change ({pics_before} -> {pics_after})");
                 }
                 if flac_audio(&ov.original()?)? != flac_audio(&ov.contents()?)? {
-                    bail!("the audio would change");
+                    bail!(UnsafeEdit("the audio would change"));
                 }
             }
         }
@@ -371,13 +494,16 @@ impl Edit {
 }
 
 fn has_bpm_id3(tag: &Id3v2Tag) -> bool {
-    tag.get_text(&FrameId::Valid("TBPM".into())).is_some_and(|s| !s.trim().is_empty())
+    tag.get_text(&FrameId::Valid("TBPM".into()))
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 /// An MP3's bytes after its ID3v2 tag (the audio, and any ID3v1/APE at the end).
 fn mp3_audio(b: &[u8]) -> Result<&[u8]> {
     if b.len() >= 10 && &b[..3] == b"ID3" {
-        let size = b[6..10].iter().fold(0usize, |n, &x| (n << 7) | (x & 0x7f) as usize);
+        let size = b[6..10]
+            .iter()
+            .fold(0usize, |n, &x| (n << 7) | (x & 0x7f) as usize);
         let footer = if b[5] & 0x10 != 0 { 10 } else { 0 };
         let end = 10 + size + footer;
         // Some writers pad past the tag with zeros: skip them too.
@@ -427,7 +553,14 @@ struct Overlay {
 impl Overlay {
     fn new(mut f: File) -> Result<Self> {
         let orig_len = f.seek(SeekFrom::End(0))?;
-        Ok(Overlay { f, orig_len, len: orig_len, pos: 0, pages: HashMap::new(), dirty: HashSet::new() })
+        Ok(Overlay {
+            f,
+            orig_len,
+            len: orig_len,
+            pos: 0,
+            pages: HashMap::new(),
+            dirty: HashSet::new(),
+        })
     }
 
     /// The original bytes of a page (zeros past the end of the file).
@@ -506,14 +639,23 @@ impl Overlay {
     /// Returns the file's new modified time (seconds, set here rather than
     /// read back: Windows caches a network file's details for a few
     /// seconds) and its size.
-    fn commit(mut self, path: &Path) -> Result<(i64, i64)> {
+    fn commit(
+        mut self,
+        path: &Path,
+        expected: (i64, i64),
+        modified: std::time::SystemTime,
+    ) -> Result<(i64, i64)> {
         let now = std::time::SystemTime::now();
-        let secs = now.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let secs = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         let len = self.len as i64;
         if self.in_place() {
             // Same length: write only the byte ranges that changed.
             let mut dirty: Vec<u64> = self.dirty.iter().copied().collect();
             dirty.sort_unstable();
+            verify_source(path, expected, modified)?;
             for i in dirty {
                 let orig = self.read_original(i)?;
                 let new = self.pages[&i].clone();
@@ -530,26 +672,25 @@ impl Overlay {
             return Ok((secs, len));
         }
         // A different length: a new file beside the old one, then renamed over it.
-        let name = path.file_name().ok_or_else(|| anyhow!("no file name"))?.to_string_lossy();
-        let tmp = path.with_file_name(format!("{name}.jukebox-tmp"));
         let data = self.contents()?;
+        let permissions = self.f.metadata()?.permissions();
         drop(self);
-        let done = (|| -> Result<()> {
-            let mut t = File::create(&tmp)?;
-            t.write_all(&data)?;
-            t.set_modified(now)?;
-            t.sync_all()?;
-            drop(t);
-            if std::fs::metadata(&tmp)?.len() != data.len() as u64 {
-                bail!("the new file came out the wrong size");
-            }
-            std::fs::rename(&tmp, path)?;
-            Ok(())
-        })();
-        if done.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        done.map(|_| (secs, len))
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".jukebox-")
+            .tempfile_in(path.parent().context("missing parent")?)?;
+        tmp.write_all(&data)?;
+        tmp.as_file().set_permissions(permissions)?;
+        tmp.as_file().set_modified(now)?;
+        tmp.as_file().sync_all()?;
+        anyhow::ensure!(
+            tmp.as_file().metadata()?.len() == data.len() as u64,
+            "the new file came out the wrong size"
+        );
+        // Close before replacing on SMB. The guard only cleans up our own temp file.
+        let staged = tmp.into_temp_path();
+        verify_source(path, expected, modified)?;
+        staged.persist(path)?;
+        Ok((secs, len))
     }
 }
 
@@ -559,7 +700,10 @@ impl Read for Overlay {
             return Ok(0);
         }
         let (page, off) = (self.pos / PAGE, (self.pos % PAGE) as usize);
-        let n = out.len().min(PAGE as usize - off).min((self.len - self.pos) as usize);
+        let n = out
+            .len()
+            .min(PAGE as usize - off)
+            .min((self.len - self.pos) as usize);
         let p = self.page(page)?;
         out[..n].copy_from_slice(&p[off..off + n]);
         self.pos += n as u64;
@@ -594,7 +738,10 @@ impl Seek for Overlay {
             SeekFrom::Current(d) => self.pos as i64 + d,
         };
         if p < 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before start"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start",
+            ));
         }
         self.pos = p as u64;
         Ok(self.pos)
@@ -628,351 +775,9 @@ impl Length for Overlay {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// What saving a tempo would do to a sample of real files, without
-    /// writing anything (opened read-only): JB_DB=library.db JB_N=300.
-    #[test]
-    #[ignore]
-    fn trial_on_library_sample() {
-        let db = rusqlite::Connection::open(std::env::var("JB_DB").expect("JB_DB")).unwrap();
-        let n: usize = std::env::var("JB_N").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-        let paths: Vec<String> = db
-            .prepare(&format!("SELECT path FROM tracks WHERE path NOT LIKE 'plex%' AND path NOT LIKE '%#cue=%' AND (lower(path) LIKE '%.mp3' OR lower(path) LIKE '%.flac') ORDER BY RANDOM() LIMIT {n}"))
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .filter_map(|x| x.ok())
-            .collect();
-        let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
-        let t = std::time::Instant::now();
-        for p in &paths {
-            let k = match trial(Path::new(p), 126.8234, 5.25, 3, Some(126.8234)) {
-                Ok(o) => format!("{o:?}"),
-                Err(e) => {
-                    let m = format!("{e:#}");
-                    format!("skipped: {}", m.split(": ").take(2).collect::<Vec<_>>().join(": ").chars().take(70).collect::<String>())
-                }
-            };
-            *tally.entry(k).or_default() += 1;
-        }
-        println!("{} files in {} s", paths.len(), t.elapsed().as_secs());
-        for (k, v) in tally {
-            println!("{v:5}  {k}");
-        }
-    }
-
-    #[test]
-    fn entry_round_trips() {
-        let s = format(126.8234, 5.2476, 3);
-        assert_eq!(s, "126.82 c5.25 v3");
-        assert_eq!(parse(&s), Some((126.82, 5.25, 3)));
-        assert_eq!(parse("128"), None);
-    }
-
-    #[test]
-    fn only_mp3_and_flac_files_are_written() {
-        assert!(writable(r"\\nas\music\a.MP3"));
-        assert!(writable("C:/m/b.flac"));
-        assert!(!writable("C:/m/c.m4a"));
-        assert!(!writable("C:/m/set.flac#cue=1-0-1000"));
-        assert!(!writable("plex://abc/library/parts/1/file.mp3"));
-    }
-
-    /// Run on copies of real files: JB_FILE="a.mp3|b.flac" (they're copied to
-    /// a scratch folder first; the originals are never touched).
-    #[test]
-    #[ignore]
-    fn real_files_keep_their_audio_and_tags() {
-        let dir = std::env::temp_dir().join("jukebox-tempo-tag-test");
-        let _ = std::fs::create_dir_all(&dir);
-        for src in std::env::var("JB_FILE").expect("JB_FILE").split('|') {
-            let src = Path::new(src);
-            let copy = dir.join(src.file_name().unwrap());
-            std::fs::copy(src, &copy).unwrap();
-            let before = std::fs::read(&copy).unwrap();
-            let t = std::time::Instant::now();
-            let wrote = write(&copy, 126.8234, 5.25, 3, Some(126.8234));
-            let after = std::fs::read(&copy).unwrap();
-            println!(
-                "{}: {:?} in {} ms, {} -> {} bytes, {} bytes differ{}",
-                src.display(),
-                wrote.as_ref().map_err(|e| format!("{e:#}")),
-                t.elapsed().as_millis(),
-                before.len(),
-                after.len(),
-                before.iter().zip(&after).filter(|(a, b)| a != b).count(),
-                if std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".jukebox-tmp")) { " (temp file left!)" } else { "" }
-            );
-            if wrote.is_ok() {
-                // Written again: nothing to do.
-                assert_eq!(write(&copy, 126.8234, 5.25, 3, Some(126.8234)).unwrap(), None);
-                let tagged = lofty::read_from_path(&copy).unwrap();
-                let tag = lofty::file::TaggedFileExt::primary_tag(&tagged).unwrap();
-                println!("  reads back: {:?} = {:?}", KEY, tag.get_string(&lofty::tag::ItemKey::Unknown(KEY.into())));
-            }
-        }
-    }
-}
+mod tests;
 
 /// Editing an ID3v2 tag's bytes directly: our frames go into the tag's padding
 /// and every other frame is copied byte for byte (lofty re-encodes them all
 /// when it writes, and drops ID3v2.4 frames from an ID3v2.3 tag).
-mod raw {
-    use super::{Overlay, KEY};
-    use anyhow::{bail, Result};
-    use std::io::{Read, Seek, SeekFrom, Write};
-
-    pub enum Outcome {
-        /// The tag already holds exactly this.
-        Same,
-        /// The new tag is written into the overlay, the same size as before.
-        Staged,
-        /// No tag, one this can't edit safely, or too little spare space.
-        NoRoom,
-    }
-
-    struct Frame {
-        id: [u8; 4],
-        start: usize,
-        end: usize,
-    }
-
-    fn size(b: &[u8], syncsafe: bool) -> usize {
-        if syncsafe {
-            b.iter().fold(0, |a, &x| (a << 7) | (x & 0x7f) as usize)
-        } else {
-            b.iter().fold(0, |a, &x| (a << 8) | x as usize)
-        }
-    }
-
-    fn put_size(n: usize, syncsafe: bool) -> [u8; 4] {
-        if syncsafe {
-            [(n >> 21) as u8 & 0x7f, (n >> 14) as u8 & 0x7f, (n >> 7) as u8 & 0x7f, n as u8 & 0x7f]
-        } else {
-            (n as u32).to_be_bytes()
-        }
-    }
-
-    /// The frames of a whole tag (header included), and where the padding
-    /// starts; None if the frames don't walk cleanly to padding or the end.
-    fn frames(tag: &[u8], v4: bool) -> Option<(Vec<Frame>, usize)> {
-        let mut out = Vec::new();
-        let mut at = 10;
-        while at + 10 <= tag.len() && tag[at] != 0 {
-            let id: [u8; 4] = tag[at..at + 4].try_into().ok()?;
-            if !id.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
-                return None;
-            }
-            let n = size(&tag[at + 4..at + 8], v4);
-            let end = at + 10 + n;
-            if end > tag.len() {
-                return None;
-            }
-            out.push(Frame { id, start: at, end });
-            at = end;
-        }
-        // The rest must be padding.
-        tag[at..].iter().all(|&b| b == 0).then_some((out, at))
-    }
-
-    /// A Latin-1 frame's text: TXXX's (description, value), or a text frame's value.
-    fn txxx(body: &[u8]) -> Option<(&[u8], &[u8])> {
-        if body.first() != Some(&0) {
-            return None;
-        }
-        let rest = &body[1..];
-        let nul = rest.iter().position(|&b| b == 0)?;
-        let val = &rest[nul + 1..];
-        let val = &val[..val.iter().position(|&b| b == 0).unwrap_or(val.len())];
-        Some((&rest[..nul], val))
-    }
-
-    fn frame(id: &[u8; 4], body: &[u8], v4: bool) -> Vec<u8> {
-        let mut f = Vec::with_capacity(10 + body.len());
-        f.extend_from_slice(id);
-        f.extend_from_slice(&put_size(body.len(), v4));
-        f.extend_from_slice(&[0, 0]);
-        f.extend_from_slice(body);
-        f
-    }
-
-    pub fn edit(ov: &mut Overlay, ours: &str, bpm: f32, standard: bool) -> Result<Outcome> {
-        let mut head = [0u8; 10];
-        ov.seek(SeekFrom::Start(0))?;
-        if ov.read_exact(&mut head).is_err() || &head[..3] != b"ID3" {
-            return Ok(Outcome::NoRoom);
-        }
-        let (ver, flags) = (head[3], head[5]);
-        // v2.3/v2.4 only; no whole-tag unsynchronisation, extended header or footer.
-        if !(ver == 3 || ver == 4) || flags & 0xd0 != 0 || flags & 0x0f != 0 {
-            return Ok(Outcome::NoRoom);
-        }
-        let v4 = ver == 4;
-        let total = 10 + size(&head[6..10], true);
-        let mut tag = vec![0u8; total];
-        ov.seek(SeekFrom::Start(0))?;
-        ov.read_exact(&mut tag)?;
-        let Some((old, pad_at)) = frames(&tag, v4) else { return Ok(Outcome::NoRoom) };
-
-        let is_ours = |f: &Frame| &f.id == b"TXXX" && txxx(&tag[f.start + 10..f.end]).is_some_and(|(d, _)| d == KEY.as_bytes());
-        let mine: Vec<&Frame> = old.iter().filter(|f| is_ours(f)).collect();
-        // A BPM frame JukeBox wrote with an earlier entry, now to be corrected.
-        let old_std: Vec<String> = mine
-            .first()
-            .and_then(|f| txxx(&tag[f.start + 10..f.end]))
-            .map_or(Vec::new(), |(_, v)| super::ours_std(&String::from_utf8_lossy(v), false));
-        let new_std = super::std_text(bpm, false);
-        let stale = |f: &Frame| {
-            standard
-                && &f.id == b"TBPM"
-                && txxx_text(&tag[f.start + 10..f.end]).is_some_and(|t| t != new_std.as_bytes() && old_std.iter().any(|o| o.as_bytes() == t))
-        };
-        let is_ours = |f: &Frame| is_ours(f) || stale(f);
-        let has_bpm = old.iter().any(|f| !stale(f) && &f.id == b"TBPM" && tag[f.start + 10..f.end].iter().skip(1).any(|&b| b != 0));
-        let want_bpm = standard && !has_bpm;
-        if mine.len() == 1 && txxx(&tag[mine[0].start + 10..mine[0].end]).is_some_and(|(_, v)| v == ours.as_bytes()) && !want_bpm {
-            return Ok(Outcome::Same);
-        }
-        // Everything but our old entry, verbatim, then our frames, then padding.
-        let mut body: Vec<u8> = Vec::with_capacity(total);
-        for f in old.iter().filter(|f| !is_ours(f)) {
-            body.extend_from_slice(&tag[f.start..f.end]);
-        }
-        let mut t = vec![0u8];
-        t.extend_from_slice(KEY.as_bytes());
-        t.push(0);
-        t.extend_from_slice(ours.as_bytes());
-        body.extend(frame(b"TXXX", &t, v4));
-        if want_bpm {
-            let mut b = vec![0u8];
-            b.extend_from_slice(new_std.as_bytes());
-            body.extend(frame(b"TBPM", &b, v4));
-        }
-        if 10 + body.len() > total {
-            return Ok(Outcome::NoRoom);
-        }
-        let mut new = tag[..10].to_vec();
-        new.extend_from_slice(&body);
-        new.resize(total, 0);
-
-        // Check: the same frames in the same order, plus ours; nothing after the tag touched.
-        let Some((after, _)) = frames(&new, v4) else { bail!("the new tag doesn't read back") };
-        let kept: Vec<&[u8]> = after.iter().filter(|f| !is_ours_in(&new, f)).map(|f| &new[f.start..f.end]).collect();
-        let want: Vec<&[u8]> = old.iter().filter(|f| !is_ours(f)).map(|f| &tag[f.start..f.end]).collect();
-        let kept_n = if want_bpm { kept.len() - 1 } else { kept.len() };
-        if kept[..kept_n] != want[..] {
-            bail!("a tag entry wouldn't survive");
-        }
-        let read: Vec<&[u8]> = after.iter().filter(|f| is_ours_in(&new, f)).filter_map(|f| txxx(&new[f.start + 10..f.end]).map(|(_, v)| v)).collect();
-        if read != [ours.as_bytes()] {
-            bail!("our entry didn't read back");
-        }
-        let _ = pad_at;
-        ov.seek(SeekFrom::Start(0))?;
-        ov.write_all(&new)?;
-        Ok(Outcome::Staged)
-    }
-
-    /// A Latin-1 text frame's value.
-    fn txxx_text(body: &[u8]) -> Option<&[u8]> {
-        if body.first() != Some(&0) {
-            return None;
-        }
-        let v = &body[1..];
-        Some(&v[..v.iter().position(|&b| b == 0).unwrap_or(v.len())])
-    }
-
-    fn is_ours_in(tag: &[u8], f: &Frame) -> bool {
-        &f.id == b"TXXX" && txxx(&tag[f.start + 10..f.end]).is_some_and(|(d, _)| d == KEY.as_bytes())
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        fn tag(v: u8, frames: &[Vec<u8>], pad: usize) -> Vec<u8> {
-            let body: Vec<u8> = frames.concat();
-            let n = body.len() + pad;
-            let mut t = b"ID3".to_vec();
-            t.extend_from_slice(&[v, 0, 0]);
-            t.extend_from_slice(&put_size(n, true));
-            t.extend(body);
-            t.resize(10 + n, 0);
-            t.extend_from_slice(b"\xff\xfbAUDIO");
-            t
-        }
-
-        fn run(file: &[u8], standard: bool) -> (Option<Vec<u8>>, &'static str) {
-            let dir = std::env::temp_dir().join(format!("jb-raw-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let p = dir.join(format!("{}.mp3", file.len() * 7 + standard as usize));
-            std::fs::write(&p, file).unwrap();
-            let mut ov = Overlay::new(std::fs::File::open(&p).unwrap()).unwrap();
-            let r = match edit(&mut ov, "128.00 c4.00 v3", 128.0, standard).unwrap() {
-                Outcome::Same => (None, "same"),
-                Outcome::NoRoom => (None, "noroom"),
-                Outcome::Staged => (Some(ov.contents().unwrap()), "staged"),
-            };
-            let _ = std::fs::remove_file(&p);
-            r
-        }
-
-        #[test]
-        fn frames_are_kept_verbatim_and_ours_goes_in_the_padding() {
-            for v in [3u8, 4] {
-                // A v2.4-only frame in a v2.3 tag, and a UTF-16 frame: copied as they are.
-                let tsop = frame(b"TSOP", b"\x01\xff\xfeA\x00", v == 4);
-                let geob = frame(b"GEOB", b"\x00application/octet-stream\x00\x00Serato\x00\x01\x02", v == 4);
-                let file = tag(v, &[tsop.clone(), geob.clone()], 200);
-                let (new, how) = run(&file, true);
-                assert_eq!(how, "staged");
-                let new = new.unwrap();
-                assert_eq!(new.len(), file.len());
-                assert!(new.ends_with(b"\xff\xfbAUDIO"));
-                assert_eq!(&new[10..10 + tsop.len()], &tsop[..]);
-                assert_eq!(&new[10 + tsop.len()..10 + tsop.len() + geob.len()], &geob[..]);
-                let (fs, _) = frames(&new[..new.len() - 7], v == 4).unwrap();
-                assert_eq!(fs.iter().map(|f| f.id).collect::<Vec<_>>(), vec![*b"TSOP", *b"GEOB", *b"TXXX", *b"TBPM"]);
-                // Saving again changes nothing.
-                assert_eq!(run(&new, true).1, "same");
-            }
-        }
-
-        #[test]
-        fn a_half_time_bpm_jukebox_wrote_is_corrected_but_not_someone_elses() {
-            let ours = frame(b"TXXX", b"\x00JUKEBOX_BPM\x0064.00 c4.00 v3", false);
-            let edit_with = |tbpm: &[u8]| {
-                let file = tag(3, &[ours.clone(), frame(b"TBPM", tbpm, false)], 100);
-                let dir = std::env::temp_dir().join(format!("jb-raw2-{}", std::process::id()));
-                std::fs::create_dir_all(&dir).unwrap();
-                let p = dir.join(format!("{}.mp3", tbpm.len()));
-                std::fs::write(&p, &file).unwrap();
-                let mut ov = Overlay::new(std::fs::File::open(&p).unwrap()).unwrap();
-                let r = edit(&mut ov, "64.00 c4.00 v3", super::super::dj_bpm(64.0), true).unwrap();
-                let out = matches!(r, Outcome::Staged).then(|| ov.contents().unwrap());
-                let _ = std::fs::remove_file(&p);
-                out
-            };
-            let fixed = edit_with(b"\x0064").expect("our 64 is corrected");
-            let (fs, _) = frames(&fixed[..fixed.len() - 7], false).unwrap();
-            let bpms: Vec<&[u8]> = fs.iter().filter(|f| &f.id == b"TBPM").map(|f| &fixed[f.start + 11..f.end]).collect();
-            assert_eq!(bpms, vec![&b"128"[..]]);
-            assert!(edit_with(b"\x00125").is_none(), "a BPM someone else wrote stays");
-        }
-
-        #[test]
-        fn an_existing_bpm_is_left_and_a_full_tag_falls_back() {
-            let bpm = frame(b"TBPM", b"\x00125", false);
-            let file = tag(3, &[bpm.clone()], 60);
-            let (new, _) = run(&file, true);
-            let new = new.unwrap();
-            let (fs, _) = frames(&new[..new.len() - 7], false).unwrap();
-            assert_eq!(fs.iter().map(|f| f.id).collect::<Vec<_>>(), vec![*b"TBPM", *b"TXXX"]);
-            assert_eq!(&new[10..10 + bpm.len()], &bpm[..]);
-            assert_eq!(run(&tag(3, &[bpm], 5), true).1, "noroom");
-            assert_eq!(run(b"\xff\xfbAUDIO only", true).1, "noroom");
-        }
-    }
-}
+mod raw;

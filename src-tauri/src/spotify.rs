@@ -26,6 +26,7 @@ const SCOPES: &str = "streaming user-read-email user-read-private \
 const API: &str = "https://api.spotify.com/v1";
 const KEYRING_SERVICE: &str = "com.jukebox.app.spotify";
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotifyStatus {
@@ -38,6 +39,7 @@ pub struct SpotifyStatus {
     pub needs_reconnect: bool,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SpTrack {
@@ -52,6 +54,7 @@ pub struct SpTrack {
     pub explicit: bool,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SpPlaylist {
@@ -64,6 +67,7 @@ pub struct SpPlaylist {
     pub url: Option<String>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SpDevice {
@@ -73,6 +77,7 @@ pub struct SpDevice {
     pub active: bool,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SpPlayback {
@@ -82,6 +87,7 @@ pub struct SpPlayback {
     pub position: f64,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page<T> {
@@ -134,12 +140,13 @@ fn query_param(q: &str, key: &str) -> Option<String> {
             let b = v.as_bytes();
             let mut i = 0;
             while i < b.len() {
-                if b[i] == b'%' && i + 2 < b.len() {
-                    if let Ok(x) = u8::from_str_radix(&v[i + 1..i + 3], 16) {
-                        out.push(x);
-                        i += 3;
-                        continue;
-                    }
+                if b[i] == b'%'
+                    && i + 2 < b.len()
+                    && let Ok(x) = u8::from_str_radix(&v[i + 1..i + 3], 16)
+                {
+                    out.push(x);
+                    i += 3;
+                    continue;
                 }
                 out.push(if b[i] == b'+' { b' ' } else { b[i] });
                 i += 1;
@@ -398,12 +405,11 @@ impl Spotify {
     }
 
     fn access(&self, force_refresh: bool) -> Result<String> {
-        if !force_refresh {
-            if let Some(t) = &*self.token.lock().unwrap() {
-                if Instant::now() < t.expires {
-                    return Ok(t.access.clone());
-                }
-            }
+        if !force_refresh
+            && let Some(t) = &*self.token.lock().unwrap()
+            && Instant::now() < t.expires
+        {
+            return Ok(t.access.clone());
         }
         let client_id = self.client_id().context("Spotify isn't connected.")?;
         let refresh = keyring()?

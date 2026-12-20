@@ -1,17 +1,21 @@
-//! SQLite library store. One connection behind a mutex: writes are batched in
-//! transactions by the scanner, reads are small and fast.
+//! SQLite library store. Batch writes and long snapshot reads use separate WAL connections.
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub struct Db {
     conn: Mutex<Connection>,
+    reader: Option<Mutex<Connection>>,
+    reconcile: Mutex<()>,
+    copies: Mutex<Arc<HashMap<i64, i64>>>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "Playlist"))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistDto {
@@ -24,6 +28,8 @@ pub struct PlaylistDto {
     pub missing: usize,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "Source"))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceDto {
@@ -35,6 +41,8 @@ pub struct SourceDto {
 }
 
 /// One subfolder in a folder listing.
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "Folder"))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderDto {
@@ -47,6 +55,7 @@ pub struct FolderDto {
 }
 
 /// What one folder holds: its subfolders, its own songs, and every song below it.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderListing {
@@ -55,6 +64,8 @@ pub struct FolderListing {
     pub all_ids: Vec<i64>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "Album"))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumDto {
@@ -69,6 +80,8 @@ pub struct AlbumDto {
     pub track_count: i64,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "Track"))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackDto {
@@ -99,6 +112,9 @@ pub struct TrackInfo {
     pub duration: f64,
 }
 
+// Shared by phone search, suggestions, and both Auto-DJ modes.
+const PLAYABLE: &str =
+    "t.is_video=0 AND t.dup_of IS NULL AND t.source_id IN (SELECT id FROM sources WHERE offline=0)";
 const INFO_SELECT: &str = "SELECT t.id, t.title, t.artist, a.title, a.art, t.duration_ms
     FROM tracks t JOIN albums a ON a.id = t.album_id";
 
@@ -143,7 +159,11 @@ fn avoid_clause(avoid: &[i64]) -> String {
     if avoid.is_empty() {
         return String::new();
     }
-    let ids = avoid.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let ids = avoid
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         "AND id NOT IN ({ids}) AND lower(title) || char(31) || lower(artist) NOT IN
            (SELECT lower(title) || char(31) || lower(artist) FROM tracks WHERE id IN ({ids}))"
@@ -159,7 +179,11 @@ fn copy_rank(path: &str, size: i64, id: i64) -> (u8, u8, std::cmp::Reverse<i64>,
     } else {
         0
     };
-    let lossless = if path.to_lowercase().ends_with(".flac") { 0 } else { 1 };
+    let lossless = if path.to_lowercase().ends_with(".flac") {
+        0
+    } else {
+        1
+    };
     (place, lossless, std::cmp::Reverse(size), id)
 }
 
@@ -176,138 +200,46 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-const SCHEMA: &str = r#"
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-CREATE TABLE IF NOT EXISTS sources(
-  id INTEGER PRIMARY KEY,
-  path TEXT UNIQUE NOT NULL,
-  added_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS albums(
-  id INTEGER PRIMARY KEY,
-  key TEXT UNIQUE NOT NULL,
-  title TEXT NOT NULL,
-  artist TEXT NOT NULL,
-  year INTEGER,
-  genre TEXT,
-  art TEXT,
-  color_a TEXT,
-  color_b TEXT,
-  added_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tracks(
-  id INTEGER PRIMARY KEY,
-  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-  path TEXT UNIQUE NOT NULL,
-  mtime INTEGER NOT NULL,
-  size INTEGER NOT NULL,
-  title TEXT NOT NULL,
-  artist TEXT NOT NULL,
-  album_id INTEGER NOT NULL REFERENCES albums(id),
-  track_no INTEGER,
-  disc_no INTEGER,
-  year INTEGER,
-  genre TEXT NOT NULL,
-  duration_ms INTEGER NOT NULL,
-  has_lyrics INTEGER NOT NULL DEFAULT 0,
-  is_video INTEGER NOT NULL DEFAULT 0,
-  play_count INTEGER NOT NULL DEFAULT 0,
-  last_played INTEGER,
-  added_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS tracks_album ON tracks(album_id);
-CREATE INDEX IF NOT EXISTS tracks_genre ON tracks(genre);
-CREATE INDEX IF NOT EXISTS tracks_source ON tracks(source_id);
-CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- MusicBrainz look-ups already made (hits and misses), so re-runs are cheap.
-CREATE TABLE IF NOT EXISTS mb_artist(
-  name TEXT PRIMARY KEY,
-  mbid TEXT,
-  genre TEXT,
-  checked_at INTEGER NOT NULL
-);
--- Beat grid and sections per track (analysis.rs), redone if the file's length changes.
-CREATE TABLE IF NOT EXISTS analysis(
-  track_id INTEGER PRIMARY KEY,
-  version INTEGER NOT NULL,
-  duration_ms INTEGER NOT NULL,
-  json TEXT NOT NULL
-);
--- Playlists hold file paths, not track ids: a song keeps its place through a
--- rescan, or while its NAS is offline (it's hidden until it comes back).
-CREATE TABLE IF NOT EXISTS playlists(
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS playlist_items(
-  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-  pos INTEGER NOT NULL,
-  path TEXT NOT NULL,
-  PRIMARY KEY(playlist_id, pos)
-);
-CREATE TABLE IF NOT EXISTS mb_album(
-  album_id INTEGER PRIMARY KEY,
-  mbid TEXT,
-  found_art INTEGER NOT NULL DEFAULT 0,
-  checked_at INTEGER NOT NULL
-);
-"#;
+#[derive(Debug, PartialEq)]
+pub struct TrackFile {
+    pub id: i64,
+    pub path: String,
+    pub mtime: i64,
+    pub size: i64,
+}
+
+impl TrackFile {
+    fn row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            path: r.get(1)?,
+            mtime: r.get(2)?,
+            size: r.get(3)?,
+        })
+    }
+}
+
+mod analysis_cache;
+mod migrations;
+mod playlists;
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        conn.execute_batch(SCHEMA)?;
-        let has_server_path: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'server_path'")?
-            .exists([])?;
-        let has_loudness: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'loudness'")?
-            .exists([])?;
-        let has_offline: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('sources') WHERE name = 'offline'")?
-            .exists([])?;
-        if !has_offline {
-            // offline: the folder or server couldn't be reached at the last look.
-            conn.execute_batch("ALTER TABLE sources ADD COLUMN offline INTEGER NOT NULL DEFAULT 0;")?;
-        }
-        let has_dup_of: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'dup_of'")?
-            .exists([])?;
-        if !has_dup_of {
-            // dup_of: the copy of this song that's listed instead (see mark_duplicates).
-            conn.execute_batch("ALTER TABLE tracks ADD COLUMN dup_of INTEGER;")?;
-        }
-        let has_tempo_tag: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'tempo_tag'")?
-            .exists([])?;
-        if !has_tempo_tag {
-            // tempo_tag: as read from the file; tempo_saved: the analysis
-            // version saved to (or found in) the file, negative if it can't be.
-            conn.execute_batch(
-                "ALTER TABLE tracks ADD COLUMN tempo_tag TEXT;
-                 ALTER TABLE tracks ADD COLUMN tempo_saved INTEGER;",
-            )?;
-        }
-        if !has_loudness {
-            // Measured as songs come up to play (loudness.rs).
-            conn.execute_batch(
-                "ALTER TABLE tracks ADD COLUMN loudness REAL;
-                 ALTER TABLE tracks ADD COLUMN peak REAL;",
-            )?;
-        }
-        if !has_server_path {
-            // Plex songs' folders on the server; the next Plex scan re-reads
-            // every song once to fill them in.
-            conn.execute_batch(
-                "ALTER TABLE tracks ADD COLUMN server_path TEXT;
-                 UPDATE tracks SET mtime = -1 WHERE path LIKE 'plex://%';",
-            )?;
-        }
+        let mut conn = Connection::open(path)?;
+        migrations::migrate(&mut conn)?;
+        let reader = if path == Path::new(":memory:") {
+            None
+        } else {
+            Some(Mutex::new(Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?))
+        };
         let db = Self {
             conn: Mutex::new(conn),
+            reader,
+            reconcile: Mutex::default(),
+            copies: Mutex::default(),
         };
         db.mark_duplicates()?;
         Ok(db)
@@ -319,39 +251,84 @@ impl Db {
     /// FLAC; then the bigger file. Copies more than 2 s apart in length are
     /// different edits, and both stay. Returns how many are hidden.
     pub fn mark_duplicates(&self) -> Result<usize> {
-        let mut c = self.c();
-        let rows: Vec<(i64, i64, String, String, i64, String, i64, Option<i64>, bool)> = {
+        // Serialize reconciliation passes while keeping SQLite available
+        // to the player and scanner during the CPU-intensive grouping.
+        let _guard = self.reconcile.lock().unwrap_or_else(|e| e.into_inner());
+        struct CopyRow {
+            id: i64,
+            album: i64,
+            title: String,
+            artist: String,
+            ms: i64,
+            path: String,
+            size: i64,
+            listed: Option<i64>,
+            offline: bool,
+        }
+        let rows: Vec<CopyRow> = {
+            let c = self.reader();
             let mut st = c.prepare(
                 "SELECT t.id, t.album_id, t.title, t.artist, t.duration_ms, t.path, t.size, t.dup_of, s.offline
                  FROM tracks t JOIN sources s ON s.id = t.source_id WHERE t.is_video = 0",
             )?;
             let rows = st.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+                Ok(CopyRow {
+                    id: r.get(0)?,
+                    album: r.get(1)?,
+                    title: r.get(2)?,
+                    artist: r.get(3)?,
+                    ms: r.get(4)?,
+                    path: r.get(5)?,
+                    size: r.get(6)?,
+                    listed: r.get(7)?,
+                    offline: r.get(8)?,
+                })
             })?;
             rows.collect::<Result<_, _>>()?
         };
-        let fold = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let fold = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        };
         let mut groups: HashMap<(i64, String, String), Vec<usize>> = HashMap::new();
         for (i, r) in rows.iter().enumerate() {
-            groups.entry((r.1, fold(&r.2), fold(&r.3))).or_default().push(i);
+            groups
+                .entry((r.album, fold(&r.title), fold(&r.artist)))
+                .or_default()
+                .push(i);
         }
-        let mut want: HashMap<i64, Option<i64>> = rows.iter().map(|r| (r.0, None)).collect();
+        let mut want: HashMap<i64, Option<i64>> = rows.iter().map(|r| (r.id, None)).collect();
         for mut g in groups.into_values().filter(|g| g.len() > 1) {
             // A copy that can't be reached right now (NAS off) comes last.
-            g.sort_by_key(|&i| (rows[i].8, copy_rank(&rows[i].5, rows[i].6, rows[i].0)));
+            g.sort_by_key(|&i| {
+                (
+                    rows[i].offline,
+                    copy_rank(&rows[i].path, rows[i].size, rows[i].id),
+                )
+            });
             let mut kept: Vec<usize> = Vec::new();
             for i in g {
-                match kept.iter().find(|&&k| (rows[k].4 - rows[i].4).abs() <= 2000) {
+                match kept
+                    .iter()
+                    .find(|&&k| (rows[k].ms - rows[i].ms).abs() <= 2000)
+                {
                     Some(&k) => {
-                        want.insert(rows[i].0, Some(rows[k].0));
+                        want.insert(rows[i].id, Some(rows[k].id));
                     }
                     None => kept.push(i),
                 }
             }
         }
         let hidden = want.values().filter(|v| v.is_some()).count();
-        let changed: Vec<(i64, Option<i64>)> = rows.iter().filter(|r| want[&r.0] != r.7).map(|r| (r.0, want[&r.0])).collect();
+        let changed: Vec<(i64, Option<i64>)> = rows
+            .iter()
+            .filter(|r| want[&r.id] != r.listed)
+            .map(|r| (r.id, want[&r.id]))
+            .collect();
         if !changed.is_empty() {
+            let mut c = self.c();
             let tx = c.transaction()?;
             {
                 let mut st = tx.prepare("UPDATE tracks SET dup_of = ?2 WHERE id = ?1")?;
@@ -360,13 +337,29 @@ impl Db {
                 }
             }
             tx.commit()?;
-            log::info!("duplicates: {hidden} copies hidden ({} changed)", changed.len());
+            log::info!(
+                "duplicates: {hidden} copies hidden ({} changed)",
+                changed.len()
+            );
         }
+        let aliases = want
+            .into_iter()
+            .filter_map(|(id, to)| to.map(|copy| (id, copy)))
+            .collect();
+        *self.copies.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(aliases);
         Ok(hidden)
     }
 
     fn c(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reader(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.reader
+            .as_ref()
+            .unwrap_or(&self.conn)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     // ---------- sources ----------
@@ -378,7 +371,10 @@ impl Db {
             params![id, offline],
         )?;
         if n > 0 {
-            log::info!("source {id} is {}", if offline { "offline" } else { "back online" });
+            log::info!(
+                "source {id} is {}",
+                if offline { "offline" } else { "back online" }
+            );
         }
         Ok(n > 0)
     }
@@ -408,7 +404,11 @@ impl Db {
         if let Some((source, rel)) = dir.split_once("::") {
             return self.browse_server_folder(source, rel);
         }
-        let sep = if dir.contains('\\') || !dir.contains('/') { '\\' } else { '/' };
+        let sep = if dir.contains('\\') || !dir.contains('/') {
+            '\\'
+        } else {
+            '/'
+        };
         let prefix = format!("{}{}", dir.trim_end_matches(['\\', '/']), sep);
         let upper = format!("{}{}", &prefix[..prefix.len() - 1], (sep as u8 + 1) as char);
         let c = self.c();
@@ -417,11 +417,18 @@ impl Db {
              FROM tracks WHERE path >= ?1 AND path < ?2",
         )?;
         let mut rows: Vec<(i64, String, i64, i64)> = st
-            .query_map(params![prefix, upper], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .query_map(params![prefix, upper], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<Result<_, _>>()?;
         // File order; tracks cut from one file (cue sheets) by their numbers.
         let file = |p: &str| p.split("#cue=").next().unwrap_or(p).to_lowercase();
-        rows.sort_by(|a, b| file(&a.1).cmp(&file(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+        rows.sort_by(|a, b| {
+            file(&a.1)
+                .cmp(&file(&b.1))
+                .then(a.2.cmp(&b.2))
+                .then(a.3.cmp(&b.3))
+        });
         let mut folders: Vec<FolderDto> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut track_ids = Vec::new();
@@ -448,7 +455,11 @@ impl Db {
             }
         }
         folders.sort_by_key(|f| f.name.to_lowercase());
-        Ok(FolderListing { folders, track_ids, all_ids })
+        Ok(FolderListing {
+            folders,
+            track_ids,
+            all_ids,
+        })
     }
 
     /// One level of a Plex library's folders, from where its files are on
@@ -462,18 +473,41 @@ impl Db {
              WHERE s.path = ?1 AND t.server_path IS NOT NULL",
         )?;
         let mut rows: Vec<(i64, String, i64, i64)> = st
-            .query_map([source], |r| Ok((r.get(0)?, r.get::<_, String>(1)?.replace('\\', "/"), r.get(2)?, r.get(3)?)))?
+            .query_map([source], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, String>(1)?.replace('\\', "/"),
+                    r.get(2)?,
+                    r.get(3)?,
+                ))
+            })?
             .collect::<Result<_, _>>()?;
         // The folder every file shares.
         let mut common: &str = rows.first().map(|r| r.1.as_str()).unwrap_or("");
         for r in &rows {
-            let n = common.char_indices().zip(r.1.chars()).take_while(|((_, a), b)| a == b).count();
-            common = &common[..common.char_indices().nth(n).map_or(common.len(), |(i, _)| i)];
+            let n = common
+                .char_indices()
+                .zip(r.1.chars())
+                .take_while(|((_, a), b)| a == b)
+                .count();
+            common = &common[..common
+                .char_indices()
+                .nth(n)
+                .map_or(common.len(), |(i, _)| i)];
         }
         let base = common.rfind('/').map_or(0, |i| i + 1);
         let rel = rel.trim_matches('/');
-        let want = if rel.is_empty() { String::new() } else { format!("{}/", rel.to_lowercase()) };
-        rows.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+        let want = if rel.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", rel.to_lowercase())
+        };
+        rows.sort_by(|a, b| {
+            a.1.to_lowercase()
+                .cmp(&b.1.to_lowercase())
+                .then(a.2.cmp(&b.2))
+                .then(a.3.cmp(&b.3))
+        });
         let mut folders: Vec<FolderDto> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         let (mut track_ids, mut all_ids) = (Vec::new(), Vec::new());
@@ -488,8 +522,17 @@ impl Db {
                 Some(i) => {
                     let name = &rest[..i];
                     let k = *index.entry(name.to_lowercase()).or_insert_with(|| {
-                        let sub = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
-                        folders.push(FolderDto { name: name.to_string(), path: format!("{source}::{sub}"), count: 0, sample_id: *id });
+                        let sub = if rel.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{rel}/{name}")
+                        };
+                        folders.push(FolderDto {
+                            name: name.to_string(),
+                            path: format!("{source}::{sub}"),
+                            count: 0,
+                            sample_id: *id,
+                        });
                         folders.len() - 1
                     });
                     folders[k].count += 1;
@@ -498,7 +541,11 @@ impl Db {
             }
         }
         folders.sort_by_key(|f| f.name.to_lowercase());
-        Ok(FolderListing { folders, track_ids, all_ids })
+        Ok(FolderListing {
+            folders,
+            track_ids,
+            all_ids,
+        })
     }
 
     /// A song's measured loudness (LUFS) and peak, if measured.
@@ -563,7 +610,12 @@ impl Db {
             tx.execute("DELETE FROM tracks WHERE id = ?1", [id])?;
         }
         let ts = now();
+        let mut invalidate = tx.prepare_cached(
+            "DELETE FROM analysis WHERE track_id = (SELECT id FROM tracks WHERE path=?1
+                AND (mtime<>?2 OR size<>?3 OR duration_ms<>?4))",
+        )?;
         for r in recs {
+            invalidate.execute(params![r.path, r.mtime, r.size, r.duration_ms])?;
             let key = format!(
                 "{}\u{1}{}",
                 r.album_artist.to_lowercase(),
@@ -613,6 +665,7 @@ impl Db {
                 ],
             )?;
         }
+        drop(invalidate);
         tx.commit()?;
         Ok(())
     }
@@ -628,8 +681,25 @@ impl Db {
 
     // ---------- reads ----------
 
+    pub fn snapshot(&self, after: Option<i64>) -> Result<(Vec<AlbumDto>, Vec<TrackDto>)> {
+        let mut c = self.reader();
+        let tx = c.transaction()?;
+        let tracks = Self::read_tracks(&tx, after.unwrap_or(0))?;
+        let albums = if after.is_some() && tracks.is_empty() {
+            Vec::new()
+        } else {
+            Self::read_albums(&tx, after)?
+        };
+        tx.commit()?;
+        Ok((albums, tracks))
+    }
+
+    #[cfg(test)]
     pub fn albums(&self) -> Result<Vec<AlbumDto>> {
-        let c = self.c();
+        Self::read_albums(&self.reader(), None)
+    }
+
+    fn read_albums(c: &Connection, after: Option<i64>) -> Result<Vec<AlbumDto>> {
         let mut st = c.prepare(
             "SELECT a.id, a.title, a.artist, a.year,
                (SELECT t.genre FROM tracks t WHERE t.album_id = a.id AND t.dup_of IS NULL
@@ -637,9 +707,10 @@ impl Db {
                a.art, a.color_a, a.color_b,
                (SELECT MIN(t.added_at) FROM tracks t WHERE t.album_id = a.id),
                (SELECT COUNT(*) FROM tracks t WHERE t.album_id = a.id AND t.dup_of IS NULL)
-             FROM albums a",
+             FROM albums a WHERE ?1 IS NULL OR a.id IN
+              (SELECT album_id FROM tracks WHERE id>?1 AND dup_of IS NULL)",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map([after], |r| {
             let ca: Option<String> = r.get(6)?;
             let cb: Option<String> = r.get(7)?;
             Ok(AlbumDto {
@@ -657,15 +728,19 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    #[cfg(test)]
     pub fn tracks(&self) -> Result<Vec<TrackDto>> {
-        let c = self.c();
+        Self::read_tracks(&self.reader(), 0)
+    }
+
+    fn read_tracks(c: &Connection, after: i64) -> Result<Vec<TrackDto>> {
         let mut st = c.prepare(
             "SELECT id, title, artist, album_id, genre, year, track_no, disc_no, duration_ms,
                     has_lyrics, is_video, play_count, added_at
-             FROM tracks WHERE dup_of IS NULL
+             FROM tracks WHERE dup_of IS NULL AND id>?1
              ORDER BY artist COLLATE NOCASE, album_id, disc_no, track_no, title",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map([after], |r| {
             Ok(TrackDto {
                 id: r.get(0)?,
                 title: r.get(1)?,
@@ -685,137 +760,26 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// (path, duration secs, genre) for playback.
-    /// Every analysed song's tempo for sorting (None: analysed, no clear beat).
-    pub fn analysed_bpms(&self) -> std::collections::HashMap<i64, Option<f64>> {
-        let c = self.c();
-        let Ok(mut st) = c.prepare("SELECT track_id, json FROM analysis WHERE version = ?1") else {
-            return Default::default();
-        };
-        let rows = st.query_map([crate::analysis::VERSION], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)));
-        let Ok(rows) = rows else { return Default::default() };
-        let mut out: std::collections::HashMap<i64, Option<f64>> = rows
-            .filter_map(|r| r.ok())
-            .filter_map(|(id, j)| {
-                let a: crate::analysis::Analysis = serde_json::from_str(&j).ok()?;
-                Some((id, crate::mix::sort_bpm(&a)))
-            })
-            .collect();
-        // Tempos saved in files by another JukeBox.
-        if let Ok(mut st) = c.prepare("SELECT id, tempo_tag FROM tracks WHERE tempo_tag IS NOT NULL") {
-            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
-                for (id, tag) in rows.filter_map(|r| r.ok()) {
-                    if let Some(t) = tag_tempo(&tag) {
-                        out.entry(id).or_insert_with(|| crate::mix::sort_bpm(&t));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// A song's tempo: from its analysis, else saved in its file.
-    pub fn tempo(&self, id: i64) -> Option<crate::mix::Tempo> {
-        use crate::mix::HasTempo;
-        if let Some(a) = self
-            .analysis(id, crate::analysis::VERSION)
-            .and_then(|j| serde_json::from_str::<crate::analysis::Analysis>(&j).ok())
-        {
-            return Some(a.tempo());
-        }
-        let tag: Option<String> = self
-            .c()
-            .query_row("SELECT tempo_tag FROM tracks WHERE id = ?1", [id], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
-            .flatten();
-        tag_tempo(&tag?)
-    }
-
-    /// Measured songs whose tempo isn't in their file yet: (id, path, tempo).
-    /// MP3 and FLAC files on disk or a share only; `skip` are busy for now.
-    pub fn tempos_to_save(&self, skip: &[i64], n: usize) -> Vec<(i64, String, crate::mix::Tempo)> {
-        use crate::mix::HasTempo;
-        let not_in = skip.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-        let c = self.c();
-        let q = format!(
-            "SELECT t.id, t.path, a.json FROM tracks t
-               JOIN analysis a ON a.track_id = t.id AND a.version = ?1 AND a.duration_ms = t.duration_ms
-             WHERE COALESCE(t.tempo_saved, 0) NOT IN (?1, -?1) AND t.is_video = 0
-               AND t.path NOT LIKE 'plex://%' AND t.path NOT LIKE '%#cue=%'
-               AND (lower(t.path) LIKE '%.mp3' OR lower(t.path) LIKE '%.flac')
-               AND t.id NOT IN ({not_in})
-             LIMIT {n}"
-        );
-        let Ok(mut st) = c.prepare(&q) else { return Vec::new() };
-        let rows = st.query_map([crate::analysis::VERSION], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-        });
-        let Ok(rows) = rows else { return Vec::new() };
-        rows.filter_map(|r| r.ok())
-            .filter_map(|(id, path, j)| {
-                let a: crate::analysis::Analysis = serde_json::from_str(&j).ok()?;
-                Some((id, path, a.tempo()))
-            })
-            .collect()
-    }
-
-    /// A tempo is now in the file; its new time and size keep the next scan
-    /// from treating it as changed.
-    pub fn saved_tempo(&self, id: i64, tag: &str, version: i64, mtime: i64, size: i64) {
-        let _ = self.c().execute(
-            "UPDATE tracks SET tempo_tag = ?2, tempo_saved = ?3,
-                    mtime = CASE WHEN ?4 > 0 THEN ?4 ELSE mtime END,
-                    size = CASE WHEN ?5 > 0 THEN ?5 ELSE size END
-             WHERE id = ?1",
-            params![id, tag, version, mtime, size],
-        );
-    }
-
-    /// The file can't take a tempo (a check failed): don't try again.
-    pub fn saved_tempo_failed(&self, id: i64, version: i64) {
-        let _ = self
-            .c()
-            .execute("UPDATE tracks SET tempo_saved = ?2 WHERE id = ?1", params![id, -version]);
-    }
-
-
-    /// Songs with no current beat analysis (videos left out), and how many
-    /// there are in all; `skip` are ones that failed this session.
-    pub fn unanalysed_tracks(&self, skip: &[i64], n: usize) -> (Vec<i64>, usize) {
-        let c = self.c();
-        let not_in = skip.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-        let filter = format!(
-            "FROM tracks t LEFT JOIN analysis a
-               ON a.track_id = t.id AND a.version = ?1 AND a.duration_ms = t.duration_ms
-             WHERE a.track_id IS NULL AND t.is_video = 0 AND t.dup_of IS NULL AND t.id NOT IN ({not_in})
-               AND COALESCE(t.tempo_tag, '') NOT LIKE '% v' || ?1"
-        );
-        let v = crate::analysis::VERSION;
-        let total = c
-            .query_row(&format!("SELECT COUNT(*) {filter}"), [v], |r| r.get::<_, i64>(0))
-            .unwrap_or(0) as usize;
-        let ids = c
-            .prepare(&format!("SELECT t.id {filter} ORDER BY t.id LIMIT {n}"))
-            .and_then(|mut st| Ok(st.query_map([v], |r| r.get::<_, i64>(0))?.filter_map(|x| x.ok()).collect()))
-            .unwrap_or_default();
-        (ids, total)
-    }
-
     pub fn track_is_video(&self, id: i64) -> bool {
         self.c()
-            .query_row("SELECT is_video FROM tracks WHERE id = ?1", [id], |r| r.get::<_, bool>(0))
+            .query_row("SELECT is_video FROM tracks WHERE id = ?1", [id], |r| {
+                r.get::<_, bool>(0)
+            })
             .unwrap_or(false)
     }
 
-    /// The listed copy of a song (itself unless it's a hidden duplicate).
+    // Use a single consistent mapping for every item of a queue snapshot.
+    pub fn copy_resolver(&self) -> impl Fn(i64) -> i64 + use<> {
+        let copies = self
+            .copies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        move |id| copies.get(&id).copied().unwrap_or(id)
+    }
+
     pub fn listed_copy(&self, id: i64) -> i64 {
-        self.c()
-            .query_row("SELECT dup_of FROM tracks WHERE id = ?1", [id], |r| r.get::<_, Option<i64>>(0))
-            .ok()
-            .flatten()
-            .unwrap_or(id)
+        self.copy_resolver()(id)
     }
 
     pub fn track_file(&self, id: i64) -> Result<Option<(String, f64, String)>> {
@@ -832,18 +796,29 @@ impl Db {
     /// Auto-DJ: a random track from the same genre, avoiding recent plays.
     /// Up to `n` random songs (no videos), from `genre` first, then any.
     pub fn random_tracks(&self, genre: Option<&str>, avoid: &[i64], n: usize) -> Result<Vec<i64>> {
-        let c = self.c();
+        let c = self.reader();
         let not_in = avoid_clause(avoid);
         let mut out: Vec<i64> = Vec::new();
         if let Some(g) = genre {
-            let q = format!("SELECT id FROM tracks WHERE genre = ?1 AND is_video = 0 AND dup_of IS NULL {not_in} ORDER BY RANDOM() LIMIT {n}");
+            let q = format!(
+                "SELECT id FROM tracks t WHERE genre = ?1 AND {PLAYABLE} {not_in} ORDER BY RANDOM() LIMIT {n}"
+            );
             let mut st = c.prepare(&q)?;
-            out.extend(st.query_map([g], |r| r.get::<_, i64>(0))?.filter_map(|x| x.ok()));
+            out.extend(
+                st.query_map([g], |r| r.get::<_, i64>(0))?
+                    .filter_map(|x| x.ok()),
+            );
         }
         if out.len() < n {
-            let q = format!("SELECT id FROM tracks WHERE is_video = 0 AND dup_of IS NULL {not_in} ORDER BY RANDOM() LIMIT {}", n - out.len());
+            let q = format!(
+                "SELECT id FROM tracks t WHERE {PLAYABLE} {not_in} ORDER BY RANDOM() LIMIT {}",
+                n - out.len()
+            );
             let mut st = c.prepare(&q)?;
-            for id in st.query_map([], |r| r.get::<_, i64>(0))?.filter_map(|x| x.ok()) {
+            for id in st
+                .query_map([], |r| r.get::<_, i64>(0))?
+                .filter_map(|x| x.ok())
+            {
                 if !out.contains(&id) {
                     out.push(id);
                 }
@@ -853,18 +828,18 @@ impl Db {
     }
 
     pub fn random_track(&self, genre: Option<&str>, avoid: &[i64]) -> Result<Option<i64>> {
-        let c = self.c();
+        let c = self.reader();
         let not_in = avoid_clause(avoid);
         if let Some(g) = genre {
             let q = format!(
-                "SELECT id FROM tracks WHERE genre = ?1 AND is_video = 0 AND dup_of IS NULL {not_in} ORDER BY RANDOM() LIMIT 1"
+                "SELECT id FROM tracks t WHERE genre = ?1 AND {PLAYABLE} {not_in} ORDER BY RANDOM() LIMIT 1"
             );
             if let Some(id) = c.query_row(&q, [g], |r| r.get(0)).optional()? {
                 return Ok(Some(id));
             }
         }
         let q =
-            format!("SELECT id FROM tracks WHERE is_video = 0 AND dup_of IS NULL {not_in} ORDER BY RANDOM() LIMIT 1");
+            format!("SELECT id FROM tracks t WHERE {PLAYABLE} {not_in} ORDER BY RANDOM() LIMIT 1");
         Ok(c.query_row(&q, [], |r| r.get(0)).optional()?)
     }
 
@@ -939,7 +914,13 @@ impl Db {
                 let w: String = w
                     .replace(['%', '_'], "")
                     .chars()
-                    .map(|c| if "'\"`´‘’‚‛“”„-‐‑‒–—―".contains(c) { '_' } else { c })
+                    .map(|c| {
+                        if "'\"`´‘’‚‛“”„-‐‑‒–—―".contains(c) {
+                            '_'
+                        } else {
+                            c
+                        }
+                    })
                     .collect();
                 format!("%{w}%")
             })
@@ -952,10 +933,10 @@ impl Db {
             .collect::<Vec<_>>()
             .join(" AND ");
         let sql = format!(
-            "{INFO_SELECT} WHERE t.is_video = 0 AND {cond}
+            "{INFO_SELECT} WHERE {PLAYABLE} AND {cond}
              ORDER BY t.play_count DESC, t.artist COLLATE NOCASE, t.title COLLATE NOCASE LIMIT {limit}"
         );
-        let c = self.c();
+        let c = self.reader();
         let mut st = c.prepare(&sql)?;
         let rows = st.query_map(rusqlite::params_from_iter(words.iter()), info_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -963,13 +944,13 @@ impl Db {
 
     /// Ideas for an empty search box: crowd favourites topped up with random picks.
     pub fn suggest(&self, limit: usize) -> Result<Vec<TrackInfo>> {
-        let c = self.c();
+        let c = self.reader();
         let sql = format!(
             "SELECT * FROM (
-               SELECT * FROM ({INFO_SELECT} WHERE t.is_video = 0 AND t.play_count > 0
+               SELECT * FROM ({INFO_SELECT} WHERE {PLAYABLE} AND t.play_count > 0
                  ORDER BY t.play_count DESC LIMIT {half})
                UNION
-               SELECT * FROM ({INFO_SELECT} WHERE t.is_video = 0 ORDER BY RANDOM() LIMIT {limit})
+               SELECT * FROM ({INFO_SELECT} WHERE {PLAYABLE} ORDER BY RANDOM() LIMIT {limit})
              ) LIMIT {limit}",
             half = limit / 2
         );
@@ -1107,178 +1088,6 @@ impl Db {
         Ok(n)
     }
 
-    /// Cached analysis JSON, if it's current for this version and file.
-    pub fn analysis(&self, id: i64, version: u32) -> Option<String> {
-        self.c()
-            .query_row(
-                "SELECT a.json FROM analysis a JOIN tracks t ON t.id = a.track_id
-                 WHERE a.track_id = ?1 AND a.version = ?2 AND a.duration_ms = t.duration_ms",
-                rusqlite::params![id, version],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-    }
-
-    pub fn save_analysis(&self, id: i64, version: u32, json: &str) -> Result<()> {
-        self.c().execute(
-            "INSERT OR REPLACE INTO analysis(track_id, version, duration_ms, json)
-             SELECT ?1, ?2, duration_ms, ?3 FROM tracks WHERE id = ?1",
-            rusqlite::params![id, version, json],
-        )?;
-        Ok(())
-    }
-
-    // ---------- playlists ----------
-
-    /// Track id for a file path, for M3U import.
-    pub fn track_by_path(&self, path: &str) -> Option<i64> {
-        self.c()
-            .query_row(
-                "SELECT id FROM tracks WHERE path = ?1 COLLATE NOCASE",
-                [path],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-    }
-
-    pub fn playlists(&self) -> Result<Vec<PlaylistDto>> {
-        let c = self.c();
-        let mut lists: Vec<PlaylistDto> = c
-            .prepare("SELECT id, name, updated_at FROM playlists ORDER BY name COLLATE NOCASE")?
-            .query_map([], |r| {
-                Ok(PlaylistDto {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    updated_at: r.get(2)?,
-                    track_ids: Vec::new(),
-                    missing: 0,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut q = c.prepare(
-            // A hidden copy plays as the copy that's listed.
-            "SELECT COALESCE(t.dup_of, t.id) FROM playlist_items i LEFT JOIN tracks t ON t.path = i.path
-             WHERE i.playlist_id = ?1 ORDER BY i.pos",
-        )?;
-        for l in &mut lists {
-            for id in q.query_map([l.id], |r| r.get::<_, Option<i64>>(0))? {
-                match id? {
-                    // Two copies of one song (NAS and Plex) are listed once.
-                    Some(id) if l.track_ids.contains(&id) => {}
-                    Some(id) => l.track_ids.push(id),
-                    None => l.missing += 1,
-                }
-            }
-        }
-        Ok(lists)
-    }
-
-    pub fn create_playlist(&self, name: &str) -> Result<i64> {
-        let c = self.c();
-        c.execute(
-            "INSERT INTO playlists(name, created_at, updated_at) VALUES(?1, ?2, ?2)",
-            params![name, now()],
-        )?;
-        Ok(c.last_insert_rowid())
-    }
-
-    pub fn rename_playlist(&self, id: i64, name: &str) -> Result<()> {
-        self.c().execute(
-            "UPDATE playlists SET name = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, name, now()],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_playlist(&self, id: i64) -> Result<()> {
-        self.c()
-            .execute("DELETE FROM playlists WHERE id = ?1", [id])?;
-        Ok(())
-    }
-
-    /// Appends songs not already in the playlist; returns how many were added.
-    pub fn add_to_playlist(&self, id: i64, track_ids: &[i64]) -> Result<usize> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        let mut added = 0;
-        {
-            let mut next: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(pos) + 1, 0) FROM playlist_items WHERE playlist_id = ?1",
-                [id],
-                |r| r.get(0),
-            )?;
-            let mut ins = tx.prepare(
-                "INSERT INTO playlist_items(playlist_id, pos, path)
-                 SELECT ?1, ?2, t.path FROM tracks t WHERE t.id = ?3 AND NOT EXISTS
-                   (SELECT 1 FROM playlist_items i WHERE i.playlist_id = ?1 AND i.path = t.path)",
-            )?;
-            for &t in track_ids {
-                let n = ins.execute(params![id, next, t])?;
-                next += n as i64;
-                added += n;
-            }
-            tx.execute(
-                "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
-                params![id, now()],
-            )?;
-        }
-        tx.commit()?;
-        Ok(added)
-    }
-
-    /// Replaces the order of a playlist's available songs (after a move or a
-    /// removal). Songs that are offline keep their place at the end.
-    pub fn set_playlist(&self, id: i64, track_ids: &[i64]) -> Result<()> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
-        {
-            let mut paths: Vec<String> = Vec::with_capacity(track_ids.len());
-            let mut path_of = tx.prepare("SELECT path FROM tracks WHERE id = ?1")?;
-            for &t in track_ids {
-                if let Some(p) = path_of.query_row([t], |r| r.get(0)).optional()? {
-                    paths.push(p);
-                }
-            }
-            let offline: Vec<String> = tx
-                .prepare(
-                    "SELECT i.path FROM playlist_items i WHERE i.playlist_id = ?1
-                     AND NOT EXISTS (SELECT 1 FROM tracks t WHERE t.path = i.path) ORDER BY i.pos",
-                )?
-                .query_map([id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            tx.execute("DELETE FROM playlist_items WHERE playlist_id = ?1", [id])?;
-            let mut ins = tx
-                .prepare("INSERT INTO playlist_items(playlist_id, pos, path) VALUES(?1, ?2, ?3)")?;
-            for (pos, p) in paths.iter().chain(offline.iter()).enumerate() {
-                ins.execute(params![id, pos as i64, p])?;
-            }
-            tx.execute(
-                "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
-                params![id, now()],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// File paths of a playlist in order, for M3U export.
-    pub fn playlist_paths(&self, id: i64) -> Result<Vec<(String, String, String, f64)>> {
-        Ok(self
-            .c()
-            .prepare(
-                "SELECT i.path, COALESCE(t.artist, ''), COALESCE(t.title, ''),
-                        COALESCE(t.duration_ms, 0) / 1000.0
-                 FROM playlist_items i LEFT JOIN tracks t ON t.path = i.path
-                 WHERE i.playlist_id = ?1 ORDER BY i.pos",
-            )?
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-
     pub fn mark_played(&self, id: i64) -> Result<()> {
         self.c().execute(
             "UPDATE tracks SET play_count = play_count + 1, last_played = ?2 WHERE id = ?1",
@@ -1307,244 +1116,4 @@ impl Db {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rec(path: &str, title: &str) -> TrackRecord {
-        TrackRecord {
-            path: path.into(),
-            mtime: 0,
-            size: 0,
-            title: title.into(),
-            artist: "Artist".into(),
-            album_artist: "Artist".into(),
-            album: "Album".into(),
-            genre: "Pop".into(),
-            year: None,
-            track_no: None,
-            disc_no: None,
-            duration_ms: 1000,
-            has_lyrics: false,
-            is_video: false,
-            art: None,
-            server_path: None,
-            tempo_tag: None,
-        }
-    }
-
-    #[test]
-    fn folders_list_one_level_with_counts() {
-        let db = Db::open(Path::new(":memory:")).unwrap();
-        let src = db.add_source(r"Z:\Music").unwrap();
-        let recs = [
-            rec(r"Z:\Music\loose.mp3", "Loose"),
-            rec(r"Z:\Music\Abba\Gold\01.mp3", "G1"),
-            rec(r"Z:\Music\Abba\Gold\02.mp3", "G2"),
-            rec(r"Z:\Music\Abba\live.mp3", "Live"),
-            rec(r"Z:\Music\Mix\set.flac#cue=2-1000-2000", "Cue2"),
-            rec(r"Z:\Music\Mix\set.flac#cue=1-0-1000", "Cue1"),
-            rec(r"Z:\Musical\other.mp3", "Other"),
-        ];
-        db.write_batch(src, &recs, &[]).unwrap();
-        let title = |id: i64| db.tracks().unwrap().into_iter().find(|t| t.id == id).unwrap().title;
-
-        let top = db.browse_folder(r"Z:\Music\").unwrap();
-        let names: Vec<_> = top.folders.iter().map(|f| (f.name.as_str(), f.count)).collect();
-        assert_eq!(names, vec![("Abba", 3), ("Mix", 2)]);
-        assert_eq!(top.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Loose"]);
-        assert_eq!(top.all_ids.len(), 6, "a sibling folder with the same prefix is not inside");
-
-        let abba = db.browse_folder(&top.folders[0].path).unwrap();
-        assert_eq!(abba.folders[0].name, "Gold");
-        assert_eq!(abba.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Live"]);
-
-        let mix = db.browse_folder(r"Z:\Music\Mix").unwrap();
-        assert!(mix.folders.is_empty());
-        assert_eq!(mix.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Cue1", "Cue2"]);
-    }
-
-    #[test]
-    fn tempos_saved_in_files_count_as_measured() {
-        let db = Db::open(Path::new(":memory:")).unwrap();
-        let src = db.add_source("C:/music").unwrap();
-        let v = crate::analysis::VERSION;
-        let mut tagged = rec("C:/music/tagged.mp3", "Tagged");
-        tagged.tempo_tag = Some(format!("128.00 c4.00 v{v}"));
-        let mut old = rec("C:/music/old.mp3", "Old");
-        old.tempo_tag = Some(format!("90.00 c4.00 v{}", v + 1)); // another version: not trusted
-        let plain = rec("C:/music/plain.flac", "Plain");
-        let cue = rec("C:/music/set.flac#cue=1-0-1000", "Cue");
-        db.write_batch(src, &[tagged, old, plain, cue], &[]).unwrap();
-        let id = |t: &str| db.tracks().unwrap().into_iter().find(|x| x.title == t).unwrap().id;
-
-        assert_eq!(db.tempo(id("Tagged")), Some(crate::mix::Tempo { bpm: 128.0, confidence: 4.0 }));
-        assert_eq!(db.tempo(id("Old")), None);
-        let (todo, _) = db.unanalysed_tracks(&[], 10);
-        assert!(!todo.contains(&id("Tagged")), "a saved tempo needn't be measured");
-        assert!(todo.contains(&id("Old")) && todo.contains(&id("Plain")));
-        assert_eq!(db.analysed_bpms().get(&id("Tagged")), Some(&Some(128.0)));
-
-        // A file the tag came from is already done; a measured one is next.
-        let a = crate::analysis::Analysis { version: v, bpm: 125.0, confidence: 3.0, beats: vec![], downbeats: vec![], sections: vec![] };
-        for t in ["Tagged", "Plain", "Cue"] {
-            db.save_analysis(id(t), v, &serde_json::to_string(&a).unwrap()).unwrap();
-        }
-        let next: Vec<i64> = db.tempos_to_save(&[], 10).into_iter().map(|(i, _, _)| i).collect();
-        assert_eq!(next, vec![id("Plain")], "not the tagged file, not a cue track");
-        db.saved_tempo(id("Plain"), &format!("125.00 c3.00 v{v}"), v as i64, 0, 0);
-        assert!(db.tempos_to_save(&[], 10).is_empty());
-        // A rescan of the unchanged file keeps it done.
-        let mut plain = rec("C:/music/plain.flac", "Plain");
-        plain.tempo_tag = Some(format!("125.00 c3.00 v{v}"));
-        db.write_batch(src, &[plain], &[]).unwrap();
-        assert!(db.tempos_to_save(&[], 10).is_empty());
-    }
-
-    #[test]
-    fn copies_of_an_album_list_the_best_one() {
-        let db = Db::open(Path::new(":memory:")).unwrap();
-        let nas = db.add_source(r"\\nas\music").unwrap();
-        let plex = db.add_source("plex://server/library/sections/1").unwrap();
-        let local = db.add_source(r"C:\Music").unwrap();
-        let song = |path: &str, title: &str, ms: i64| {
-            let mut r = rec(path, title);
-            r.duration_ms = ms;
-            r
-        };
-        db.write_batch(plex, &[song("plex://server/library/parts/1/file.mp3", "El Niño", 236_500), song("plex://server/library/parts/2/file.mp3", "Other", 200_000)], &[]).unwrap();
-        db.write_batch(nas, &[song(r"\\nas\music\a\01 El Niño.mp3", "El Niño", 236_300)], &[]).unwrap();
-        // A different edit (well over 2 s longer) stays as its own song.
-        db.write_batch(local, &[song(r"C:\Music\a\El Niño (Extended).mp3", "El Niño", 300_000)], &[]).unwrap();
-        db.prune_albums().unwrap();
-        let listed: Vec<(String, f64)> = db.tracks().unwrap().into_iter().map(|t| (t.title, t.duration)).collect();
-        assert_eq!(listed.len(), 3, "{listed:?}");
-        let id_of = |p: &str| db.c().query_row("SELECT id FROM tracks WHERE path = ?1", [p], |r| r.get::<_, i64>(0)).unwrap();
-        let shown: Vec<i64> = db.tracks().unwrap().into_iter().map(|t| t.id).collect();
-        assert!(shown.contains(&id_of(r"\\nas\music\a\01 El Niño.mp3")), "the NAS copy beats Plex");
-        assert!(!shown.contains(&id_of("plex://server/library/parts/1/file.mp3")));
-        assert_eq!(db.albums().unwrap().iter().map(|a| a.track_count).sum::<i64>(), 3);
-        // The NAS switched off: the Plex copy stands in, and steps back when it returns.
-        let plex_copy = id_of("plex://server/library/parts/1/file.mp3");
-        assert!(db.set_source_offline(nas, true).unwrap());
-        db.mark_duplicates().unwrap();
-        assert!(db.tracks().unwrap().iter().any(|t| t.id == plex_copy));
-        db.set_source_offline(nas, false).unwrap();
-        db.mark_duplicates().unwrap();
-        assert!(!db.tracks().unwrap().iter().any(|t| t.id == plex_copy));
-        // Losing the NAS brings the Plex copy back.
-        db.remove_source(nas).unwrap();
-        let shown: Vec<i64> = db.tracks().unwrap().into_iter().map(|t| t.id).collect();
-        assert!(shown.contains(&id_of("plex://server/library/parts/1/file.mp3")));
-    }
-
-    #[test]
-    fn auto_dj_skips_copies_of_songs_it_avoids() {
-        let db = Db::open(Path::new(":memory:")).unwrap();
-        let src = db.add_source("C:/music").unwrap();
-        db.write_batch(src, &[rec("C:/music/00s/adagio.mp3", "Adagio"), rec("C:/music/Trance/adagio.mp3", "adagio"), rec("C:/music/b.mp3", "Other")], &[]).unwrap();
-        let id = |p: &str| db.tracks().unwrap().into_iter().find(|t| t.title == p).unwrap().id;
-        let playing = id("Adagio");
-        for _ in 0..20 {
-            assert_eq!(db.random_track(None, &[playing]).unwrap(), Some(id("Other")));
-            assert_eq!(db.random_tracks(None, &[playing], 5).unwrap(), vec![id("Other")]);
-        }
-    }
-
-    #[test]
-    fn loudness_survives_rescans_until_the_file_changes() {
-        let db = Db::open(Path::new(":memory:")).unwrap();
-        let src = db.add_source("C:/music").unwrap();
-        db.write_batch(src, &[rec("C:/music/a.mp3", "A")], &[]).unwrap();
-        let id = db.tracks().unwrap()[0].id;
-        assert_eq!(db.loudness(id), None);
-        db.set_loudness(id, -9.5, 0.98);
-        db.write_batch(src, &[rec("C:/music/a.mp3", "A")], &[]).unwrap();
-        assert_eq!(db.loudness(id), Some((-9.5, 0.98)), "same file: kept");
-        let changed = TrackRecord { mtime: 5, ..rec("C:/music/a.mp3", "A") };
-        db.write_batch(src, &[changed], &[]).unwrap();
-        assert_eq!(db.loudness(id), None, "file changed: measured again");
-    }
-
-    #[test]
-    fn plex_songs_browse_by_their_folders_on_the_server() {
-        let db = Db::open(Path::new(":memory:")).unwrap();
-        let source = "plex://abc/3";
-        let src = db.add_source(source).unwrap();
-        let on = |key: &str, file: &str, title: &str| TrackRecord {
-            server_path: Some(file.into()),
-            ..rec(&format!("plex://abc/library/parts/{key}/file.flac"), title)
-        };
-        let recs = [
-            on("1", r"D:\Media\Music\Abba\Gold\01.flac", "G1"),
-            on("2", r"D:\Media\Music\Abba\Gold\02.flac", "G2"),
-            on("3", r"D:\Media\Music\Abba\live.flac", "Live"),
-            on("4", r"D:\Media\Music\Moby\Play\01.flac", "P1"),
-        ];
-        db.write_batch(src, &recs, &[]).unwrap();
-        let title = |id: i64| db.tracks().unwrap().into_iter().find(|t| t.id == id).unwrap().title;
-
-        let top = db.browse_folder(&format!("{source}::")).unwrap();
-        let names: Vec<_> = top.folders.iter().map(|f| (f.name.as_str(), f.count)).collect();
-        assert_eq!(names, vec![("Abba", 3), ("Moby", 1)], "starts below the folder every file shares");
-        assert!(top.track_ids.is_empty());
-        assert_eq!(top.all_ids.len(), 4);
-
-        let abba = db.browse_folder(&top.folders[0].path).unwrap();
-        assert_eq!(top.folders[0].path, "plex://abc/3::Abba");
-        assert_eq!(abba.folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["Gold"]);
-        assert_eq!(abba.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Live"]);
-
-        let gold = db.browse_folder(&abba.folders[0].path).unwrap();
-        assert_eq!(gold.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["G1", "G2"]);
-    }
-
-    #[test]
-    fn playlists_keep_songs_through_rescans_and_outages() {
-        let db = Db::open(Path::new(":memory:")).unwrap();
-        let src = db.add_source("C:/music").unwrap();
-        let recs = [
-            rec("C:/music/a.mp3", "A"),
-            rec("C:/music/b.mp3", "B"),
-            rec("C:/music/c.mp3", "C"),
-        ];
-        db.write_batch(src, &recs, &[]).unwrap();
-        let id_of = |t: &str| {
-            db.tracks()
-                .unwrap()
-                .into_iter()
-                .find(|x| x.title == t)
-                .unwrap()
-                .id
-        };
-        let (a, b, c) = (id_of("A"), id_of("B"), id_of("C"));
-
-        let pl = db.create_playlist("Party").unwrap();
-        assert_eq!(
-            db.add_to_playlist(pl, &[a, b, a]).unwrap(),
-            2,
-            "duplicates are skipped"
-        );
-        assert_eq!(db.add_to_playlist(pl, &[c]).unwrap(), 1);
-        assert_eq!(db.playlists().unwrap()[0].track_ids, vec![a, b, c]);
-
-        // B goes offline: hidden, not forgotten; reordering keeps it.
-        db.write_batch(src, &[], &[b]).unwrap();
-        let l = &db.playlists().unwrap()[0];
-        assert_eq!((l.track_ids.clone(), l.missing), (vec![a, c], 1));
-        db.set_playlist(pl, &[c, a]).unwrap();
-
-        // B comes back under a new id and reappears.
-        db.write_batch(src, &[rec("C:/music/b.mp3", "B")], &[])
-            .unwrap();
-        let b2 = id_of("B");
-        assert_ne!(b, b2);
-        let l = &db.playlists().unwrap()[0];
-        assert_eq!((l.track_ids.clone(), l.missing), (vec![c, a, b2], 0));
-
-        db.set_playlist(pl, &[a]).unwrap();
-        assert_eq!(db.playlists().unwrap()[0].track_ids, vec![a]);
-        assert_eq!(db.track_by_path("c:/MUSIC/c.mp3"), Some(c));
-        db.delete_playlist(pl).unwrap();
-        assert!(db.playlists().unwrap().is_empty());
-    }
-}
+mod tests;

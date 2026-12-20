@@ -15,7 +15,7 @@ export function PartyQr({ size = 180, caption = true }: { size?: number; caption
       {caption && (
         <div className="qr-caption">
           <strong>Add songs from your phone</strong>
-          <span className="track-sub">Scan with your camera, or go to {party.remoteUrl?.replace(/^http:\/\//, "").replace(/\/$/, "")}</span>
+          <span className="track-sub">Scan with your camera, or go to {party.remoteUrl?.replace(/^http:\/\//, "")}</span>
         </div>
       )}
     </div>

@@ -33,6 +33,22 @@ in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | --- | --- |
 | ![Party mode with phone remote QR code](docs/screenshots/party-mode.jpg) | ![Spotify visuals in party mode](docs/screenshots/party-visuals.jpg) |
 
+## Library safety
+
+Tempo tagging is opt-in. Enable **Save tempos to music files** in the player
+to write BPM tags to eligible MP3 and FLAC files while playback is idle.
+An explicit preference from a previous installation is retained.
+By default, analysis stays in the library database.
+
+On first launch with an older database, JukeBox upgrades the library in a
+transaction and clears the old beat-analysis cache. It keeps song IDs, play
+counts and playlists. Beat grids are rebuilt when needed. Allow extra disk
+space for the database upgrade. If a folder scan is incomplete, JukeBox
+keeps the indexed tracks for that source and displays a warning in Sources.
+
+Each party gets a new QR link. Scan it again after ending a party or
+restarting JukeBox. Share it only with guests on a trusted local network.
+
 ## Cue sheets
 
 Place a `.cue` file beside the long audio file it describes. When the cue uses
@@ -70,7 +86,7 @@ by Spotify's Web Playback SDK.
 
 ## Develop
 
-Requires Node 20+ and Rust (stable).
+CI uses Node 22 and stable Rust. The offline playback tests also need FFmpeg and Bash (Git Bash on Windows).
 
 ```sh
 npm install
@@ -80,10 +96,20 @@ npm run tauri dev
 Tests:
 
 ```sh
-scripts/make-fixtures.sh                      # needs ffmpeg; generates audio fixtures
-cd src-tauri && cargo test                    # engine, scanner, party
+npm test                                     # frontend provider tests
+npm run build                                # type check and production bundle
+bash scripts/make-fixtures.sh                 # required before cargo test
+cd src-tauri
+cargo fmt --check
+cargo clippy --locked --all-targets
+cargo test --locked --lib                    # engine, scanner, party
 cargo test live_device -- --ignored           # silent run on the real output device
 ```
+
+The frontend imports payload types from **src/lib/bindings.ts**. After a Rust
+payload change, run **cargo test --lib generate_bindings -- --ignored** in
+**src-tauri** and include the regenerated file in your change. The regular
+test suite checks it against the Rust declarations.
 
 The repo can live on an SMB share. Vite polls for changes because SMB doesn't
 deliver file notifications.

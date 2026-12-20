@@ -126,7 +126,9 @@ impl HttpSource {
             // reads of the same song overlap). For a range read, keep what
             // arrived: the next read asks for the rest from where it stopped.
             let complete = e.kind() == std::io::ErrorKind::UnexpectedEof
-                && expected.is_some_and(|n| n > 0 && data.len() as u64 >= n.min(if partial { CHUNK } else { n }));
+                && expected.is_some_and(|n| {
+                    n > 0 && data.len() as u64 >= n.min(if partial { CHUNK } else { n })
+                });
             let usable = complete || (partial && !data.is_empty());
             if !usable {
                 return Err(std::io::Error::new(e.kind(), format!("{}: {e}", self.path)));
@@ -234,9 +236,7 @@ mod tests {
 
     #[test]
     fn streamed_song_decodes_like_the_file() {
-        let p =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/whole.flac");
-        let Ok(bytes) = std::fs::read(&p) else { return };
+        let bytes = std::fs::read(crate::fixture("whole.flac")).unwrap();
         let mut src = HttpSource::from_url("plex://x/song.flac", serve(bytes.clone())).unwrap();
         assert_eq!(src.byte_len(), Some(bytes.len() as u64));
         // Read across chunk edges, then seek back and forth.

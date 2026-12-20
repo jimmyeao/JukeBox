@@ -61,7 +61,7 @@ const player: PlayerState = {
   tempoLeft: 0,
       scanning: false,
       level: true,
-      saveTempo: true,
+      saveTempo: false,
 };
 
 const spotifyOn = new URLSearchParams(location.search).get("spotify") !== "0";
@@ -102,7 +102,7 @@ mockIPC(
       case "list_sources":
         return [{ id: 1, path: "\\\\nas\\music", trackCount: tracks.length }];
       case "scan_status":
-        return { running: false, done: 0, total: 0, phase: "" };
+        return { running: false, done: 0, total: 0, phase: "", warning: null };
       case "player_state":
         return { ...player };
       case "player_play":

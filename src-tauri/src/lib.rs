@@ -1,6 +1,4 @@
 mod analysis;
-mod loudness;
-mod tempo_tag;
 mod art;
 mod commands;
 mod cue;
@@ -9,6 +7,7 @@ mod engine;
 mod library;
 mod logfile;
 mod loopback;
+mod loudness;
 mod lyrics_online;
 mod media;
 mod mediasrv;
@@ -19,10 +18,12 @@ mod mix_survey;
 mod party;
 mod player;
 mod plex;
+mod queue;
 mod remote;
 mod spotify;
 mod stream;
 mod stretch;
+mod tempo_tag;
 mod updates;
 mod viz;
 
@@ -84,6 +85,7 @@ pub fn run() {
             }
             let art = Arc::new(art::ArtCache::new(dir.join("art")));
             let lib = Arc::new(library::Library::new(db.clone(), art));
+            plex::Plex::init(db.clone());
             lib.watch_folders(app.handle().clone());
             let party = party::Party::new(db.clone(), app.handle().clone());
             let lookup = metadata::Lookup::new(lib.clone());
@@ -156,7 +158,6 @@ pub fn run() {
             app.manage(lookup);
             app.manage(loopback::Loopback::default());
             app.manage(Arc::new(spotify::Spotify::new(db.clone())));
-            plex::Plex::init(db.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -231,11 +232,32 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|_, event| match event {
-            tauri::RunEvent::ExitRequested { code, .. } => log::info!("exit requested (code {code:?})"),
+            tauri::RunEvent::ExitRequested { code, .. } => {
+                log::info!("exit requested (code {code:?})")
+            }
             tauri::RunEvent::Exit => log::info!("JukeBox closed normally"),
-            tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } => {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } => {
                 log::info!("window '{label}' closed")
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod bindings;
+
+#[cfg(test)]
+fn fixture(name: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    assert!(
+        path.is_file(),
+        "Missing {name}. Run bash scripts/make-fixtures.sh before testing."
+    );
+    path
 }

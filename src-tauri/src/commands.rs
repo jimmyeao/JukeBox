@@ -17,6 +17,7 @@ fn err(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize)]
 pub struct Snapshot {
     albums: Vec<AlbumDto>,
@@ -24,11 +25,14 @@ pub struct Snapshot {
 }
 
 #[tauri::command]
-pub fn library_snapshot(lib: Lib) -> Result<Snapshot, String> {
-    Ok(Snapshot {
-        albums: lib.db.albums().map_err(err)?,
-        tracks: lib.db.tracks().map_err(err)?,
+pub async fn library_snapshot(lib: Lib<'_>, after: Option<i64>) -> Result<Snapshot, String> {
+    let db = lib.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (albums, tracks) = db.snapshot(after).map_err(err)?;
+        Ok(Snapshot { albums, tracks })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -119,9 +123,10 @@ pub async fn track_analysis(lib: Lib<'_>, track_id: i64) -> Result<Option<String
     if let Some(j) = lib.db.analysis(track_id, analysis::VERSION) {
         return Ok(Some(j));
     }
-    let Some((path, _, _)) = lib.db.track_file(track_id).map_err(err)? else {
+    let Some(file) = lib.db.analysis_file(track_id) else {
         return Ok(None);
     };
+    let path = file.path.clone();
     let found = tauri::async_runtime::spawn_blocking(move || {
         analysis::analyse_file(std::path::Path::new(&path)).ok()
     })
@@ -130,7 +135,13 @@ pub async fn track_analysis(lib: Lib<'_>, track_id: i64) -> Result<Option<String
     .flatten();
     let Some(a) = found else { return Ok(None) };
     let json = serde_json::to_string(&a).map_err(|e| e.to_string())?;
-    let _ = lib.db.save_analysis(track_id, analysis::VERSION, &json);
+    if !lib
+        .db
+        .save_analysis(&file, analysis::VERSION, &json)
+        .map_err(err)?
+    {
+        return Ok(None);
+    }
     Ok(Some(json))
 }
 

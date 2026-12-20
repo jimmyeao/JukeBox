@@ -4,7 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import "@fontsource-variable/unbounded";
 import "@fontsource-variable/manrope";
 import "./App.css";
-import { LibraryProvider, useLibrary } from "./state/library";
+import { LibraryProvider, useLibrary, useScan } from "./state/library";
 import { PlayerProvider, usePlayer } from "./state/player";
 import { PartyProvider, useParty } from "./state/party";
 import { useUpdates } from "./state/updates";
@@ -27,7 +27,8 @@ const navItems = [
 
 function Shell() {
   const { current } = usePlayer();
-  const { album, scan } = useLibrary();
+  const { album } = useLibrary();
+  const scan = useScan();
   const { party, locked } = useParty();
   const updates = useUpdates();
   const spotify = useSpotify();

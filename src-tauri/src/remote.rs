@@ -11,9 +11,10 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -22,12 +23,14 @@ pub struct Ctx {
     pub party: Arc<Party>,
 }
 
-static STARTED: AtomicBool = AtomicBool::new(false);
+static PORT: Mutex<Option<u16>> = Mutex::new(None);
 const PORTS: std::ops::Range<u16> = 47800..47810;
 
 /// Start the server once (idempotent). Publishes the URL and QR code to the party.
 pub fn ensure_started(ctx: Ctx) {
-    if STARTED.swap(true, Ordering::SeqCst) {
+    let mut port_guard = PORT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(port) = *port_guard {
+        publish(&ctx.party, port);
         return;
     }
     let Some(listener) = PORTS
@@ -35,7 +38,6 @@ pub fn ensure_started(ctx: Ctx) {
         .find_map(|p| std::net::TcpListener::bind(("0.0.0.0", p)).ok())
     else {
         log::error!("remote: no free port in {PORTS:?}");
-        STARTED.store(false, Ordering::SeqCst);
         return;
     };
     let port = listener
@@ -43,19 +45,19 @@ pub fn ensure_started(ctx: Ctx) {
         .map(|a| a.port())
         .unwrap_or(PORTS.start);
     let _ = listener.set_nonblocking(true);
-    let ip = local_ip_address::local_ip()
-        .map(|i| i.to_string())
-        .unwrap_or_else(|_| "localhost".into());
-    let url = format!("http://{ip}:{port}/");
-    ctx.party.set_remote(url.clone(), qr_svg(&url));
-    log::info!("remote listening on {url}");
-
+    *port_guard = Some(port);
+    drop(port_guard);
+    publish(&ctx.party, port);
     let app = Router::new()
-        .route("/", get(index))
-        .route("/api/state", get(state))
-        .route("/api/search", get(search))
-        .route("/api/queue", post(queue))
-        .route("/art/:hash", get(art))
+        .route("/:session/", get(index))
+        .route("/:session/api/state", get(state))
+        .route("/:session/api/search", get(search))
+        .route("/:session/api/queue", post(queue))
+        .route("/:session/art/:hash", get(art))
+        .route_layer(axum::middleware::from_fn_with_state(
+            ctx.party.clone(),
+            check_session,
+        ))
         .with_state(ctx);
     tauri::async_runtime::spawn(async move {
         match tokio::net::TcpListener::from_std(listener) {
@@ -66,7 +68,44 @@ pub fn ensure_started(ctx: Ctx) {
             }
             Err(e) => log::error!("remote: {e}"),
         }
+        *PORT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     });
+}
+
+fn publish(party: &Party, port: u16) {
+    let mut nonce = [0u8; 16];
+    if getrandom::getrandom(&mut nonce).is_err() {
+        log::error!("cannot create a guest session");
+        return;
+    }
+    let session = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
+    let ip = local_ip_address::local_ip()
+        .map(|i| i.to_string())
+        .unwrap_or_else(|_| "localhost".into());
+    let url = format!("http://{ip}:{port}/{session}/");
+    party.set_remote(session, url.clone(), qr_svg(&url));
+    log::info!("remote listening on port {port}");
+}
+
+async fn check_session(
+    State(party): State<Arc<Party>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let token = req.uri().path().split('/').nth(1).unwrap_or_default();
+    if !party.accepts(token) {
+        return StatusCode::GONE.into_response();
+    }
+    let mut response = next.run(req).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 fn qr_svg(url: &str) -> String {
@@ -116,6 +155,7 @@ struct QueueEntry {
 struct RemoteState {
     party: bool,
     guest_limit: u32,
+    mine: usize,
     playing: bool,
     position: f64,
     current: Option<TrackInfo>,
@@ -123,8 +163,7 @@ struct RemoteState {
 }
 
 async fn state(State(c): State<Ctx>, Query(q): Query<GuestQ>) -> Response {
-    let ps = c.player.state();
-    let owners = c.player.queue_owners();
+    let (ps, owners) = c.player.remote_state();
     let me = q.guest.map(|g| format!("phone-{g}"));
     let db = &c.lib.db;
     let queue = ps
@@ -145,6 +184,7 @@ async fn state(State(c): State<Ctx>, Query(q): Query<GuestQ>) -> Response {
     Json(RemoteState {
         party: c.party.active(),
         guest_limit: c.party.guest_limit(),
+        mine: owners.iter().filter(|o| me.is_some() && **o == me).count(),
         playing: ps.playing,
         position: ps.position,
         current: ps.current.and_then(|id| db.track_info(id)),
@@ -178,7 +218,11 @@ struct QueueReq {
     name: Option<String>,
 }
 
-async fn queue(State(c): State<Ctx>, Json(r): Json<QueueReq>) -> Response {
+async fn queue(
+    State(c): State<Ctx>,
+    Path(session): Path<String>,
+    Json(r): Json<QueueReq>,
+) -> Response {
     if !c.party.active() {
         return bad("The party has ended. Thanks for coming!");
     }
@@ -201,21 +245,22 @@ async fn queue(State(c): State<Ctx>, Json(r): Json<QueueReq>) -> Response {
                 .collect::<String>()
         })
         .filter(|n| !n.is_empty());
-    let limit = Some(c.party.guest_limit());
-    match c.player.enqueue_guest(
-        r.id,
-        Guest {
-            id: format!("phone-{guest}"),
-            name,
-            limit,
-        },
-    ) {
+    match c.party.with_guest_session(&session, |limit| {
+        c.player.enqueue_guest(
+            r.id,
+            Guest {
+                id: format!("phone-{guest}"),
+                name,
+                limit: Some(limit),
+            },
+        )
+    }) {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => bad(e),
     }
 }
 
-async fn art(State(c): State<Ctx>, Path(hash): Path<String>) -> Response {
+async fn art(State(c): State<Ctx>, Path((_, hash)): Path<(String, String)>) -> Response {
     let hash = hash.trim_end_matches(".jpg");
     if hash.is_empty() || !hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return StatusCode::NOT_FOUND.into_response();

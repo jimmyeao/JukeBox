@@ -1,6 +1,6 @@
 //! Queue owner. The engine asks it for the next track (gapless hand-off); the
 //! UI, and later the LAN remote and Home Assistant, drive it with commands.
-//! The full state is broadcast as `player://state` 4× a second.
+//! Position updates run at 4 Hz. Full snapshots are sent when other fields change.
 
 use crate::db::Db;
 use crate::engine::{Engine, Hooks, Status, TrackRef};
@@ -12,32 +12,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
-/// A queued song and who asked for it (guests only).
-#[derive(Clone)]
-struct QItem {
-    id: i64,
-    guest: Option<String>,
-    name: Option<String>,
-}
-
-impl QItem {
-    fn plain(id: i64) -> Self {
-        Self {
-            id,
-            guest: None,
-            name: None,
-        }
-    }
-}
-
-/// Who is adding a song, when it isn't the host.
-pub struct Guest {
-    /// Stable per-device id (phone localStorage), or "kiosk".
-    pub id: String,
-    pub name: Option<String>,
-    /// Max songs this guest may have waiting; None = no limit.
-    pub limit: Option<u32>,
-}
+mod workers;
+pub use crate::queue::Guest;
+use crate::queue::{self, QItem};
 
 #[derive(Default)]
 struct PState {
@@ -74,7 +51,8 @@ struct PState {
     save_tempo: bool,
 }
 
-#[derive(Serialize, Clone)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerState {
     pub current: Option<i64>,
@@ -111,7 +89,8 @@ pub struct Player {
 /// A song's saved beat analysis, if it's current (used by the mix tests).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn cached_analysis(db: &Db, id: i64) -> Option<crate::analysis::Analysis> {
-    db.analysis(id, crate::analysis::VERSION).and_then(|j| serde_json::from_str(&j).ok())
+    db.analysis(id, crate::analysis::VERSION)
+        .and_then(|j| serde_json::from_str(&j).ok())
 }
 
 /// Auto-DJ's tempo match: of `cands`, the song closest in tempo to `base`,
@@ -126,10 +105,10 @@ pub(crate) fn choose_match<T: crate::mix::HasTempo>(
     let good = 1.0; // BPM
     let mut best: Option<(f64, i64)> = None;
     let consider = |id: i64, a: &T, best: &mut Option<(f64, i64)>| {
-        if let Some(g) = crate::mix::bpm_gap(base, a) {
-            if best.is_none_or(|(bg, _)| g < bg) {
-                *best = Some((g, id));
-            }
+        if let Some(g) = crate::mix::bpm_gap(base, a)
+            && best.is_none_or(|(bg, _)| g < bg)
+        {
+            *best = Some((g, id));
         }
     };
     let mut unmeasured = Vec::new();
@@ -159,7 +138,7 @@ impl Player {
         let auto_dj = db.setting("auto_dj").map(|v| v != "0").unwrap_or(true);
         let mix_on = db.setting("dj_mix").is_some_and(|v| v == "1");
         let level_on = db.setting("level").map(|v| v != "0").unwrap_or(true);
-        let save_tempo = db.setting("save_tempo").map(|v| v != "0").unwrap_or(true);
+        let save_tempo = db.setting("save_tempo").as_deref() == Some("1");
         let mix_style = MixStyle::parse(&db.setting("dj_mix_style").unwrap_or_default());
         let mix_bpm = db
             .setting("dj_mix_bpm")
@@ -172,8 +151,8 @@ impl Player {
                 requeue: Box::new(move |ids| {
                     if let Some(p) = w2.upgrade() {
                         let mut st = p.lock();
-                        for id in ids.into_iter().rev() {
-                            st.queue.push_front(QItem::plain(id));
+                        for item in ids.into_iter().rev() {
+                            st.queue.push_front(item);
                         }
                     }
                 }),
@@ -220,10 +199,11 @@ impl Player {
         });
         let w = Arc::downgrade(&player);
         std::thread::spawn(move || {
+            let mut previous = None;
             loop {
                 std::thread::sleep(Duration::from_millis(250));
                 let Some(p) = w.upgrade() else { return };
-                p.tick();
+                p.tick(&mut previous);
             }
         });
         let w = Arc::downgrade(&player);
@@ -247,193 +227,34 @@ impl Player {
         player
     }
 
-    /// Save measured tempos into the music files (see tempo_tag.rs), so
-    /// other JukeBox copies and DJ apps needn't measure them. Only while
-    /// nothing is playing and no library scan is running (a file that must
-    /// grow is copied whole, which a party on Wi-Fi can do without), and
-    /// never a song that's playing or queued.
-    fn tempo_save(w: Weak<Self>) {
-        let mut later: HashSet<i64> = HashSet::new();
-        let v = crate::analysis::VERSION;
-        loop {
-            std::thread::sleep(Duration::from_secs(10));
-            let Some(p) = w.upgrade() else { return };
-            let Some(e) = &p.engine else { return };
-            let busy = |p: &Player| {
-                let st = p.lock();
-                !st.save_tempo || st.scanning || (!e.paused() && e.status().current.is_some())
-            };
-            if busy(&p) {
-                continue;
-            }
-            let skip: Vec<i64> = later.iter().copied().collect();
-            let todo = p.db.tempos_to_save(&skip, 20);
-            for (id, path, tempo) in todo {
-                if busy(&p) {
-                    break;
-                }
-                let in_use = {
-                    let s = e.status();
-                    let st = p.lock();
-                    s.current == Some(id) || s.upcoming.contains(&id) || st.queue.iter().any(|q| q.id == id)
-                };
-                if in_use || !crate::tempo_tag::writable(&path) {
-                    later.insert(id);
-                    continue;
-                }
-                let standard = crate::mix::sort_bpm(&tempo).map(|_| crate::tempo_tag::dj_bpm(tempo.bpm));
-                let file = std::path::Path::new(&path);
-                match crate::tempo_tag::write(file, tempo.bpm, tempo.confidence, v, standard) {
-                    Ok(stamp) => {
-                        let (mtime, size) = stamp.or_else(|| crate::library::file_stamp(file)).unwrap_or((0, 0));
-                        p.db.saved_tempo(id, &crate::tempo_tag::format(tempo.bpm, tempo.confidence, v), v as i64, mtime, size);
-                    }
-                    Err(err) => {
-                        let msg = format!("{err:#}");
-                        // A check that failed won't pass next time; a file
-                        // that's busy or offline might.
-                        let lasting = ["survive", "read tags", "write tags", "re-read", "read back", "audio would", "pictures would", "format"]
-                            .iter()
-                            .any(|k| msg.contains(k));
-                        log::info!("tempo not saved to {path}: {msg}");
-                        if lasting {
-                            p.db.saved_tempo_failed(id, v as i64);
-                        } else {
-                            later.insert(id);
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        }
-    }
-
-    /// Saving tempos into music files on or off.
-    pub fn set_save_tempo(&self, on: bool) {
-        self.lock().save_tempo = on;
-        self.db.set_setting("save_tempo", if on { "1" } else { "0" });
-    }
-
-    /// Loudness levelling: give the engine the gain of the song playing and
-    /// the next few queued, measuring (once, then stored) any not yet
-    /// measured. Songs are measured before they play where possible; one
-    /// measured late eases to its level in its first seconds.
-    fn level_scan(w: Weak<Self>) {
-        let mut sent: HashSet<i64> = HashSet::new();
-        let mut failed: HashSet<i64> = HashSet::new();
-        loop {
-            std::thread::sleep(Duration::from_millis(500));
-            let Some(p) = w.upgrade() else { return };
-            let Some(e) = &p.engine else { return };
-            let ids: Vec<i64> = {
-                let status = e.status();
-                let st = p.lock();
-                if !st.level_on {
-                    continue;
-                }
-                status.current.into_iter().chain(status.upcoming).chain(st.queue.iter().take(4).map(|q| q.id)).collect()
-            };
-            for id in ids {
-                if sent.contains(&id) || failed.contains(&id) {
-                    continue;
-                }
-                let found = p.db.loudness(id).or_else(|| {
-                    // Leave the network to the library scan.
-                    if p.lock().scanning {
-                        return None;
-                    }
-                    let path = p.db.track_file(id).ok()??.0;
-                    let t = std::time::Instant::now();
-                    match crate::loudness::measure(std::path::Path::new(&path)) {
-                        Ok(Some((lufs, peak))) => {
-                            p.db.set_loudness(id, lufs, peak);
-                            log::info!("loudness {id}: {lufs:.1} LUFS, peak {peak:.2} ({} ms)", t.elapsed().as_millis());
-                            Some((lufs, peak))
-                        }
-                        Ok(None) => {
-                            failed.insert(id);
-                            None
-                        }
-                        Err(err) => {
-                            log::warn!("loudness {id}: {err:#}");
-                            failed.insert(id);
-                            None
-                        }
-                    }
-                });
-                if let Some((lufs, peak)) = found {
-                    e.set_gain(id, crate::loudness::gain_for(lufs, peak));
-                    sent.insert(id);
-                }
-                break; // one song per pass: the list may have changed
-            }
-            if sent.len() > 2000 {
-                sent.clear(); // the engine forgets old songs too
-            }
-        }
-    }
-
-    /// While DJ mixing is on, measure every song's tempo in the background,
-    /// one at a time, so BPM shuffle and Auto-DJ know them up front.
-    fn tempo_scan(w: Weak<Self>) {
-        let mut failed: Vec<i64> = Vec::new();
-        loop {
-            let Some(p) = w.upgrade() else { return };
-            if !p.lock().mix_on {
-                p.lock().tempo_left = 0;
-                drop(p);
-                std::thread::sleep(Duration::from_secs(5));
-                continue;
-            }
-            let (ids, left) = p.db.unanalysed_tracks(&failed, 20);
-            p.lock().tempo_left = left;
-            if ids.is_empty() {
-                drop(p);
-                std::thread::sleep(Duration::from_secs(60)); // wait for new songs
-                continue;
-            }
-            for id in ids {
-                if !p.lock().mix_on {
-                    break;
-                }
-                if p.analysis_of(id).is_none() {
-                    failed.push(id);
-                }
-                let mut st = p.lock();
-                st.tempo_left = st.tempo_left.saturating_sub(1);
-                drop(st);
-                // Leave the disk / NAS to playback between songs.
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, PState> {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn track_ref(&self, id: i64) -> Option<TrackRef> {
-        // A copy that's hidden now (its NAS went offline, or a better copy
-        // turned up) plays as the copy that's listed.
-        let id = self.db.listed_copy(id);
-        let (path, _, _) = self.db.track_file(id).ok()??;
+        self.resolve(QItem::plain(id))
+    }
+
+    fn resolve(&self, mut item: QItem) -> Option<TrackRef> {
+        item.id = self.db.listed_copy(item.id);
+        let (path, _, _) = self.db.track_file(item.id).ok()??;
         Some(TrackRef {
-            id,
+            item,
             path: PathBuf::from(path),
         })
     }
 
-    /// Called by the engine when the decoder needs the next track.
     fn provide_next(&self) -> Option<TrackRef> {
         let mut st = self.lock();
-        let id = match st.queue.pop_front() {
-            Some(item) => item.id,
-            None if st.auto_dj => self.auto_pick(&st)?,
-            None => return None,
-        };
-        st.tail = Some(id);
-        drop(st);
-        self.track_ref(id)
+        let track = queue::next_available(&mut st.queue, |q| self.resolve(q)).or_else(|| {
+            if st.auto_dj {
+                self.track_ref(self.auto_pick(&st)?)
+            } else {
+                None
+            }
+        })?;
+        st.tail = Some(track.item.id);
+        Some(track)
     }
 
     /// The genre Auto-DJ follows, and songs it shouldn't pick.
@@ -453,25 +274,35 @@ impl Player {
     /// Auto-DJ's next song: same genre as the last one, not played lately.
     fn auto_pick(&self, st: &PState) -> Option<i64> {
         let (genre, avoid) = self.pick_context(st);
-        self.db.random_track(genre.as_deref(), &avoid).ok().flatten()
+        self.db
+            .random_track(genre.as_deref(), &avoid)
+            .ok()
+            .flatten()
     }
 
     /// A song's tempo: saved (from an analysis or the file), else measured now.
     fn tempo_of(&self, id: i64) -> Option<crate::mix::Tempo> {
         use crate::mix::HasTempo;
-        self.db.tempo(id).or_else(|| self.analysis_of(id).map(|a| a.tempo()))
+        self.db
+            .tempo(id)
+            .or_else(|| self.analysis_of(id).map(|a| a.tempo()))
     }
 
     /// A song's beat grid: cached, else analysed now (under a second).
     fn analysis_of(&self, id: i64) -> Option<crate::analysis::Analysis> {
         use crate::analysis;
-        if let Some(a) = self.db.analysis(id, analysis::VERSION).and_then(|j| serde_json::from_str(&j).ok()) {
+        if let Some(a) = self
+            .db
+            .analysis(id, analysis::VERSION)
+            .and_then(|j| serde_json::from_str(&j).ok())
+        {
             return Some(a);
         }
-        let (path, _, _) = self.db.track_file(id).ok()??;
-        let a = analysis::analyse_file(std::path::Path::new(&path)).ok()?;
-        if let Ok(j) = serde_json::to_string(&a) {
-            let _ = self.db.save_analysis(id, analysis::VERSION, &j);
+        let file = self.db.analysis_file(id)?;
+        let a = analysis::analyse_file(std::path::Path::new(&file.path)).ok()?;
+        let j = serde_json::to_string(&a).ok()?;
+        if !self.db.save_analysis(&file, analysis::VERSION, &j).ok()? {
+            return None;
         }
         Some(a)
     }
@@ -479,12 +310,29 @@ impl Player {
     /// For mixing: from a batch of same-genre songs, the one whose tempo is
     /// closest to `after` (songs already analysed first; a few more analysed
     /// if none of those fit). Falls back to the first of the batch.
-    fn pick_matching(&self, after: i64, genre: Option<String>, avoid: Vec<i64>, max_bpm: f64) -> Option<i64> {
+    fn pick_matching(
+        &self,
+        after: i64,
+        genre: Option<String>,
+        avoid: Vec<i64>,
+        max_bpm: f64,
+    ) -> Option<i64> {
         let cands = self.db.random_tracks(genre.as_deref(), &avoid, 40).ok()?;
         let first = *cands.first()?;
-        let Some(base) = self.tempo_of(after) else { return Some(first) };
-        let best = choose_match(&base, &cands, |id| self.db.tempo(id), |id| self.tempo_of(id));
-        Some(best.filter(|(g, _)| *g <= max_bpm).map(|(_, id)| id).unwrap_or(first))
+        let Some(base) = self.tempo_of(after) else {
+            return Some(first);
+        };
+        let best = choose_match(
+            &base,
+            &cands,
+            |id| self.db.tempo(id),
+            |id| self.tempo_of(id),
+        );
+        Some(
+            best.filter(|(g, _)| *g <= max_bpm)
+                .map(|(_, id)| id)
+                .unwrap_or(first),
+        )
     }
 
     /// Keep the engine's mix plan in step with what's playing and what's next.
@@ -501,7 +349,7 @@ impl Player {
                 return clear(&mut st);
             }
             // The song being decoded now: the last one ahead, else the audible one.
-            let Some(from) = status.upcoming.last().copied().or(status.current) else {
+            let Some(from) = status.upcoming.last().map(|q| q.id).or(status.current) else {
                 return clear(&mut st);
             };
             // With an empty queue, Auto-DJ picks its next song now, at a
@@ -558,7 +406,14 @@ impl Player {
     /// Beat grids for both songs (cached, else analysed now), then the plan.
     /// `checked`: verify a beat-match against the kicks and Beat This! (seconds
     /// of work); else just the plan from the saved grids.
-    fn make_plan(&self, from: i64, to: i64, style: MixStyle, max_bpm: f64, checked: bool) -> Option<crate::mix::MixPlan> {
+    fn make_plan(
+        &self,
+        from: i64,
+        to: i64,
+        style: MixStyle,
+        max_bpm: f64,
+        checked: bool,
+    ) -> Option<crate::mix::MixPlan> {
         use crate::mix;
         let info = |id: i64| -> Option<(Option<crate::analysis::Analysis>, f64, String)> {
             let (path, dur, _) = self.db.track_file(id).ok()??;
@@ -573,14 +428,24 @@ impl Player {
         if !checked {
             return mix::plan((from, a.as_ref(), da), (to, b.as_ref(), db), style, max_bpm);
         }
-        mix::plan_checked((from, a.as_ref(), da, pa), (to, b.as_ref(), db, pb), style, max_bpm).map(|p| p.0)
+        mix::plan_checked(
+            (from, a.as_ref(), da, pa),
+            (to, b.as_ref(), db, pb),
+            style,
+            max_bpm,
+        )
+        .map(|p| p.0)
     }
 
     /// Shuffle-play `ids` (at most `limit`). With DJ mixing on, the songs go in
     /// BPM order, slowest first, so each mixes into the next. Songs not yet
     /// analysed are held back while a background pass measures them, then all
     /// go into their places at once, so the queue never shuffles about.
-    pub fn shuffle_play(self: &Arc<Self>, mut ids: Vec<i64>, limit: Option<usize>) -> Result<(), String> {
+    pub fn shuffle_play(
+        self: &Arc<Self>,
+        mut ids: Vec<i64>,
+        limit: Option<usize>,
+    ) -> Result<(), String> {
         fastrand::shuffle(&mut ids);
         let limit = limit.unwrap_or(usize::MAX);
         if !self.lock().mix_on {
@@ -595,7 +460,8 @@ impl Player {
             fastrand::shuffle(&mut ids);
         }
         let key = |id: &i64| bpms.get(id).copied().flatten();
-        let (mut known, unknown): (Vec<i64>, Vec<i64>) = ids.into_iter().partition(|id| key(id).is_some());
+        let (mut known, unknown): (Vec<i64>, Vec<i64>) =
+            ids.into_iter().partition(|id| key(id).is_some());
         known.sort_by(|a, b| key(a).unwrap().total_cmp(&key(b).unwrap()));
         // Analysed but beatless songs (no usable tempo) go last.
         let (mut pending, beatless): (Vec<i64>, Vec<i64>) =
@@ -625,14 +491,16 @@ impl Player {
             let found = Mutex::new(Vec::new());
             std::thread::scope(|s| {
                 for _ in 0..4 {
-                    s.spawn(|| loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&id) = pending.get(i) else { return };
-                        if p.lock().shuffle_gen != round {
-                            return;
+                    s.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&id) = pending.get(i) else { return };
+                            if p.lock().shuffle_gen != round {
+                                return;
+                            }
+                            let bpm = p.tempo_of(id).as_ref().and_then(crate::mix::sort_bpm);
+                            found.lock().unwrap().push((id, bpm));
                         }
-                        let bpm = p.tempo_of(id).as_ref().and_then(crate::mix::sort_bpm);
-                        found.lock().unwrap().push((id, bpm));
                     });
                 }
             });
@@ -667,18 +535,18 @@ impl Player {
     }
 
     /// Track the audible track, keep history and play counts, broadcast state.
-    fn tick(self: &Arc<Self>) {
+    fn tick(self: &Arc<Self>, previous: &mut Option<PlayerState>) {
         let Some(e) = &self.engine else { return };
         let status = e.status();
         {
             let mut st = self.lock();
             if status.current != st.current {
-                if let Some(prev) = st.current {
-                    if !st.skip_history_once {
-                        st.history.push(prev);
-                        if st.history.len() > 200 {
-                            st.history.remove(0);
-                        }
+                if let Some(prev) = st.current
+                    && !st.skip_history_once
+                {
+                    st.history.push(prev);
+                    if st.history.len() > 200 {
+                        st.history.remove(0);
                     }
                 }
                 st.skip_history_once = false;
@@ -693,16 +561,45 @@ impl Player {
             // Auto-DJ picks its next song ahead (mixing does this itself) so
             // its loudness can be measured before it plays.
             let mut st = self.lock();
-            if !st.mix_on && st.auto_dj && st.level_on && st.queue.is_empty() && status.current.is_some() {
-                if let Some(id) = self.auto_pick(&st) {
-                    st.queue.push_back(QItem::plain(id));
-                }
+            if !st.mix_on
+                && st.auto_dj
+                && st.level_on
+                && st.queue.is_empty()
+                && status.current.is_some()
+                && let Some(id) = self.auto_pick(&st)
+            {
+                st.queue.push_back(QItem::plain(id));
             }
         }
-        let _ = self.app.emit("player://state", self.state());
+        let state = self.state();
+        if let Some(last) = previous {
+            let moved = last.position != state.position;
+            last.position = state.position;
+            if *last == state {
+                if moved {
+                    let _ = self
+                        .app
+                        .emit("player://position", (state.current, state.position));
+                }
+                return;
+            }
+        }
+        if self.app.emit("player://state", &state).is_ok() {
+            *previous = Some(state);
+        }
     }
 
     pub fn state(&self) -> PlayerState {
+        self.snapshot(None)
+    }
+
+    pub fn remote_state(&self) -> (PlayerState, Vec<Option<String>>) {
+        let mut owners = Vec::new();
+        let state = self.snapshot(Some(&mut owners));
+        (state, owners)
+    }
+
+    fn snapshot(&self, owners: Option<&mut Vec<Option<String>>>) -> PlayerState {
         let st = self.lock();
         let (status, paused, ok) = match &self.engine {
             Some(e) => (Some(e.status()), e.paused(), true),
@@ -710,15 +607,17 @@ impl Player {
         };
         let upcoming = status
             .as_ref()
-            .map(|s| s.upcoming.clone())
+            .map(|s| s.upcoming.as_slice())
             .unwrap_or_default();
         let locked = upcoming.len();
-        let mut queued_by: Vec<Option<String>> = vec![None; upcoming.len()];
-        let mut queue = upcoming;
-        queue.extend(st.queue.iter().map(|q| q.id));
-        queued_by.extend(st.queue.iter().map(|q| q.name.clone()));
+        let entries = upcoming.iter().chain(st.queue.iter());
+        if let Some(owners) = owners {
+            owners.extend(entries.clone().map(|q| q.guest.clone()));
+        }
+        let listed = self.db.copy_resolver();
+        let (queue, queued_by) = entries.map(|q| (listed(q.id), q.name.clone())).unzip();
         PlayerState {
-            current: status.as_ref().and_then(|s| s.current),
+            current: status.as_ref().and_then(|s| s.current).map(listed),
             queue,
             queued_by,
             locked,
@@ -793,51 +692,21 @@ impl Player {
         Ok(())
     }
 
-    /// Guest id per queue entry, aligned with `state().queue`.
-    pub fn queue_owners(&self) -> Vec<Option<String>> {
-        let locked = self
-            .engine
-            .as_ref()
-            .map(|e| e.status().upcoming.len())
-            .unwrap_or(0);
-        let st = self.lock();
-        let mut v = vec![None; locked];
-        v.extend(st.queue.iter().map(|q| q.guest.clone()));
-        v
-    }
-
     /// A guest adds one song to the end of the queue, within the party rules.
     pub fn enqueue_guest(&self, id: i64, guest: Guest) -> Result<(), String> {
         let e = self.engine()?;
+        let id = self.db.listed_copy(id);
         if self.db.track_file(id).ok().flatten().is_none() {
             return Err("That song is no longer in the library.".into());
         }
-        let status = e.status();
         {
             let mut st = self.lock();
-            if status.current == Some(id) {
+            let status = e.status();
+            let listed = self.db.copy_resolver();
+            if status.current.map(&listed) == Some(id) {
                 return Err("That song is playing right now.".into());
             }
-            if status.upcoming.contains(&id) || st.queue.iter().any(|q| q.id == id) {
-                return Err("That song is already in the queue.".into());
-            }
-            if let Some(limit) = guest.limit {
-                let mine = st
-                    .queue
-                    .iter()
-                    .filter(|q| q.guest.as_deref() == Some(&guest.id))
-                    .count();
-                if mine as u32 >= limit {
-                    return Err(format!(
-                        "You've got {mine} songs waiting. Add another when one of yours has played."
-                    ));
-                }
-            }
-            st.queue.push_back(QItem {
-                id,
-                guest: Some(guest.id),
-                name: guest.name,
-            });
+            queue::add_guest(&mut st.queue, &status.upcoming, id, guest, listed)?;
         }
         if self.idle() {
             e.set_paused(!self.may_play());
@@ -945,7 +814,9 @@ impl Player {
     /// Hold playback for a library scan (pausing what's playing), or carry
     /// on afterwards if something was playing or asked for.
     pub fn set_scanning(&self, on: bool) {
-        let Some(e) = self.engine.as_ref() else { return };
+        let Some(e) = self.engine.as_ref() else {
+            return;
+        };
         let mut st = self.lock();
         if on == st.scanning {
             return;
@@ -966,7 +837,10 @@ impl Player {
                     e.set_paused(false);
                 }
             }
-            log::info!("library scan done: playback {}", if resume { "resumed" } else { "stays paused" });
+            log::info!(
+                "library scan done: playback {}",
+                if resume { "resumed" } else { "stays paused" }
+            );
         }
         // The state goes out with the next 250 ms broadcast.
     }

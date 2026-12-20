@@ -251,7 +251,7 @@ fn tempo(o: &[f32], fps: f32) -> (f32, f32) {
     let ac: Vec<f32> = (0..=max_lag * 2).map(|lag| autocorr(o, lag)).collect();
     let half = |l: usize| {
         // ac at l/2, interpolated for odd lags.
-        if l % 2 == 0 {
+        if l.is_multiple_of(2) {
             ac[l / 2]
         } else {
             0.5 * (ac[l / 2] + ac[l / 2 + 1])
@@ -311,9 +311,14 @@ fn track_beats(o: &[f32], period: f32) -> Vec<usize> {
         let mut best = f32::MIN;
         let mut from = usize::MAX;
         if t >= lo {
-            for p in t.saturating_sub(hi)..=t - lo {
+            for (p, &previous) in score
+                .iter()
+                .enumerate()
+                .take(t - lo + 1)
+                .skip(t.saturating_sub(hi))
+            {
                 let d = ((t - p) as f32 / period).ln();
-                let v = score[p] - TIGHTNESS * d * d;
+                let v = previous - TIGHTNESS * d * d;
                 if v > best {
                     best = v;
                     from = p;
@@ -594,7 +599,10 @@ pub(crate) fn for_each_block(path: &Path, mut f: impl FnMut(u32, usize, &[f32]))
         mss,
         // Gapless, as playback decodes: else an MP3's encoder delay (~25 ms)
         // puts every beat that much late against what's heard.
-        &FormatOptions { enable_gapless: true, ..Default::default() },
+        &FormatOptions {
+            enable_gapless: true,
+            ..Default::default()
+        },
         &MetadataOptions::default(),
     )?;
     let mut format = probed.format;
@@ -613,17 +621,17 @@ pub(crate) fn for_each_block(path: &Path, mut f: impl FnMut(u32, usize, &[f32]))
     let mut skip_frames = 0u64;
     let mut out_frames = 0u64;
     let limit_frames = segment.map(|(start, end)| (end - start) * u64::from(rate) / 1000);
-    if let Some((start, _)) = segment.filter(|(start, _)| *start > 0) {
-        if let Ok(seeked) = format.seek(
+    if let Some((start, _)) = segment.filter(|(start, _)| *start > 0)
+        && let Ok(seeked) = format.seek(
             SeekMode::Accurate,
             SeekTo::Time {
                 time: Time::from(start as f64 / 1000.0),
                 track_id: Some(id),
             },
-        ) {
-            decoder.reset();
-            skip_frames = seeked.required_ts.saturating_sub(seeked.actual_ts);
-        }
+        )
+    {
+        decoder.reset();
+        skip_frames = seeked.required_ts.saturating_sub(seeked.actual_ts);
     }
     'outer: loop {
         let packet = match format.next_packet() {
@@ -683,21 +691,30 @@ pub mod beat_ai {
         if let Some(d) = std::env::var_os("JB_MODELS") {
             dirs.push(d.into());
         }
-        if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        if let Some(exe) = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|p| p.to_path_buf()))
+        {
             dirs.push(exe.join("models")); // Windows: installed beside the app
             dirs.push(exe.join("../Resources/models")); // macOS: JukeBox.app/Contents/Resources
         }
         if let Some(d) = option_env!("CARGO_MANIFEST_DIR") {
             dirs.push(PathBuf::from(d).join("models")); // dev builds
         }
-        dirs.into_iter().find(|d| d.join("beat_this.onnx").is_file() && d.join("mel_spectrogram.onnx").is_file())
+        dirs.into_iter().find(|d| {
+            d.join("beat_this.onnx").is_file() && d.join("mel_spectrogram.onnx").is_file()
+        })
     }
 
     fn tracker() -> &'static Option<Mutex<Tracker>> {
         static T: OnceLock<Option<Mutex<Tracker>>> = OnceLock::new();
         T.get_or_init(|| {
             let dir = models()?;
-            match BeatThis::new(&RtenRuntime, &dir.join("mel_spectrogram.onnx"), &dir.join("beat_this.onnx")) {
+            match BeatThis::new(
+                &RtenRuntime,
+                &dir.join("mel_spectrogram.onnx"),
+                &dir.join("beat_this.onnx"),
+            ) {
                 Ok(t) => Some(Mutex::new(t)),
                 Err(e) => {
                     log::warn!("beat tracker unavailable: {e:#}");
@@ -715,12 +732,22 @@ pub mod beat_ai {
     /// Two threads, so a mix being planned never starves playback or visuals.
     fn pool() -> Option<&'static rayon::ThreadPool> {
         static P: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-        P.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(2).thread_name(|i| format!("beat-ai-{i}")).build().ok())
-            .as_ref()
+        P.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .thread_name(|i| format!("beat-ai-{i}"))
+                .build()
+                .ok()
+        })
+        .as_ref()
     }
 
     /// Beats and downbeats (song seconds) in `secs` of a song from `start`.
-    pub fn track_clip(path: &std::path::Path, start: f64, secs: f64) -> Option<(Vec<f32>, Vec<f32>)> {
+    pub fn track_clip(
+        path: &std::path::Path,
+        start: f64,
+        secs: f64,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
         if !available() {
             return None;
         }
@@ -735,7 +762,11 @@ pub mod beat_ai {
     /// model's 20 ms frames by fitting a parabola through its scores.
     pub fn track(mono: &[f32], rate: u32) -> Option<(Vec<f32>, Vec<f32>)> {
         let t = tracker().as_ref()?;
-        let a = t.lock().unwrap_or_else(|e| e.into_inner()).analyze_audio(mono, rate).ok()?;
+        let a = t
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .analyze_audio(mono, rate)
+            .ok()?;
         let fine = |times: &[f32], logits: &[f32]| -> Vec<f32> {
             times
                 .iter()
@@ -746,7 +777,11 @@ pub mod beat_ai {
                     }
                     let (l, c, r) = (logits[i - 1], logits[i], logits[i + 1]);
                     let den = l - 2.0 * c + r;
-                    let d = if den < 0.0 { (0.5 * (l - r) / den).clamp(-0.5, 0.5) } else { 0.0 };
+                    let d = if den < 0.0 {
+                        (0.5 * (l - r) / den).clamp(-0.5, 0.5)
+                    } else {
+                        0.0
+                    };
                     (i as f32 + d) / FPS
                 })
                 .collect()
@@ -793,7 +828,7 @@ mod tests {
                 let bar = i / 4;
                 let kick = (-ph * 30.0).exp()
                     * (tau * 55.0 * ph).sin()
-                    * if i % 4 == 0 { 1.0 } else { 0.6 };
+                    * if i.is_multiple_of(4) { 1.0 } else { 0.6 };
                 let f = [220.0, 293.7, 246.9, 329.6][bar % 4];
                 let mut x = 0.6 * kick + 0.12 * (tau * f * t).sin();
                 if bar >= change {

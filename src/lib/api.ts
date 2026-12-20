@@ -2,144 +2,14 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type Album = {
-  id: number;
-  title: string;
-  artist: string;
-  year: number | null;
-  genre: string | null;
-  art: string | null;
-  colors: [string, string] | null;
-  addedAt: number;
-  trackCount: number;
-};
-
-export type Track = {
-  id: number;
-  title: string;
-  artist: string;
-  albumId: number;
-  genre: string;
-  year: number | null;
-  trackNo: number | null;
-  discNo: number | null;
-  duration: number;
-  hasLyrics: boolean;
-  isVideo: boolean;
-  playCount: number;
-  addedAt: number;
-};
-
-export type Playlist = {
-  id: number;
-  name: string;
-  updatedAt: number;
-  /** Songs available now, in order. */
-  trackIds: number[];
-  /** Songs whose files can't be found right now (offline share, moved). */
-  missing: number;
-};
-
-// Spotify: a separate source played through the user's own Spotify app
-// (Connect). Its data is fetched live and never stored by JukeBox.
-export type SpotifyStatus = {
-  clientId: string | null;
-  connected: boolean;
-  user: string | null;
-  userId: string | null;
-  redirectUri: string;
-  /** Signed in before in-app playback: sign in again to allow it. */
-  needsReconnect: boolean;
-};
-export type SpTrack = {
-  uri: string;
-  name: string;
-  artists: string;
-  album: string;
-  image: string | null;
-  duration: number;
-  /** Link back to Spotify, shown with its songs. */
-  url: string | null;
-  explicit: boolean;
-};
-export type SpPlaylist = { id: string; uri: string; name: string; image: string | null; total: number; ownerId: string; url: string | null };
-export type SpDevice = { id: string | null; name: string; kind: string; active: boolean };
-export type SpPlayback = { playing: boolean; device: string | null; track: SpTrack | null; position: number };
-export type Page<T> = { items: T[]; total: number; next: number | null };
-
-export type Source = { id: number; path: string; trackCount: number; label: string | null };
-export type Folder = { name: string; path: string; count: number; sampleId: number };
-export type FolderListing = { folders: Folder[]; trackIds: number[]; allIds: number[] };
-export type PlexStatus = { connected: boolean; user: string | null };
-export type PlexLibrary = { server: string; serverId: string; key: string; title: string; path: string; reachable: boolean };
-export type ScanStatus = { running: boolean; done: number; total: number; phase: string };
-
-export type PlayerState = {
-  current: number | null;
-  queue: number[];
-  /** Guest name per queue entry (null for host picks and Auto-DJ). */
-  queuedBy: (string | null)[];
-  locked: number;
-  playing: boolean;
-  volume: number;
-  position: number;
-  autoDj: boolean;
-  mix: boolean;
-  mixStyle: "blend" | "filter";
-  /** Songs further apart than this many BPM fade instead of beat-matching. */
-  mixBpm: number;
-  /** Songs whose tempo the background pass hasn't measured yet. */
-  tempoLeft: number;
-  audioOk: boolean;
-  /** A library scan is running; playback waits for it. */
-  scanning: boolean;
-  /** Songs are levelled to the same loudness. */
-  level: boolean;
-  /** Measured tempos are saved into the music files. */
-  saveTempo: boolean;
-};
-
-export type UpdateStatus = {
-  configured: boolean;
-  current: string;
-  checking: boolean;
-  available: string | null;
-  notes: string | null;
-  installing: boolean;
-  progress: number;
-  error: string | null;
-  lastChecked: number | null;
-};
-
-export type PartyState = {
-  active: boolean;
-  /** Host controls locked (party on, PIN not recently entered). */
-  locked: boolean;
-  unlockedSecs: number;
-  hasPin: boolean;
-  guestLimit: number;
-  idleSecs: number;
-  remoteUrl: string | null;
-  qrSvg: string | null;
-};
-
-export type LookupStatus = {
-  enabled: boolean;
-  running: boolean;
-  done: number;
-  total: number;
-  phase: string;
-  missingGenre: number;
-  missingArt: number;
-  foundGenres: number;
-  foundArt: number;
-};
+import type { Source, FolderListing, Playlist, ScanStatus, LookupStatus, PartyState, PlayerState, UpdateStatus, PlexStatus, PlexLibrary, SpotifyStatus, SpTrack, SpPlaylist, SpDevice, SpPlayback, Page, Snapshot } from "./bindings";
+export type * from "./bindings";
 
 export const api = {
   /** Beat grid and sections (analysed once per track, then cached). */
   trackAnalysis: (trackId: number) =>
     invoke<string | null>("track_analysis", { trackId }).then((j) => (j ? JSON.parse(j) : null)),
-  snapshot: () => invoke<{ albums: Album[]; tracks: Track[] }>("library_snapshot"),
+  snapshot: (after?: number) => invoke<Snapshot>("library_snapshot", { after: after ?? null }),
   sources: () => invoke<Source[]>("list_sources"),
   browseFolder: (path: string) => invoke<FolderListing>("browse_folder", { path }),
   addSource: (path: string) => invoke<void>("add_source", { path }),
@@ -231,6 +101,8 @@ export const api = {
 export const on = {
   playerState: (f: (s: PlayerState) => void): Promise<UnlistenFn> =>
     listen<PlayerState>("player://state", (e) => f(e.payload)),
+  position: (f: (track: number | null, position: number) => void) =>
+    listen<[number | null, number]>("player://position", (e) => f(...e.payload)),
   playerError: (f: (e: { trackId: number; message: string }) => void) =>
     listen<{ trackId: number; message: string }>("player://error", (e) => f(e.payload)),
   libraryChanged: (f: () => void) => listen("library://changed", () => f()),

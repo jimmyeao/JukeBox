@@ -132,10 +132,11 @@ pub fn parse(text: &str, audio_len_ms: u64) -> Option<CueSheet> {
             let mut p = rest.split_whitespace();
             let idx = p.next().and_then(|n| n.parse::<u32>().ok());
             let at = p.next().and_then(cue_time);
-            if in_track && idx == Some(1) {
-                if let (Some(t), Some(at)) = (cur.as_mut(), at) {
-                    t.start_ms = at;
-                }
+            if in_track
+                && idx == Some(1)
+                && let (Some(t), Some(at)) = (cur.as_mut(), at)
+            {
+                t.start_ms = at;
             }
             continue;
         }
@@ -178,13 +179,17 @@ pub fn read_sheet(path: &Path, audio_len_ms: u64) -> Option<CueSheet> {
     // a BOM. Lossy UTF-8 covers the first two well enough for titles.
     let text = if bytes.starts_with(&[0xff, 0xfe]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
     } else if bytes.starts_with(&[0xfe, 0xff]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)

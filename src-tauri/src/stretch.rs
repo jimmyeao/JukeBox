@@ -13,7 +13,13 @@ unsafe extern "C" {
     fn jb_stretch_free(s: *mut Raw);
     fn jb_stretch_input_latency(s: *const Raw) -> c_int;
     fn jb_stretch_output_latency(s: *const Raw) -> c_int;
-    fn jb_stretch_process(s: *mut Raw, inp: *const *const f32, in_len: c_int, out: *const *mut f32, out_len: c_int);
+    fn jb_stretch_process(
+        s: *mut Raw,
+        inp: *const *const f32,
+        in_len: c_int,
+        out: *const *mut f32,
+        out_len: c_int,
+    );
     fn jb_stretch_flush(s: *mut Raw, out: *const *mut f32, out_len: c_int);
 }
 
@@ -50,7 +56,15 @@ impl Stretch {
         out[1].resize(b + out_len, 0.0);
         let inp = [l.as_ptr(), r.as_ptr()];
         let o = [out[0][a..].as_mut_ptr(), out[1][b..].as_mut_ptr()];
-        unsafe { jb_stretch_process(self.s, inp.as_ptr(), n as c_int, o.as_ptr(), out_len as c_int) };
+        unsafe {
+            jb_stretch_process(
+                self.s,
+                inp.as_ptr(),
+                n as c_int,
+                o.as_ptr(),
+                out_len as c_int,
+            )
+        };
     }
 
     /// The tail still inside (the input has ended), appended to `out`.

@@ -23,6 +23,7 @@ struct St {
     guest_limit: u32,
     idle_secs: u32,
     unlocked_until: Option<Instant>,
+    session: Option<String>,
     remote_url: Option<String>,
     qr_svg: Option<String>,
     failed: u32,
@@ -30,6 +31,30 @@ struct St {
 }
 
 impl St {
+    fn start_pin(&self, pin: Option<&str>) -> Result<Option<String>, String> {
+        if self.active {
+            return Err("A party is already running.".into());
+        }
+        match (self.pin_hash.is_some(), pin) {
+            (true, Some(_)) => Err("Unlock host controls to change the PIN.".into()),
+            (true, None) => Ok(None),
+            (false, Some(p)) if valid_pin(p) => Ok(Some(hash_pin(p))),
+            _ => Err("Set a 4-digit host PIN before starting the party.".into()),
+        }
+    }
+
+    fn authorised(&self, session: &str) -> bool {
+        self.active && self.session.as_deref() == Some(session)
+    }
+
+    fn end(&mut self) {
+        self.active = false;
+        self.unlocked_until = None;
+        self.remote_url = None;
+        self.qr_svg = None;
+        self.session = None;
+    }
+
     /// Check a PIN, with a lockout after repeated wrong guesses.
     fn check_pin(&mut self, pin: &str) -> Result<(), String> {
         if let Some(t) = self.cooldown_until {
@@ -55,6 +80,7 @@ impl St {
     }
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PartyState {
@@ -97,6 +123,7 @@ impl Party {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60),
             unlocked_until: None,
+            session: None,
             remote_url: None,
             qr_svg: None,
             failed: 0,
@@ -157,8 +184,29 @@ impl Party {
         }
     }
 
-    pub fn set_remote(&self, url: String, qr_svg: String) {
+    pub fn accepts(&self, session: &str) -> bool {
+        self.lock_st().authorised(session)
+    }
+
+    // Check and enqueue under the same lock so a request cannot cross parties.
+    pub fn with_guest_session(
+        &self,
+        session: &str,
+        add: impl FnOnce(u32) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let st = self.lock_st();
+        if !st.authorised(session) {
+            return Err("The party has ended.".into());
+        }
+        add(st.guest_limit)
+    }
+
+    pub fn set_remote(&self, session: String, url: String, qr_svg: String) {
         let mut st = self.lock_st();
+        if !st.active || st.session.is_some() {
+            return;
+        }
+        st.session = Some(session);
         st.remote_url = Some(url);
         st.qr_svg = Some(qr_svg);
         drop(st);
@@ -168,16 +216,9 @@ impl Party {
     /// Start the party. The first time, `pin` sets the host PIN.
     pub fn start(&self, pin: Option<String>) -> Result<(), String> {
         let mut st = self.lock_st();
-        if let Some(p) = pin {
-            if !valid_pin(&p) {
-                return Err("The PIN needs to be 4 digits.".into());
-            }
-            let h = hash_pin(&p);
-            self.db.set_setting("party_pin", &h);
-            st.pin_hash = Some(h);
-        }
-        if st.pin_hash.is_none() {
-            return Err("Set a 4-digit host PIN before starting the party.".into());
+        if let Some(hash) = st.start_pin(pin.as_deref())? {
+            self.db.set_setting("party_pin", &hash);
+            st.pin_hash = Some(hash);
         }
         st.active = true;
         st.unlocked_until = None;
@@ -190,8 +231,7 @@ impl Party {
     pub fn stop(&self, pin: &str) -> Result<(), String> {
         let mut st = self.lock_st();
         st.check_pin(pin)?;
-        st.active = false;
-        st.unlocked_until = None;
+        st.end();
         self.db.set_setting("party_active", "0");
         drop(st);
         self.changed();
@@ -227,13 +267,21 @@ impl Party {
     }
 
     pub fn change_pin(&self, pin: &str) -> Result<(), String> {
-        self.require_host()?;
+        let mut st = self.lock_st();
+        if !st.active
+            || !st
+                .unlocked_until
+                .is_some_and(|until| until > Instant::now())
+        {
+            return Err(HOST_ONLY.into());
+        }
         if !valid_pin(pin) {
             return Err("The PIN needs to be 4 digits.".into());
         }
         let h = hash_pin(pin);
         self.db.set_setting("party_pin", &h);
-        self.lock_st().pin_hash = Some(h);
+        st.pin_hash = Some(h);
+        drop(st);
         self.changed();
         Ok(())
     }
@@ -250,6 +298,7 @@ mod tests {
             guest_limit: 3,
             idle_secs: 60,
             unlocked_until: None,
+            session: None,
             remote_url: None,
             qr_svg: None,
             failed: 0,
@@ -267,6 +316,28 @@ mod tests {
         assert!(s.check_pin("0000").unwrap_err().starts_with("Too many"));
         // Even the right PIN is refused during the cooldown.
         assert!(s.check_pin("1234").unwrap_err().starts_with("Too many"));
+    }
+
+    #[test]
+    fn starts_cannot_replace_pins_or_reuse_remote_sessions() {
+        let mut party = st();
+        assert!(party.start_pin(None).is_err());
+        party.session = Some("first".into());
+        assert!(party.authorised("first"));
+        party.end();
+        assert!(!party.authorised("first"));
+        assert!(party.start_pin(Some("5555")).is_err());
+        assert_eq!(party.start_pin(None).unwrap(), None);
+        party.active = true;
+        party.session = Some("second".into());
+        assert!(!party.authorised("first"));
+        party.end();
+        party.pin_hash = None;
+        assert!(party.start_pin(None).is_err());
+        assert_eq!(
+            party.start_pin(Some("5555")).unwrap(),
+            Some(hash_pin("5555"))
+        );
     }
 
     #[test]

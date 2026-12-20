@@ -207,10 +207,10 @@ pub fn folder_cover(dir: &Path) -> Option<PathBuf> {
             .and_then(|x| x.to_str())
             .unwrap_or("")
             .to_lowercase();
-        if let Some(rank) = NAMES.iter().position(|n| stem == *n) {
-            if best.as_ref().is_none_or(|(r, _)| rank < *r) {
-                best = Some((rank, p));
-            }
+        if let Some(rank) = NAMES.iter().position(|n| stem == *n)
+            && best.as_ref().is_none_or(|(r, _)| rank < *r)
+        {
+            best = Some((rank, p));
         }
     }
     best.map(|(_, p)| p)

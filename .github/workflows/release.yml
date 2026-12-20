@@ -49,9 +49,11 @@ jobs:
         shell: bash
         run: bash scripts/fetch-models.sh
 
+      - uses: ./.github/actions/audio-fixtures
+      - run: npm test
       - name: Test
         working-directory: src-tauri
-        run: cargo test --lib
+        run: cargo test --lib --locked
 
       - name: Prepare Apple notarization key
         if: matrix.os == 'macos-latest'

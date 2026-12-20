@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -22,6 +22,7 @@ pub const AUDIO_EXT: &[&str] = &[
 ];
 pub const VIDEO_EXT: &[&str] = &["mp4", "m4v", "mkv", "webm", "mov"];
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanStatus {
@@ -29,13 +30,21 @@ pub struct ScanStatus {
     pub done: usize,
     pub total: usize,
     pub phase: String,
+    pub warning: Option<String>,
+}
+
+#[derive(Default, PartialEq)]
+enum ScanWorker {
+    #[default]
+    Idle,
+    Running,
+    RescanRequested,
 }
 
 pub struct Library {
     pub db: Arc<Db>,
     pub art: Arc<ArtCache>,
-    running: AtomicBool,
-    again: AtomicBool,
+    worker: Mutex<ScanWorker>,
     status: Mutex<ScanStatus>,
 }
 
@@ -47,20 +56,24 @@ impl Library {
         let lib = Arc::downgrade(self);
         std::thread::Builder::new()
             .name("folder-watch".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
-                let Some(lib) = lib.upgrade() else { return };
-                if lib.running.load(Ordering::SeqCst) {
-                    continue; // the scan checks for itself
-                }
-                let Ok(sources) = lib.db.sources() else { continue };
-                let mut changed = false;
-                for s in sources.iter().filter(|s| !crate::plex::is_plex(&s.path)) {
-                    let ok = Path::new(&s.path).is_dir();
-                    changed |= lib.db.set_source_offline(s.id, !ok).unwrap_or(false);
-                }
-                if changed && lib.db.mark_duplicates().is_ok() {
-                    let _ = app.emit("library://changed", ());
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    let Some(lib) = lib.upgrade() else { return };
+                    if *lib.worker.lock().unwrap() != ScanWorker::Idle {
+                        continue; // the scan checks for itself
+                    }
+                    let Ok(sources) = lib.db.sources() else {
+                        continue;
+                    };
+                    let mut changed = false;
+                    for s in sources.iter().filter(|s| !crate::plex::is_plex(&s.path)) {
+                        let ok = Path::new(&s.path).is_dir();
+                        changed |= lib.db.set_source_offline(s.id, !ok).unwrap_or(false);
+                    }
+                    if changed && lib.db.mark_duplicates().is_ok() {
+                        let _ = app.emit("library://changed", ());
+                    }
                 }
             })
             .ok();
@@ -70,8 +83,7 @@ impl Library {
         Self {
             db,
             art,
-            running: AtomicBool::new(false),
-            again: AtomicBool::new(false),
+            worker: Mutex::default(),
             status: Mutex::default(),
         }
     }
@@ -88,9 +100,13 @@ impl Library {
     /// Start a background scan of every source. If one is already running,
     /// it will run once more when it finishes.
     pub fn scan(self: &Arc<Self>, app: AppHandle) {
-        if self.running.swap(true, Ordering::SeqCst) {
-            self.again.store(true, Ordering::SeqCst);
-            return;
+        {
+            let mut worker = self.worker.lock().unwrap();
+            if *worker != ScanWorker::Idle {
+                *worker = ScanWorker::RescanRequested;
+                return;
+            }
+            *worker = ScanWorker::Running;
         }
         let me = self.clone();
         let hold = |app: &AppHandle, on: bool| {
@@ -101,15 +117,30 @@ impl Library {
         std::thread::spawn(move || {
             hold(&app, true);
             loop {
-                if let Err(e) = me.scan_all(&app) {
+                let mut warnings = Vec::new();
+                if let Err(e) = me.scan_all(&app, &mut warnings) {
+                    warnings.push(format!("Scan stopped early. {e}"));
                     log::error!("scan failed: {e:#}");
                 }
-                if !me.again.swap(false, Ordering::SeqCst) {
-                    me.running.store(false, Ordering::SeqCst);
-                    me.set_status(&app, ScanStatus::default());
+                // Final status and playback must be settled before a new
+                // worker can start. Never lose a rescan at the handoff.
+                let mut worker = me.worker.lock().unwrap();
+                if *worker == ScanWorker::RescanRequested {
+                    *worker = ScanWorker::Running;
+                    continue;
+                }
+                {
+                    me.set_status(
+                        &app,
+                        ScanStatus {
+                            warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+                            ..Default::default()
+                        },
+                    );
                     let _ = app.emit("library://changed", ());
                     let _ = app.emit("library://scan-done", ());
                     hold(&app, false);
+                    *worker = ScanWorker::Idle;
                     break;
                 }
             }
@@ -117,7 +148,13 @@ impl Library {
     }
 
     /// A Plex music library: read it from the server, store what changed.
-    fn scan_plex(&self, app: &AppHandle, src_id: i64, path: &str) -> anyhow::Result<()> {
+    fn scan_plex(
+        &self,
+        app: &AppHandle,
+        src_id: i64,
+        path: &str,
+        warnings: &mut Vec<String>,
+    ) -> anyhow::Result<()> {
         let plex = crate::plex::get().ok_or_else(|| anyhow::anyhow!("Plex isn't set up"))?;
         let label = plex.label(path).unwrap_or_else(|| "Plex".into());
         let status = |done, total| {
@@ -128,6 +165,7 @@ impl Library {
                     done,
                     total,
                     phase: format!("Reading {label}"),
+                    warning: None,
                 },
             )
         };
@@ -137,6 +175,7 @@ impl Library {
         let (recs, seen) = match plex.read_library(path, &index, &self.art, status) {
             Ok(x) => x,
             Err(e) => {
+                warnings.push(format!("{label} is unavailable. Its library was kept."));
                 log::warn!("Plex library {path}: {e:#}");
                 if self.db.set_source_offline(src_id, true)? {
                     self.db.mark_duplicates()?;
@@ -147,23 +186,18 @@ impl Library {
         };
         self.db.set_source_offline(src_id, false)?;
         let seen: std::collections::HashSet<String> = seen.into_iter().collect();
-        let removed: Vec<i64> = index
-            .iter()
-            .filter(|(k, _)| !seen.contains(*k))
-            .map(|(_, v)| v.0)
-            .collect();
+        let removed = removals(&index, &seen, true);
         self.db.write_batch(src_id, &[], &removed)?;
         for chunk in recs.chunks(500) {
             self.db.write_batch(src_id, chunk, &[])?;
-            let _ = app.emit("library://changed", ());
         }
         Ok(())
     }
 
-    fn scan_all(&self, app: &AppHandle) -> anyhow::Result<()> {
+    fn scan_all(&self, app: &AppHandle, warnings: &mut Vec<String>) -> anyhow::Result<()> {
         for src in self.db.sources()? {
             if crate::plex::is_plex(&src.path) {
-                self.scan_plex(app, src.id, &src.path)?;
+                self.scan_plex(app, src.id, &src.path, warnings)?;
                 continue;
             }
             self.set_status(
@@ -174,7 +208,7 @@ impl Library {
                     ..Default::default()
                 },
             );
-            let files = walk(Path::new(&src.path));
+            let (files, complete) = walk(Path::new(&src.path));
             let index = self.db.track_index(src.id)?;
             let mut seen = std::collections::HashSet::new();
             let mut todo = Vec::new();
@@ -215,15 +249,15 @@ impl Library {
             // A missing root (NAS offline) must not wipe the library.
             let root_ok = Path::new(&src.path).is_dir();
             self.db.set_source_offline(src.id, !root_ok)?;
-            let removed: Vec<i64> = if root_ok {
-                index
-                    .iter()
-                    .filter(|(k, _)| !seen.contains(*k))
-                    .map(|(_, v)| v.0)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // An accessible root says nothing about a failed subtree. Defer
+            // deletions for this entire source until the next complete walk.
+            if !complete || !root_ok {
+                warnings.push(format!(
+                    "Could not scan all of {}. Existing tracks were kept.",
+                    src.path
+                ));
+            }
+            let removed = removals(&index, &seen, root_ok && complete);
 
             let total = todo.len();
             let done = AtomicUsize::new(0);
@@ -246,9 +280,9 @@ impl Library {
                         done: done.load(Ordering::Relaxed),
                         total,
                         phase: format!("Reading tags in {}", src.path),
+                        warning: None,
                     },
                 );
-                let _ = app.emit("library://changed", ());
             }
             let cue_writes: Vec<TrackRecord> = cue_recs
                 .into_iter()
@@ -260,7 +294,6 @@ impl Library {
                 .collect();
             for chunk in cue_writes.chunks(500) {
                 self.db.write_batch(src.id, chunk, &[])?;
-                let _ = app.emit("library://changed", ());
             }
         }
         self.db.normalise_genres(normalise_genre)?;
@@ -269,11 +302,31 @@ impl Library {
     }
 }
 
-fn walk(root: &Path) -> Vec<(PathBuf, i64, i64)> {
-    walkdir::WalkDir::new(root)
+fn removals(
+    index: &HashMap<String, (i64, i64, i64)>,
+    seen: &std::collections::HashSet<String>,
+    complete: bool,
+) -> Vec<i64> {
+    if !complete {
+        return Vec::new();
+    }
+    index
+        .iter()
+        .filter(|(k, _)| !seen.contains(*k))
+        .map(|(_, v)| v.0)
+        .collect()
+}
+
+fn walk(root: &Path) -> (Vec<(PathBuf, i64, i64)>, bool) {
+    let complete = std::cell::Cell::new(true);
+    let failed = |e: walkdir::Error| {
+        complete.set(false);
+        log::warn!("incomplete scan root={root:?} error={e}");
+    };
+    let files = walkdir::WalkDir::new(root)
         .follow_links(true)
         .into_iter()
-        .filter_map(|e| e.ok())
+        .filter_map(|e| e.map_err(failed).ok())
         .filter(|e| e.file_type().is_file())
         .filter(|e| {
             let n = e.file_name().to_string_lossy();
@@ -287,7 +340,7 @@ fn walk(root: &Path) -> Vec<(PathBuf, i64, i64)> {
             {
                 return None;
             }
-            let md = e.metadata().ok()?;
+            let md = e.metadata().map_err(failed).ok()?;
             let mtime = md
                 .modified()
                 .ok()
@@ -296,7 +349,8 @@ fn walk(root: &Path) -> Vec<(PathBuf, i64, i64)> {
                 .unwrap_or(0);
             Some((e.into_path(), mtime, md.len() as i64))
         })
-        .collect()
+        .collect();
+    (files, complete.get())
 }
 
 /// A file's modified time (seconds) and size, as the scan records them.
@@ -465,16 +519,16 @@ fn read_track(
         has_lyrics = path.with_extension("lrc").exists();
     }
 
-    if picture.is_none() {
-        if let Some(dir) = path.parent() {
-            let cover = {
-                let mut c = covers.lock().unwrap();
-                c.entry(dir.to_path_buf())
-                    .or_insert_with(|| art::folder_cover(dir))
-                    .clone()
-            };
-            picture = cover.and_then(|p| std::fs::read(p).ok());
-        }
+    if picture.is_none()
+        && let Some(dir) = path.parent()
+    {
+        let cover = {
+            let mut c = covers.lock().unwrap();
+            c.entry(dir.to_path_buf())
+                .or_insert_with(|| art::folder_cover(dir))
+                .clone()
+        };
+        picture = cover.and_then(|p| std::fs::read(p).ok());
     }
     let art = picture.as_deref().and_then(|b| art.ensure(b));
 
@@ -597,10 +651,10 @@ pub fn split_stem(stem: &str) -> (Option<String>, String) {
 pub fn normalise_genre(g: &str) -> String {
     let g = g.trim().trim_matches('\0');
     let n = g.trim_start_matches('(').split(')').next().unwrap_or("");
-    if let Ok(i) = n.parse::<usize>() {
-        if let Some(name) = lofty::id3::v1::GENRES.get(i) {
-            return name.to_string();
-        }
+    if let Ok(i) = n.parse::<usize>()
+        && let Some(name) = lofty::id3::v1::GENRES.get(i)
+    {
+        return name.to_string();
     }
     let first = g
         .split(['/', ';', ',', '|', '\0'])
@@ -647,10 +701,10 @@ pub fn lyrics(path: &str) -> Option<String> {
         return None; // Plex songs: online lyrics only
     }
     let p = Path::new(path);
-    if let Ok(s) = std::fs::read_to_string(p.with_extension("lrc")) {
-        if !s.trim().is_empty() {
-            return Some(s);
-        }
+    if let Ok(s) = std::fs::read_to_string(p.with_extension("lrc"))
+        && !s.trim().is_empty()
+    {
+        return Some(s);
     }
     let tf = Probe::open(p)
         .ok()?
@@ -662,229 +716,4 @@ pub fn lyrics(path: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture(name: &str) -> Option<PathBuf> {
-        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
-            .join(name);
-        p.exists().then_some(p)
-    }
-
-    fn write_wav(path: &Path, rate: u32, secs: f32) {
-        let frames = (rate as f32 * secs) as usize;
-        let mut data = Vec::new();
-        for i in 0..frames {
-            let v =
-                ((i as f32 / rate as f32 * 440.0 * std::f32::consts::TAU).sin() * 12000.0) as i16;
-            data.extend_from_slice(&v.to_le_bytes());
-        }
-        let mut out = Vec::new();
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
-        out.extend_from_slice(b"WAVEfmt ");
-        out.extend_from_slice(&16u32.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&rate.to_le_bytes());
-        out.extend_from_slice(&(rate * 2).to_le_bytes());
-        out.extend_from_slice(&2u16.to_le_bytes());
-        out.extend_from_slice(&16u16.to_le_bytes());
-        out.extend_from_slice(b"data");
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(&data);
-        std::fs::write(path, out).unwrap();
-    }
-
-    #[test]
-    fn cue_sheet_expands_a_long_file_into_tracks() {
-        let dir = std::env::temp_dir().join(format!("jukebox-cue-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let audio = dir.join("mix.wav");
-        write_wav(&audio, 8000, 3.0);
-        std::fs::write(
-            dir.join("mix.cue"),
-            r#"PERFORMER "DJ Test"
-TITLE "The Mix"
-REM GENRE "house"
-FILE "./mix.wav" WAVE
-  TRACK 01 AUDIO
-    TITLE "One"
-    PERFORMER "Artist A"
-    INDEX 01 00:00:00
-  TRACK 02 AUDIO
-    TITLE "Two"
-    INDEX 01 00:01:00
-  TRACK 03 AUDIO
-    TITLE "Three"
-    INDEX 01 00:02:00
-"#,
-        )
-        .unwrap();
-        let art = ArtCache::new(dir.join("art"));
-        let (base, recs) = expand_cue(&dir.join("mix.cue"), 10, 100, &art, &Mutex::default())
-            .expect("cue expands");
-        assert_eq!(base, audio.to_string_lossy());
-        assert_eq!(recs.len(), 3);
-        assert_eq!(recs[0].title, "One");
-        assert_eq!(recs[0].artist, "Artist A");
-        assert_eq!(recs[0].album, "The Mix");
-        assert_eq!(recs[0].genre, "House");
-        assert_eq!(recs[0].duration_ms, 1000);
-        assert_eq!(recs[1].duration_ms, 1000);
-        assert_eq!(recs[2].duration_ms, 1000);
-        assert!(recs[0].path.contains("#cue=1-0-1000"));
-        assert_eq!(recs[1].track_no, Some(2));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn reads_tags_art_and_lyrics() {
-        let Some(p) = fixture("tagged.flac") else {
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("jukebox-art-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let art = ArtCache::new(dir.clone());
-        let r = read_track(&p, 0, 0, &art, &Mutex::default()).expect("readable");
-        assert_eq!(r.title, "Test Title");
-        assert_eq!(r.artist, "Test Artist");
-        assert_eq!(r.album, "Test Album");
-        assert_eq!(r.album_artist, "Test Album Artist");
-        assert_eq!(r.genre, "Electronic");
-        assert_eq!(r.year, Some(2021));
-        assert_eq!(r.track_no, Some(3));
-        assert!(
-            (r.duration_ms - 3000).abs() < 20,
-            "duration {}",
-            r.duration_ms
-        );
-        assert!(r.has_lyrics);
-        let (hash, colors) = r.art.expect("cover art");
-        assert!(art.path_for(&hash).exists());
-        assert!(colors.iter().all(|c| c.starts_with('#') && c.len() == 7));
-        assert_eq!(
-            lyrics(&r.path).as_deref().map(str::trim),
-            Some("line one\nline two")
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn untagged_file_falls_back_and_finds_lrc() {
-        let Some(p) = fixture("synced.flac") else {
-            return;
-        };
-        let art = ArtCache::new(std::env::temp_dir());
-        let r = read_track(&p, 0, 0, &art, &Mutex::default()).unwrap();
-        assert_eq!(r.title, "synced");
-        assert_eq!(r.artist, "Unknown artist");
-        assert_eq!(r.album, "fixtures"); // folder name
-        assert!(r.has_lyrics, "sidecar .lrc not detected");
-        assert!(lyrics(&r.path).unwrap().contains("[00:01.00]second"));
-    }
-
-    #[test]
-    fn genres_are_tidied() {
-        assert_eq!(normalise_genre("(17)"), "Rock");
-        assert_eq!(normalise_genre("Electronic/Dance"), "Electronic");
-        assert_eq!(normalise_genre("house, vocal house"), "House");
-        assert_eq!(normalise_genre("pop, pop dance"), "Pop");
-        assert_eq!(normalise_genre("trance"), "Trance");
-        assert_eq!(normalise_genre("TRANCE"), "Trance");
-        assert_eq!(normalise_genre("UK GARAGE"), "UK Garage");
-        assert_eq!(normalise_genre("R&B"), "R&B");
-        assert_eq!(normalise_genre("dance-pop"), "Dance-Pop");
-        assert_eq!(normalise_genre("Drum & Bass"), "Drum & Bass");
-        assert_eq!(normalise_genre("00s House"), "00s House");
-        assert_eq!(normalise_genre("  Electro "), "Electro");
-        assert_eq!(normalise_genre(""), UNKNOWN_GENRE);
-        assert_eq!(normalise_genre("Other"), UNKNOWN_GENRE);
-        assert_eq!(normalise_genre("Unknown Genre"), UNKNOWN_GENRE);
-        // idempotent: cleaning a clean value changes nothing
-        for g in [
-            "House",
-            "UK Garage",
-            "Dance-Pop",
-            UNKNOWN_GENRE,
-            "00s House",
-            "R&B",
-        ] {
-            assert_eq!(normalise_genre(g), g);
-        }
-    }
-
-    #[test]
-    fn damaged_covers_are_detected() {
-        use image::{DynamicImage, Rgb, RgbImage};
-        let mut cut = RgbImage::from_pixel(100, 100, Rgb([128, 128, 128]));
-        for x in 0..100 {
-            for y in 0..10 {
-                cut.put_pixel(x, y, Rgb([30, 60, 200]));
-            }
-        }
-        assert!(crate::art::looks_truncated(&DynamicImage::ImageRgb8(cut)));
-        let mut fine = RgbImage::from_pixel(100, 100, Rgb([128, 128, 128]));
-        fine.put_pixel(50, 95, Rgb([255, 0, 0]));
-        for x in 0..100 {
-            fine.put_pixel(x, 90, Rgb([20, 20, 20]));
-        }
-        assert!(!crate::art::looks_truncated(&DynamicImage::ImageRgb8(fine)));
-    }
-
-    #[test]
-    fn untagged_file_names_are_split() {
-        let c = |s: &str| split_stem(s);
-        assert_eq!(
-            c("Swedish House Mafia feat Tinie Tempah - Miami 2 Ibiza (Instrumental)"),
-            (
-                Some("Swedish House Mafia feat Tinie Tempah".into()),
-                "Miami 2 Ibiza (Instrumental)".into()
-            )
-        );
-        assert_eq!(
-            c("01 - Daft Punk - One More Time"),
-            (Some("Daft Punk".into()), "One More Time".into())
-        );
-        assert_eq!(c("07. Teardrop"), (None, "Teardrop".into()));
-        assert_eq!(
-            c("2 Unlimited - No Limit"),
-            (Some("2 Unlimited".into()), "No Limit".into())
-        );
-        assert_eq!(
-            c("50 Cent - In Da Club"),
-            (Some("50 Cent".into()), "In Da Club".into())
-        );
-        assert_eq!(
-            c("808 State - Pacific"),
-            (Some("808 State".into()), "Pacific".into())
-        );
-        assert_eq!(
-            c("Moby_-_Porcelain"),
-            (Some("Moby".into()), "Porcelain".into())
-        );
-        assert_eq!(c("1999"), (None, "1999".into()));
-        assert_eq!(c("Song-Title"), (None, "Song-Title".into()));
-        assert_eq!(
-            c("Alexandra Stan - Get Back Asap (Extended Mix) - 5A - 128"),
-            (
-                Some("Alexandra Stan".into()),
-                "Get Back Asap (Extended Mix)".into()
-            )
-        );
-        assert_eq!(
-            c("Edward Maya - Stereo Love - 12A - 127"),
-            (Some("Edward Maya".into()), "Stereo Love".into())
-        );
-        assert_eq!(
-            c("Artist - Title - F#m - 124"),
-            (Some("Artist".into()), "Title".into())
-        );
-        // A numeric title is kept when it's all that's left.
-        assert_eq!(
-            c("Taylor Swift - 22"),
-            (Some("Taylor Swift".into()), "22".into())
-        );
-    }
-}
+mod tests;

@@ -1,0 +1,16 @@
+name: Generate audio fixtures
+description: Install FFmpeg if needed and create the offline playback test inputs
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+          choco install ffmpeg -y --no-progress
+        }
+    - if: runner.os == 'macOS'
+      shell: bash
+      run: command -v ffmpeg || brew install ffmpeg
+    - shell: bash
+      run: bash scripts/make-fixtures.sh

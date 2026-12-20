@@ -43,6 +43,7 @@ impl std::error::Error for Busy {}
 /// Re-check misses after this many days (MusicBrainz keeps growing).
 const RECHECK_DAYS: i64 = 30;
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LookupStatus {
@@ -252,15 +253,14 @@ impl Lookup {
                 return Ok(()); // cancelled
             };
             let mut found = false;
-            if let Some(rg) = &rg {
-                if let Some(bytes) = mb.front_cover(rg)? {
-                    if let Some((hash, colors)) = self.lib.art.ensure(&bytes) {
-                        self.db().fill_album_art(*id, &hash, &colors)?;
-                        found = true;
-                        self.set(app, |s| s.found_art += 1);
-                        let _ = app.emit("library://changed", ());
-                    }
-                }
+            if let Some(rg) = &rg
+                && let Some(bytes) = mb.front_cover(rg)?
+                && let Some((hash, colors)) = self.lib.art.ensure(&bytes)
+            {
+                self.db().fill_album_art(*id, &hash, &colors)?;
+                found = true;
+                self.set(app, |s| s.found_art += 1);
+                let _ = app.emit("library://changed", ());
             }
             self.db().cache_album(*id, rg.as_deref(), found)?;
         }
@@ -380,12 +380,11 @@ impl Client {
                 escape(&t),
                 escape(artist)
             );
-            if let Some(res) = self.mb("release-group", &[("query", &q), ("limit", "5")])? {
-                if let Some(id) =
+            if let Some(res) = self.mb("release-group", &[("query", &q), ("limit", "5")])?
+                && let Some(id) =
                     best_match(&res["release-groups"], &t, |r| r["title"].as_str(), 90)
-                {
-                    return Ok(Some(id));
-                }
+            {
+                return Ok(Some(id));
             }
             if t == strip_brackets(title) {
                 break;

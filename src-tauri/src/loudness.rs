@@ -46,7 +46,11 @@ fn k_weighting(rate: u32) -> [Biquad; 2] {
         let vb = vh.powf(0.4996667741545416);
         let a0 = 1.0 + k / q + k * k;
         Biquad {
-            b: [(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0],
+            b: [
+                (vh + vb * k / q + k * k) / a0,
+                2.0 * (k * k - vh) / a0,
+                (vh - vb * k / q + k * k) / a0,
+            ],
             a: [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0],
             ..Default::default()
         }
@@ -110,8 +114,16 @@ impl Meter {
     pub fn finish(&self) -> Option<(f32, f32)> {
         let lufs = |e: f64| -0.691 + 10.0 * e.log10();
         // 400 ms blocks overlapping by 75%: four 100 ms steps each.
-        let blocks: Vec<f64> = self.steps.windows(4).map(|w| w.iter().sum::<f64>() / 4.0).collect();
-        let loud: Vec<f64> = blocks.iter().copied().filter(|&e| e > 0.0 && lufs(e) > -70.0).collect();
+        let blocks: Vec<f64> = self
+            .steps
+            .windows(4)
+            .map(|w| w.iter().sum::<f64>() / 4.0)
+            .collect();
+        let loud: Vec<f64> = blocks
+            .iter()
+            .copied()
+            .filter(|&e| e > 0.0 && lufs(e) > -70.0)
+            .collect();
         if loud.is_empty() {
             return None;
         }
@@ -126,7 +138,9 @@ impl Meter {
 pub fn measure(path: &Path) -> Result<Option<(f32, f32)>> {
     let mut meter: Option<Meter> = None;
     crate::analysis::for_each_block(path, |rate, ch, samples| {
-        meter.get_or_insert_with(|| Meter::new(rate, ch)).push(samples);
+        meter
+            .get_or_insert_with(|| Meter::new(rate, ch))
+            .push(samples);
     })?;
     Ok(meter.and_then(|m| m.finish()))
 }

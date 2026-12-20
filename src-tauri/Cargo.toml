@@ -54,6 +54,11 @@ encoding_rs = "0.8"
 getrandom = "0.2"
 keyring = { version = "3", features = ["windows-native", "apple-native"] }
 fastrand = "2"
+tempfile = "3"
+
+[dev-dependencies]
+ts-rs = "12"
+
 
 
 # Decoding/resampling in an unoptimised build can glitch; optimise deps even in dev.

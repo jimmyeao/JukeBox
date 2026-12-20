@@ -28,6 +28,7 @@ pub fn get() -> Option<&'static Arc<Plex>> {
     PLEX.get()
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PlexStatus {
@@ -35,6 +36,7 @@ pub struct PlexStatus {
     pub user: Option<String>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PlexLibrary {
@@ -275,10 +277,10 @@ impl Plex {
 
     /// A working address and token for a server.
     pub fn resolve(&self, id: &str) -> Result<(String, String)> {
-        if let Some(s) = self.servers.lock().unwrap().get(id) {
-            if let Some(u) = &s.uri {
-                return Ok((u.clone(), s.token.clone()));
-            }
+        if let Some(s) = self.servers.lock().unwrap().get(id)
+            && let Some(u) = &s.uri
+        {
+            return Ok((u.clone(), s.token.clone()));
         }
         self.refresh_servers(false)?;
         let s = self
@@ -295,7 +297,9 @@ impl Plex {
         for (rank, uri) in s.connections.iter().enumerate() {
             let (tx, uri, token) = (tx.clone(), uri.clone(), s.token.clone());
             std::thread::spawn(move || {
-                let quick = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+                let quick = ureq::AgentBuilder::new()
+                    .timeout(Duration::from_secs(3))
+                    .build();
                 let ok = quick
                     .get(&format!("{uri}/identity"))
                     .set("X-Plex-Token", &token)
@@ -329,13 +333,21 @@ impl Plex {
             }
         }
         if let Some((_, uri)) = best {
-            log::info!("Plex server \"{}\" at {uri} ({} ms)", s.name, started.elapsed().as_millis());
+            log::info!(
+                "Plex server \"{}\" at {uri} ({} ms)",
+                s.name,
+                started.elapsed().as_millis()
+            );
             if let Some(x) = self.servers.lock().unwrap().get_mut(id) {
                 x.uri = Some(uri.clone());
             }
             return Ok((uri, s.token.clone()));
         }
-        log::warn!("Plex server \"{}\": none of {} addresses answered", s.name, s.connections.len());
+        log::warn!(
+            "Plex server \"{}\": none of {} addresses answered",
+            s.name,
+            s.connections.len()
+        );
         bail!(
             "Can't reach the Plex server \"{}\". Check that it's on.",
             s.name
@@ -386,7 +398,12 @@ impl Plex {
         let answers: Vec<(String, String, Result<Value>)> = std::thread::scope(|sc| {
             let jobs: Vec<_> = servers
                 .into_iter()
-                .map(|(id, name)| sc.spawn(move || { let r = self.server_get(&id, "/library/sections"); (id, name, r) }))
+                .map(|(id, name)| {
+                    sc.spawn(move || {
+                        let r = self.server_get(&id, "/library/sections");
+                        (id, name, r)
+                    })
+                })
                 .collect();
             jobs.into_iter().filter_map(|j| j.join().ok()).collect()
         });
@@ -465,8 +482,8 @@ impl Plex {
         let (id, rest) = split(source).context("bad Plex source")?;
         let section = rest.trim_start_matches('/');
         // Albums carry the genres and the artwork.
-        let mut albums: HashMap<String, (Option<String>, Option<i64>, Option<String>)> =
-            HashMap::new();
+        type AlbumDetails = (Option<String>, Option<i64>, Option<String>);
+        let mut albums: HashMap<String, AlbumDetails> = HashMap::new();
         for a in self.all(id, section, 9)? {
             let Some(k) = a["ratingKey"].as_str() else {
                 continue;

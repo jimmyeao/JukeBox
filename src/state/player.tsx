@@ -30,7 +30,7 @@ const initial: PlayerState = {
   tempoLeft: 0,
   scanning: false,
   level: true,
-  saveTempo: true,
+  saveTempo: false,
   audioOk: true,
 };
 
@@ -46,27 +46,39 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [nowPlayingOpen, setNowPlaying] = useState(false);
 
   useEffect(() => {
-    api.state().then(setS);
-    const u1 = on.playerState(setS);
+    let live = true;
+    let received = false;
+    const u1 = on.playerState((state) => { received = true; setS(state); });
+    const u3 = on.position((id, position) =>
+      setS((prev) => prev.current === id ? { ...prev, position } : prev));
+    // Subscribe first so a change while loading cannot be missed or overwritten.
+    Promise.all([u1, u3]).then(() => api.state()).then((state) => {
+      if (live && !received) setS(state);
+    }).catch((error) => { if (live) toast(errText(error)); });
     const u2 = on.playerError(({ message }) => toast(`Couldn't play that song: ${message}`));
     return () => {
+      live = false;
+      u3.then((f) => f());
       u1.then((f) => f());
       u2.then((f) => f());
     };
   }, [toast]);
 
+  const queue = useMemo(() => s.queue
+    .map((id, index) => ({ index, track: lib.track(id), by: s.queuedBy[index] ?? null }))
+    .filter((x): x is { index: number; track: Track; by: string | null } => !!x.track),
+    [s.queue, s.queuedBy, lib]);
+
   const value = useMemo<Player>(
     () => ({
       s,
       current: s.current != null ? lib.track(s.current) ?? null : null,
-      queue: s.queue
-        .map((id, index) => ({ index, track: lib.track(id), by: s.queuedBy[index] ?? null }))
-        .filter((x): x is { index: number; track: Track; by: string | null } => !!x.track),
+      queue,
       nowPlayingOpen,
       setNowPlaying,
       run: (p) => p.catch((e) => toast(errText(e))),
     }),
-    [s, lib, nowPlayingOpen, toast],
+    [s, lib, queue, nowPlayingOpen, toast],
   );
   return (
     <Ctx.Provider value={value}>

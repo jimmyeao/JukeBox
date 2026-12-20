@@ -128,7 +128,10 @@ As built:
 - `remote.rs` runs an axum server on 0.0.0.0:47800 (up to :47809), started
   when a party starts or the app restarts mid-party. It serves
   `src-tauri/remote/index.html` (vanilla JS, embedded) and a guest-only API:
-  `/api/state`, `/api/search`, `POST /api/queue` and `/art/<hash>`.
+  Each link starts with a fresh random session path. Middleware checks the
+  active session for the page, artwork, and all API routes. Ending the
+  party invalidates the link even though the listener remains available.
+  Relative to that path the routes are `/api/state`, `/api/search`, `POST /api/queue` and `/art/<hash>`.
 - Queue items record the guest (per-device id) and name. Guests have a
   per-phone limit, and duplicates are refused. The touchscreen in guest mode
   can add one song at a time to the end of the queue.
@@ -241,7 +244,7 @@ this first implementation.
   (`stageColor`) so pale or grey covers can't blow out to white or turn red. Effects chain: two scene passes
   crossfaded, after-image trails, bloom, ACES tone mapping.
 - **Phrasing:** `analysis.rs` analyses each song once (about 0.3 s, cached in the `analysis` table, keyed by
-  version and duration): log-band onset envelope; tempo by weighted autocorrelation; beats by dynamic programming
+  version and duration, invalidated on a change of file size or modification time): log-band onset envelope; tempo by weighted autocorrelation; beats by dynamic programming
   (Ellis 2007); downbeats where bass and harmonic change line up; sections by Foote novelty on bar features,
   snapped to the song's own 8-bar phrase grid, each with an energy relative to the song's median loudness.
   `director.ts` plans the show: one look per section, matched to its energy tier, no repeats of recent looks or

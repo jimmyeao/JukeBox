@@ -25,7 +25,6 @@ type Lib = {
   sources: Source[];
   playlists: Playlist[];
   playlist: (id: number) => Playlist | undefined;
-  scan: ScanStatus;
   album: (id: number) => Album | undefined;
   track: (id: number) => Track | undefined;
   tracksForAlbum: (id: number) => Track[];
@@ -53,6 +52,9 @@ export function hashColors(s: string): [string, string] {
 
 export const UNKNOWN = "Unknown genre";
 
+const ScanCtx = createContext<ScanStatus>({ running: false, done: 0, total: 0, phase: "", warning: null });
+export const useScan = () => useContext(ScanCtx);
+
 const Ctx = createContext<Lib | null>(null);
 
 export function LibraryProvider({ children }: { children: ReactNode }) {
@@ -61,12 +63,17 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [tracks, setTracks] = useState<Track[]>([]);
   const [sources, setSources] = useState<Source[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
-  const [scan, setScan] = useState<ScanStatus>({ running: false, done: 0, total: 0, phase: "" });
+  const [scan, setScan] = useState<ScanStatus>({ running: false, done: 0, total: 0, phase: "", warning: null });
   const pending = useRef<number | null>(null);
 
+  const revision = useRef(0);
+  const lastId = useRef(0);
   const refresh = useCallback(() => {
+    const request = ++revision.current;
     // Playlists hold track ids, which a scan can change: reload them together.
     Promise.all([api.snapshot(), api.sources(), api.playlists()]).then(([snap, src, pls]) => {
+      if (request !== revision.current) return;
+      lastId.current = snap.tracks.reduce((max, t) => Math.max(max, t.id), 0);
       setAlbums(snap.albums);
       setTracks(snap.tracks);
       setSources(src);
@@ -76,9 +83,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    refresh();
-    api.scanStatus().then(setScan);
-    // Scans emit "changed" after every batch; coalesce reloads.
+    let live = true;
+    let progressSeen = false;
+    // Coalesce changes from metadata workers and scan completion.
     const u1 = on.libraryChanged(() => {
       if (pending.current) return;
       pending.current = window.setTimeout(() => {
@@ -86,19 +93,57 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         refresh();
       }, 600);
     });
-    const u2 = on.scan(setScan);
+    const u2 = on.scan((progress) => { progressSeen = true; setScan(progress); });
     const u3 = on.playlists(() => api.playlists().then(setPlaylists));
+    Promise.all([u1, u2, u3]).then(() => {
+      if (!live) return;
+      refresh();
+      api.scanStatus().then((status) => { if (live && !progressSeen) setScan(status); });
+    });
     return () => {
+      live = false;
+      revision.current++;
+      if (pending.current !== null) window.clearTimeout(pending.current);
+      pending.current = null;
       u1.then((f) => f());
       u2.then((f) => f());
       u3.then((f) => f());
     };
   }, [refresh]);
 
-  const value = useMemo<Lib>(() => {
+  // New tracks have increasing IDs. During a long scan, pull just the
+  // additions. The final full refresh covers edits, removals and deduplication.
+  useEffect(() => {
+    if (!ready || !scan.running) return;
+    let live = true;
+    let loading = false;
+    const timer = window.setInterval(async () => {
+      if (loading) return;
+      loading = true;
+      const request = revision.current;
+      const after = lastId.current;
+      try {
+        const batch = await api.snapshot(after);
+        if (!live || request !== revision.current || after !== lastId.current || !batch.tracks.length) return;
+        lastId.current = batch.tracks.reduce((max, t) => Math.max(max, t.id), after);
+        setAlbums((prev) => {
+          const merged = new Map(prev.map((a) => [a.id, a]));
+          for (const album of batch.albums) merged.set(album.id, album);
+          return [...merged.values()];
+        });
+        setTracks((prev) => prev.concat(batch.tracks));
+      } catch (error) {
+        console.warn("Library update failed during scan", error);
+      } finally {
+        loading = false;
+      }
+    }, 3000);
+    return () => { live = false; window.clearInterval(timer); };
+  }, [ready, scan.running]);
+
+  const index = useMemo(() => {
     const albumMap = new Map(albums.map((a) => [a.id, a]));
     const trackMap = new Map(tracks.map((t) => [t.id, t]));
-    const playlistMap = new Map(playlists.map((p) => [p.id, p]));
     const byAlbum = new Map<number, Track[]>();
     const genreCount = new Map<string, number>();
     for (const t of tracks) {
@@ -142,25 +187,19 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       .sort((a, b) => a.name.localeCompare(b.name));
 
     return {
-      ready,
-      albums,
-      fullAlbums,
-      artists,
-      creditsOf,
-      tracks,
-      sources,
-      playlists,
-      playlist: (id) => playlistMap.get(id),
-      scan,
-      album: (id) => albumMap.get(id),
-      track: (id) => trackMap.get(id),
-      tracksForAlbum: (id) => byAlbum.get(id) ?? [],
-      genres,
-      refresh,
+      albums, fullAlbums, artists, creditsOf, tracks, genres,
+      album: (id: number) => albumMap.get(id),
+      track: (id: number) => trackMap.get(id),
+      tracksForAlbum: (id: number) => byAlbum.get(id) ?? [],
     };
-  }, [ready, albums, tracks, sources, playlists, scan, refresh]);
+  }, [albums, tracks]);
 
-  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+  const value = useMemo<Lib>(() => {
+    const playlistMap = new Map(playlists.map((p) => [p.id, p]));
+    return { ...index, ready, sources, playlists, refresh, playlist: (id) => playlistMap.get(id) };
+  }, [index, ready, sources, playlists, refresh]);
+
+  return <ScanCtx.Provider value={scan}><Ctx.Provider value={value}>{children}</Ctx.Provider></ScanCtx.Provider>;
 }
 
 export function useLibrary() {

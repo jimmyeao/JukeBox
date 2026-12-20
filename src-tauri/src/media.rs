@@ -108,7 +108,10 @@ fn run(
             };
             if let Err(e) = controls.set_metadata(md.clone()) {
                 log::warn!("now playing: {e:?}; sending it without the cover");
-                let md = MediaMetadata { cover_url: None, ..md };
+                let md = MediaMetadata {
+                    cover_url: None,
+                    ..md
+                };
                 if let Err(e) = controls.set_metadata(md) {
                     log::warn!("now playing: {e:?}");
                 }

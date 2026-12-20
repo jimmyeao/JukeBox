@@ -11,6 +11,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
@@ -159,6 +160,8 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
         Ok(()) => app.restart(),
         Err(e) => {
             log::warn!("update install failed: {e}");
+            // Leave the same download available to the retry button.
+            *me.pending.lock().unwrap() = Some(update);
             me.set(app, |s| {
                 s.installing = false;
                 s.error = Some(format!("The update couldn't be installed: {e}"));
