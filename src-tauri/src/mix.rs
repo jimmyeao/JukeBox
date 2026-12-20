@@ -99,8 +99,39 @@ fn music_end(a: Option<&Analysis>, dur: f64) -> f64 {
     }
 }
 
-fn usable(a: &Analysis) -> bool {
-    a.confidence >= MIN_CONFIDENCE && a.bpm > 0.0
+fn usable(a: &impl HasTempo) -> bool {
+    let t = a.tempo();
+    t.confidence >= MIN_CONFIDENCE && t.bpm > 0.0
+}
+
+/// A song's tempo and how clear its beat is: all Auto-DJ and BPM-ordered
+/// shuffles need (from a full analysis, or saved in the file).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tempo {
+    pub bpm: f32,
+    pub confidence: f32,
+}
+
+pub trait HasTempo {
+    fn tempo(&self) -> Tempo;
+}
+
+impl HasTempo for Tempo {
+    fn tempo(&self) -> Tempo {
+        *self
+    }
+}
+
+impl<T: HasTempo> HasTempo for &T {
+    fn tempo(&self) -> Tempo {
+        (*self).tempo()
+    }
+}
+
+impl HasTempo for Analysis {
+    fn tempo(&self) -> Tempo {
+        Tempo { bpm: self.bpm, confidence: self.confidence }
+    }
 }
 
 /// How the incoming song's beat relates to the outgoing one's: outgoing beats
@@ -116,17 +147,17 @@ fn tempo_relation(out_bpm: f64, in_bpm: f64) -> (f64, f64) {
 
 /// How many BPM apart two songs are (counting double and half time), or None
 /// when either beat is unclear. For Auto-DJ and BPM-ordered shuffles.
-pub fn bpm_gap(a: &Analysis, b: &Analysis) -> Option<f64> {
-    (usable(a) && usable(b)).then(|| tempo_relation(a.bpm as f64, b.bpm as f64).1)
+pub fn bpm_gap(a: &impl HasTempo, b: &impl HasTempo) -> Option<f64> {
+    (usable(a) && usable(b)).then(|| tempo_relation(a.tempo().bpm as f64, b.tempo().bpm as f64).1)
 }
 
 /// A tempo for sorting by: BPM folded into one octave (85-170), so a 70 BPM
 /// half-time track sits beside the 140s it mixes with.
-pub fn sort_bpm(a: &Analysis) -> Option<f64> {
+pub fn sort_bpm(a: &impl HasTempo) -> Option<f64> {
     if !usable(a) {
         return None;
     }
-    let mut b = a.bpm as f64;
+    let mut b = a.tempo().bpm as f64;
     while b < 85.0 {
         b *= 2.0;
     }

@@ -1,5 +1,6 @@
 mod analysis;
 mod loudness;
+mod tempo_tag;
 mod art;
 mod commands;
 mod cue;
@@ -179,6 +180,7 @@ pub fn run() {
             commands::player_auto_dj,
             commands::player_mix,
             commands::player_level,
+            commands::player_save_tempo,
             commands::player_shuffle,
             commands::viz_enable,
             commands::viz_system_audio,

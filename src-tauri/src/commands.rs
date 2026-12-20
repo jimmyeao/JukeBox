@@ -215,6 +215,12 @@ pub fn player_mix(p: Pl, party: Pa, on: bool, style: String, bpm: u32) -> Result
     Ok(())
 }
 #[tauri::command]
+pub fn player_save_tempo(p: Pl, party: Pa, on: bool) -> Result<(), String> {
+    party.require_host()?;
+    p.set_save_tempo(on);
+    Ok(())
+}
+#[tauri::command]
 pub fn player_level(p: Pl, party: Pa, on: bool) -> Result<(), String> {
     party.require_host()?;
     p.set_level(on);

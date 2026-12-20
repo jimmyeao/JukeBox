@@ -267,6 +267,18 @@ fn walk(root: &Path) -> Vec<(PathBuf, i64, i64)> {
         .collect()
 }
 
+/// A file's modified time (seconds) and size, as the scan records them.
+pub fn file_stamp(path: &Path) -> Option<(i64, i64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Some((mtime, md.len() as i64))
+}
+
 fn clean_path(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -377,6 +389,7 @@ fn read_track(
         (None, None, None, None, None);
     let (mut year, mut track_no, mut disc_no) = (None, None, None);
     let mut has_lyrics = false;
+    let mut tempo_tag: Option<String> = None;
     let mut picture: Option<Vec<u8>> = None;
     let mut duration_ms = 0i64;
 
@@ -400,6 +413,11 @@ fn read_track(
             has_lyrics = tag
                 .get_string(&ItemKey::Lyrics)
                 .is_some_and(|l| !l.trim().is_empty());
+            // A tempo another JukeBox measured and saved (tempo_tag.rs).
+            tempo_tag = tag
+                .get_string(&ItemKey::Unknown(crate::tempo_tag::KEY.into()))
+                .filter(|s| crate::tempo_tag::parse(s).is_some())
+                .map(str::to_string);
             let pics = tag.pictures();
             picture = pics
                 .iter()
@@ -466,6 +484,7 @@ fn read_track(
         album_artist: album_artist.unwrap_or_else(|| artist.clone()),
         artist,
         server_path: None,
+        tempo_tag,
         album: album.or(folder).unwrap_or_else(|| "Unknown album".into()),
         genre: genre
             .map(|g| normalise_genre(&g))

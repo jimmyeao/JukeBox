@@ -95,6 +95,8 @@ export type PlayerState = {
   scanning: boolean;
   /** Songs are levelled to the same loudness. */
   level: boolean;
+  /** Measured tempos are saved into the music files. */
+  saveTempo: boolean;
 };
 
 export type UpdateStatus = {
@@ -166,6 +168,7 @@ export const api = {
   volume: (volume: number) => invoke<void>("player_volume", { volume }),
   autoDj: (on: boolean) => invoke<void>("player_auto_dj", { on }),
   level: (on: boolean) => invoke<void>("player_level", { on }),
+  saveTempo: (on: boolean) => invoke<void>("player_save_tempo", { on }),
   mix: (on: boolean, style: "blend" | "filter", bpm: number) => invoke<void>("player_mix", { on, style, bpm }),
   /** Shuffle-play; with DJ mixing on, the songs go in BPM order. */
   shuffle: (ids: number[], limit?: number) => invoke<void>("player_shuffle", { ids, limit: limit ?? null }),

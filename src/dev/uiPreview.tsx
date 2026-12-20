@@ -61,6 +61,7 @@ const player: PlayerState = {
   tempoLeft: 0,
       scanning: false,
       level: true,
+      saveTempo: true,
 };
 
 const spotifyOn = new URLSearchParams(location.search).get("spotify") !== "0";

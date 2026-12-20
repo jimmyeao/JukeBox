@@ -329,6 +329,14 @@ export function QueueRail() {
             </span>
           </label>
           <label className="toggle">
+            <input type="checkbox" checked={s.saveTempo} onChange={(e) => run(api.saveTempo(e.target.checked))} />
+            <span className="toggle-ui" aria-hidden />
+            <span>
+              <strong>Save tempos to music files</strong>
+              <span className="track-sub">Writes each song's measured BPM into its MP3 or FLAC file while nothing is playing, so other computers don't have to measure it again</span>
+            </span>
+          </label>
+          <label className="toggle">
             <input type="checkbox" checked={s.mix} onChange={(e) => run(api.mix(e.target.checked, s.mixStyle, s.mixBpm))} />
             <span className="toggle-ui" aria-hidden />
             <span>

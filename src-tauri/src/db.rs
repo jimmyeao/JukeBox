@@ -133,6 +133,8 @@ pub struct TrackRecord {
     pub art: Option<(String, [String; 2])>,
     /// Where the file is on its server (Plex songs), for browsing by folder.
     pub server_path: Option<String>,
+    /// A tempo saved in the file by JukeBox ("126.82 c5.25 v3").
+    pub tempo_tag: Option<String>,
 }
 
 /// SQL that leaves out the `avoid` songs and any copy of them (the same
@@ -146,6 +148,12 @@ fn avoid_clause(avoid: &[i64]) -> String {
         "AND id NOT IN ({ids}) AND lower(title) || char(31) || lower(artist) NOT IN
            (SELECT lower(title) || char(31) || lower(artist) FROM tracks WHERE id IN ({ids}))"
     )
+}
+
+/// A file-saved tempo, if it's from the current analysis version.
+fn tag_tempo(tag: &str) -> Option<crate::mix::Tempo> {
+    let (bpm, confidence, v) = crate::tempo_tag::parse(tag)?;
+    (v == crate::analysis::VERSION).then_some(crate::mix::Tempo { bpm, confidence })
 }
 
 pub fn now() -> i64 {
@@ -245,6 +253,17 @@ impl Db {
         let has_loudness: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'loudness'")?
             .exists([])?;
+        let has_tempo_tag: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'tempo_tag'")?
+            .exists([])?;
+        if !has_tempo_tag {
+            // tempo_tag: as read from the file; tempo_saved: the analysis
+            // version saved to (or found in) the file, negative if it can't be.
+            conn.execute_batch(
+                "ALTER TABLE tracks ADD COLUMN tempo_tag TEXT;
+                 ALTER TABLE tracks ADD COLUMN tempo_saved INTEGER;",
+            )?;
+        }
         if !has_loudness {
             // Measured as songs come up to play (loudness.rs).
             conn.execute_batch(
@@ -474,8 +493,10 @@ impl Db {
             )?;
             tx.execute(
                 "INSERT INTO tracks(source_id, path, mtime, size, title, artist, album_id, track_no,
-                    disc_no, year, genre, duration_ms, has_lyrics, is_video, added_at, server_path)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                    disc_no, year, genre, duration_ms, has_lyrics, is_video, added_at, server_path,
+                    tempo_tag, tempo_saved)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
+                    CASE WHEN ?17 LIKE '% v' || ?18 THEN ?18 END)
                  ON CONFLICT(path) DO UPDATE SET
                     mtime=excluded.mtime, size=excluded.size, title=excluded.title,
                     artist=excluded.artist, album_id=excluded.album_id, track_no=excluded.track_no,
@@ -485,10 +506,15 @@ impl Db {
                     loudness=CASE WHEN tracks.mtime = excluded.mtime AND tracks.size = excluded.size
                                   THEN tracks.loudness END,
                     peak=CASE WHEN tracks.mtime = excluded.mtime AND tracks.size = excluded.size
-                              THEN tracks.peak END",
+                              THEN tracks.peak END,
+                    tempo_tag=excluded.tempo_tag,
+                    tempo_saved=CASE WHEN excluded.tempo_tag LIKE '% v' || ?18 THEN ?18
+                                     WHEN tracks.mtime = excluded.mtime AND tracks.size = excluded.size
+                                     THEN tracks.tempo_saved END",
                 params![
                     source_id, r.path, r.mtime, r.size, r.title, r.artist, album_id, r.track_no,
-                    r.disc_no, r.year, r.genre, r.duration_ms, r.has_lyrics, r.is_video, ts, r.server_path
+                    r.disc_no, r.year, r.genre, r.duration_ms, r.has_lyrics, r.is_video, ts, r.server_path,
+                    r.tempo_tag, crate::analysis::VERSION
                 ],
             )?;
         }
@@ -571,13 +597,92 @@ impl Db {
         };
         let rows = st.query_map([crate::analysis::VERSION], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)));
         let Ok(rows) = rows else { return Default::default() };
-        rows.filter_map(|r| r.ok())
+        let mut out: std::collections::HashMap<i64, Option<f64>> = rows
+            .filter_map(|r| r.ok())
             .filter_map(|(id, j)| {
                 let a: crate::analysis::Analysis = serde_json::from_str(&j).ok()?;
                 Some((id, crate::mix::sort_bpm(&a)))
             })
+            .collect();
+        // Tempos saved in files by another JukeBox.
+        if let Ok(mut st) = c.prepare("SELECT id, tempo_tag FROM tracks WHERE tempo_tag IS NOT NULL") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                for (id, tag) in rows.filter_map(|r| r.ok()) {
+                    if let Some(t) = tag_tempo(&tag) {
+                        out.entry(id).or_insert_with(|| crate::mix::sort_bpm(&t));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A song's tempo: from its analysis, else saved in its file.
+    pub fn tempo(&self, id: i64) -> Option<crate::mix::Tempo> {
+        use crate::mix::HasTempo;
+        if let Some(a) = self
+            .analysis(id, crate::analysis::VERSION)
+            .and_then(|j| serde_json::from_str::<crate::analysis::Analysis>(&j).ok())
+        {
+            return Some(a.tempo());
+        }
+        let tag: Option<String> = self
+            .c()
+            .query_row("SELECT tempo_tag FROM tracks WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        tag_tempo(&tag?)
+    }
+
+    /// Measured songs whose tempo isn't in their file yet: (id, path, tempo).
+    /// MP3 and FLAC files on disk or a share only; `skip` are busy for now.
+    pub fn tempos_to_save(&self, skip: &[i64], n: usize) -> Vec<(i64, String, crate::mix::Tempo)> {
+        use crate::mix::HasTempo;
+        let not_in = skip.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let c = self.c();
+        let q = format!(
+            "SELECT t.id, t.path, a.json FROM tracks t
+               JOIN analysis a ON a.track_id = t.id AND a.version = ?1 AND a.duration_ms = t.duration_ms
+             WHERE COALESCE(t.tempo_saved, 0) NOT IN (?1, -?1) AND t.is_video = 0
+               AND t.path NOT LIKE 'plex://%' AND t.path NOT LIKE '%#cue=%'
+               AND (lower(t.path) LIKE '%.mp3' OR lower(t.path) LIKE '%.flac')
+               AND t.id NOT IN ({not_in})
+             LIMIT {n}"
+        );
+        let Ok(mut st) = c.prepare(&q) else { return Vec::new() };
+        let rows = st.query_map([crate::analysis::VERSION], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        });
+        let Ok(rows) = rows else { return Vec::new() };
+        rows.filter_map(|r| r.ok())
+            .filter_map(|(id, path, j)| {
+                let a: crate::analysis::Analysis = serde_json::from_str(&j).ok()?;
+                Some((id, path, a.tempo()))
+            })
             .collect()
     }
+
+    /// A tempo is now in the file; its new time and size keep the next scan
+    /// from treating it as changed.
+    pub fn saved_tempo(&self, id: i64, tag: &str, version: i64, mtime: i64, size: i64) {
+        let _ = self.c().execute(
+            "UPDATE tracks SET tempo_tag = ?2, tempo_saved = ?3,
+                    mtime = CASE WHEN ?4 > 0 THEN ?4 ELSE mtime END,
+                    size = CASE WHEN ?5 > 0 THEN ?5 ELSE size END
+             WHERE id = ?1",
+            params![id, tag, version, mtime, size],
+        );
+    }
+
+    /// The file can't take a tempo (a check failed): don't try again.
+    pub fn saved_tempo_failed(&self, id: i64, version: i64) {
+        let _ = self
+            .c()
+            .execute("UPDATE tracks SET tempo_saved = ?2 WHERE id = ?1", params![id, -version]);
+    }
+
 
     /// Songs with no current beat analysis (videos left out), and how many
     /// there are in all; `skip` are ones that failed this session.
@@ -587,7 +692,8 @@ impl Db {
         let filter = format!(
             "FROM tracks t LEFT JOIN analysis a
                ON a.track_id = t.id AND a.version = ?1 AND a.duration_ms = t.duration_ms
-             WHERE a.track_id IS NULL AND t.is_video = 0 AND t.id NOT IN ({not_in})"
+             WHERE a.track_id IS NULL AND t.is_video = 0 AND t.id NOT IN ({not_in})
+               AND COALESCE(t.tempo_tag, '') NOT LIKE '% v' || ?1"
         );
         let v = crate::analysis::VERSION;
         let total = c
@@ -1113,6 +1219,7 @@ mod tests {
             is_video: false,
             art: None,
             server_path: None,
+            tempo_tag: None,
         }
     }
 
@@ -1145,6 +1252,43 @@ mod tests {
         let mix = db.browse_folder(r"Z:\Music\Mix").unwrap();
         assert!(mix.folders.is_empty());
         assert_eq!(mix.track_ids.iter().map(|&i| title(i)).collect::<Vec<_>>(), vec!["Cue1", "Cue2"]);
+    }
+
+    #[test]
+    fn tempos_saved_in_files_count_as_measured() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let src = db.add_source("C:/music").unwrap();
+        let v = crate::analysis::VERSION;
+        let mut tagged = rec("C:/music/tagged.mp3", "Tagged");
+        tagged.tempo_tag = Some(format!("128.00 c4.00 v{v}"));
+        let mut old = rec("C:/music/old.mp3", "Old");
+        old.tempo_tag = Some(format!("90.00 c4.00 v{}", v + 1)); // another version: not trusted
+        let plain = rec("C:/music/plain.flac", "Plain");
+        let cue = rec("C:/music/set.flac#cue=1-0-1000", "Cue");
+        db.write_batch(src, &[tagged, old, plain, cue], &[]).unwrap();
+        let id = |t: &str| db.tracks().unwrap().into_iter().find(|x| x.title == t).unwrap().id;
+
+        assert_eq!(db.tempo(id("Tagged")), Some(crate::mix::Tempo { bpm: 128.0, confidence: 4.0 }));
+        assert_eq!(db.tempo(id("Old")), None);
+        let (todo, _) = db.unanalysed_tracks(&[], 10);
+        assert!(!todo.contains(&id("Tagged")), "a saved tempo needn't be measured");
+        assert!(todo.contains(&id("Old")) && todo.contains(&id("Plain")));
+        assert_eq!(db.analysed_bpms().get(&id("Tagged")), Some(&Some(128.0)));
+
+        // A file the tag came from is already done; a measured one is next.
+        let a = crate::analysis::Analysis { version: v, bpm: 125.0, confidence: 3.0, beats: vec![], downbeats: vec![], sections: vec![] };
+        for t in ["Tagged", "Plain", "Cue"] {
+            db.save_analysis(id(t), v, &serde_json::to_string(&a).unwrap()).unwrap();
+        }
+        let next: Vec<i64> = db.tempos_to_save(&[], 10).into_iter().map(|(i, _, _)| i).collect();
+        assert_eq!(next, vec![id("Plain")], "not the tagged file, not a cue track");
+        db.saved_tempo(id("Plain"), &format!("125.00 c3.00 v{v}"), v as i64, 0, 0);
+        assert!(db.tempos_to_save(&[], 10).is_empty());
+        // A rescan of the unchanged file keeps it done.
+        let mut plain = rec("C:/music/plain.flac", "Plain");
+        plain.tempo_tag = Some(format!("125.00 c3.00 v{v}"));
+        db.write_batch(src, &[plain], &[]).unwrap();
+        assert!(db.tempos_to_save(&[], 10).is_empty());
     }
 
     #[test]
