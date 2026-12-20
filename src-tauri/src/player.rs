@@ -413,6 +413,9 @@ impl Player {
     }
 
     fn track_ref(&self, id: i64) -> Option<TrackRef> {
+        // A copy that's hidden now (its NAS went offline, or a better copy
+        // turned up) plays as the copy that's listed.
+        let id = self.db.listed_copy(id);
         let (path, _, _) = self.db.track_file(id).ok()??;
         Some(TrackRef {
             id,

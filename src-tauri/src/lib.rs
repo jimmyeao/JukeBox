@@ -84,6 +84,7 @@ pub fn run() {
             }
             let art = Arc::new(art::ArtCache::new(dir.join("art")));
             let lib = Arc::new(library::Library::new(db.clone(), art));
+            lib.watch_folders(app.handle().clone());
             let party = party::Party::new(db.clone(), app.handle().clone());
             let lookup = metadata::Lookup::new(lib.clone());
             {

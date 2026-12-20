@@ -40,6 +40,32 @@ pub struct Library {
 }
 
 impl Library {
+    /// Every minute, whether each music folder can be reached: when the NAS
+    /// drops out, songs that are also elsewhere (Plex, say) switch to that
+    /// copy, and back again when it returns.
+    pub fn watch_folders(self: &Arc<Self>, app: AppHandle) {
+        let lib = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("folder-watch".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                let Some(lib) = lib.upgrade() else { return };
+                if lib.running.load(Ordering::SeqCst) {
+                    continue; // the scan checks for itself
+                }
+                let Ok(sources) = lib.db.sources() else { continue };
+                let mut changed = false;
+                for s in sources.iter().filter(|s| !crate::plex::is_plex(&s.path)) {
+                    let ok = Path::new(&s.path).is_dir();
+                    changed |= lib.db.set_source_offline(s.id, !ok).unwrap_or(false);
+                }
+                if changed && lib.db.mark_duplicates().is_ok() {
+                    let _ = app.emit("library://changed", ());
+                }
+            })
+            .ok();
+    }
+
     pub fn new(db: Arc<Db>, art: Arc<ArtCache>) -> Self {
         Self {
             db,
@@ -112,9 +138,14 @@ impl Library {
             Ok(x) => x,
             Err(e) => {
                 log::warn!("Plex library {path}: {e:#}");
+                if self.db.set_source_offline(src_id, true)? {
+                    self.db.mark_duplicates()?;
+                    let _ = app.emit("library://changed", ());
+                }
                 return Ok(());
             }
         };
+        self.db.set_source_offline(src_id, false)?;
         let seen: std::collections::HashSet<String> = seen.into_iter().collect();
         let removed: Vec<i64> = index
             .iter()
@@ -183,6 +214,7 @@ impl Library {
             }
             // A missing root (NAS offline) must not wipe the library.
             let root_ok = Path::new(&src.path).is_dir();
+            self.db.set_source_offline(src.id, !root_ok)?;
             let removed: Vec<i64> = if root_ok {
                 index
                     .iter()

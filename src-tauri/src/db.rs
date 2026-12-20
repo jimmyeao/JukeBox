@@ -266,6 +266,13 @@ impl Db {
         let has_loudness: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'loudness'")?
             .exists([])?;
+        let has_offline: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('sources') WHERE name = 'offline'")?
+            .exists([])?;
+        if !has_offline {
+            // offline: the folder or server couldn't be reached at the last look.
+            conn.execute_batch("ALTER TABLE sources ADD COLUMN offline INTEGER NOT NULL DEFAULT 0;")?;
+        }
         let has_dup_of: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'dup_of'")?
             .exists([])?;
@@ -308,17 +315,18 @@ impl Db {
 
     /// Copies of a song in one album (the same album in two places: a folder
     /// and Plex, say): the best copy is listed, the others point to it with
-    /// dup_of. Best is a local drive, then a network share, then Plex; then
+    /// dup_of. Best is a copy that can be reached; then a local drive, then a network share, then Plex; then
     /// FLAC; then the bigger file. Copies more than 2 s apart in length are
     /// different edits, and both stay. Returns how many are hidden.
     pub fn mark_duplicates(&self) -> Result<usize> {
         let mut c = self.c();
-        let rows: Vec<(i64, i64, String, String, i64, String, i64, Option<i64>)> = {
+        let rows: Vec<(i64, i64, String, String, i64, String, i64, Option<i64>, bool)> = {
             let mut st = c.prepare(
-                "SELECT id, album_id, title, artist, duration_ms, path, size, dup_of FROM tracks WHERE is_video = 0",
+                "SELECT t.id, t.album_id, t.title, t.artist, t.duration_ms, t.path, t.size, t.dup_of, s.offline
+                 FROM tracks t JOIN sources s ON s.id = t.source_id WHERE t.is_video = 0",
             )?;
             let rows = st.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
             })?;
             rows.collect::<Result<_, _>>()?
         };
@@ -329,7 +337,8 @@ impl Db {
         }
         let mut want: HashMap<i64, Option<i64>> = rows.iter().map(|r| (r.0, None)).collect();
         for mut g in groups.into_values().filter(|g| g.len() > 1) {
-            g.sort_by_key(|&i| copy_rank(&rows[i].5, rows[i].6, rows[i].0));
+            // A copy that can't be reached right now (NAS off) comes last.
+            g.sort_by_key(|&i| (rows[i].8, copy_rank(&rows[i].5, rows[i].6, rows[i].0)));
             let mut kept: Vec<usize> = Vec::new();
             for i in g {
                 match kept.iter().find(|&&k| (rows[k].4 - rows[i].4).abs() <= 2000) {
@@ -361,6 +370,18 @@ impl Db {
     }
 
     // ---------- sources ----------
+
+    /// Record whether a source could be reached; true if that changed.
+    pub fn set_source_offline(&self, id: i64, offline: bool) -> Result<bool> {
+        let n = self.c().execute(
+            "UPDATE sources SET offline = ?2 WHERE id = ?1 AND offline != ?2",
+            params![id, offline],
+        )?;
+        if n > 0 {
+            log::info!("source {id} is {}", if offline { "offline" } else { "back online" });
+        }
+        Ok(n > 0)
+    }
 
     pub fn sources(&self) -> Result<Vec<SourceDto>> {
         let c = self.c();
@@ -786,6 +807,15 @@ impl Db {
         self.c()
             .query_row("SELECT is_video FROM tracks WHERE id = ?1", [id], |r| r.get::<_, bool>(0))
             .unwrap_or(false)
+    }
+
+    /// The listed copy of a song (itself unless it's a hidden duplicate).
+    pub fn listed_copy(&self, id: i64) -> i64 {
+        self.c()
+            .query_row("SELECT dup_of FROM tracks WHERE id = ?1", [id], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+            .unwrap_or(id)
     }
 
     pub fn track_file(&self, id: i64) -> Result<Option<(String, f64, String)>> {
@@ -1391,6 +1421,14 @@ mod tests {
         assert!(shown.contains(&id_of(r"\\nas\music\a\01 El Niño.mp3")), "the NAS copy beats Plex");
         assert!(!shown.contains(&id_of("plex://server/library/parts/1/file.mp3")));
         assert_eq!(db.albums().unwrap().iter().map(|a| a.track_count).sum::<i64>(), 3);
+        // The NAS switched off: the Plex copy stands in, and steps back when it returns.
+        let plex_copy = id_of("plex://server/library/parts/1/file.mp3");
+        assert!(db.set_source_offline(nas, true).unwrap());
+        db.mark_duplicates().unwrap();
+        assert!(db.tracks().unwrap().iter().any(|t| t.id == plex_copy));
+        db.set_source_offline(nas, false).unwrap();
+        db.mark_duplicates().unwrap();
+        assert!(!db.tracks().unwrap().iter().any(|t| t.id == plex_copy));
         // Losing the NAS brings the Plex copy back.
         db.remove_source(nas).unwrap();
         let shown: Vec<i64> = db.tracks().unwrap().into_iter().map(|t| t.id).collect();
