@@ -1167,6 +1167,8 @@ impl Db {
         for l in &mut lists {
             for id in q.query_map([l.id], |r| r.get::<_, Option<i64>>(0))? {
                 match id? {
+                    // Two copies of one song (NAS and Plex) are listed once.
+                    Some(id) if l.track_ids.contains(&id) => {}
                     Some(id) => l.track_ids.push(id),
                     None => l.missing += 1,
                 }
