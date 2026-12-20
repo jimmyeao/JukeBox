@@ -63,6 +63,8 @@ function Shell() {
     document.querySelector(".main")?.scrollTo({ top: 0 });
   };
 
+  const filtering = route.view === "artists" || route.view === "albums" ? route.view : null;
+
   const top =
     route.view === "album" ? "albums" : route.view === "genre" ? "genres" : route.view === "artist" ? "artists" : route.view === "playlist" ? "playlists" : route.view === "spotify-playlist" ? "spotify" : route.view;
 
@@ -127,12 +129,14 @@ function Shell() {
             <Search size={22} />
             <input
               value={q}
-              placeholder="Search songs, artists, albums"
+              placeholder={filtering === "artists" ? "Find an artist" : filtering === "albums" ? "Find an album" : "Search songs, artists, albums"}
               aria-label="Search"
               onChange={(e) => {
                 const v = e.target.value;
                 setQ(v);
-                setRoute(v.trim() ? { view: "search", q: v.trim() } : { view: "browse" });
+                // On Artists or Albums the box narrows that list as you type.
+                if (filtering) setRoute({ view: filtering, q: v.trim() });
+                else setRoute(v.trim() ? { view: "search", q: v.trim() } : { view: "browse" });
               }}
             />
           </label>

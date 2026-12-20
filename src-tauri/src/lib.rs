@@ -1,5 +1,6 @@
 mod analysis;
 mod loudness;
+mod tempo_tag;
 mod art;
 mod commands;
 mod cue;
@@ -83,6 +84,7 @@ pub fn run() {
             }
             let art = Arc::new(art::ArtCache::new(dir.join("art")));
             let lib = Arc::new(library::Library::new(db.clone(), art));
+            lib.watch_folders(app.handle().clone());
             let party = party::Party::new(db.clone(), app.handle().clone());
             let lookup = metadata::Lookup::new(lib.clone());
             {
@@ -179,6 +181,7 @@ pub fn run() {
             commands::player_auto_dj,
             commands::player_mix,
             commands::player_level,
+            commands::player_save_tempo,
             commands::player_shuffle,
             commands::viz_enable,
             commands::viz_system_audio,

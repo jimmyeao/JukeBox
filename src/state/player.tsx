@@ -30,6 +30,7 @@ const initial: PlayerState = {
   tempoLeft: 0,
   scanning: false,
   level: true,
+  saveTempo: true,
   audioOk: true,
 };
 

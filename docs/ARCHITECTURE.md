@@ -246,7 +246,7 @@ this first implementation.
   snapped to the song's own 8-bar phrase grid, each with an energy relative to the song's median loudness.
   `director.ts` plans the show: one look per section, matched to its energy tier, no repeats of recent looks or
   engines; a hard cut on the downbeat into a lift (the drop), a crossfade that finishes on the downbeat elsewhere
-  (one bar into calm parts); a change every 32 bars in long sections. The next look is built and its shaders
+  (one bar into calm parts); a new look every 4 bars within a section. The next look is built and its shaders
   compiled four seconds ahead, so changes don't stutter. Shaders also get the beat and bar phase, for pulses locked
   to the grid (at most +15% brightness: no flashing).
 - **Cinema mode:** in video and visuals modes, the controls fade out after 4 s without input. Timed lyrics show as

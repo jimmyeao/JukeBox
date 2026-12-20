@@ -329,6 +329,14 @@ export function QueueRail() {
             </span>
           </label>
           <label className="toggle">
+            <input type="checkbox" checked={s.saveTempo} onChange={(e) => run(api.saveTempo(e.target.checked))} />
+            <span className="toggle-ui" aria-hidden />
+            <span>
+              <strong>Save tempos to music files</strong>
+              <span className="track-sub">Writes each song's measured BPM into its MP3 or FLAC file while nothing is playing, so other computers don't have to measure it again</span>
+            </span>
+          </label>
+          <label className="toggle">
             <input type="checkbox" checked={s.mix} onChange={(e) => run(api.mix(e.target.checked, s.mixStyle, s.mixBpm))} />
             <span className="toggle-ui" aria-hidden />
             <span>
@@ -387,6 +395,15 @@ export function QueueRail() {
 }
 
 type Lyrics = { lines: { t: number | null; text: string }[]; synced: boolean };
+
+/** Whether a timed line is still being sung at `pos`. LRC times only when a
+ *  line starts, so through an instrumental break the last line would stay up
+ *  until the next one: it's taken down once it's had time to be sung (about
+ *  half a second a word, at least 2.5 s and at most 10 s). */
+function sung(line: { t: number | null; text: string }, pos: number) {
+  const words = line.text.split(/\s+/).filter(Boolean).length;
+  return pos < (line.t ?? 0) + Math.min(10, 2.5 + 0.5 * words);
+}
 
 function parseLyrics(raw: string): Lyrics {
   const lines: { t: number | null; text: string }[] = [];
@@ -660,7 +677,7 @@ export function NowPlaying() {
 
   if (mode !== "classic" && current) {
     // Full-screen picture with controls that fade out after a few seconds.
-    const line = lyrics?.synced && showLyrics && active >= 0 ? lyrics.lines[active].text : "";
+    const line = lyrics?.synced && showLyrics && active >= 0 && sung(lyrics.lines[active], s.position) ? lyrics.lines[active].text : "";
     return (
       <div className={`now-playing stage${idle ? " idle" : ""}`} role="dialog" aria-label="Now Playing">
         <div className="stage-layer">

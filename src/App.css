@@ -1100,3 +1100,12 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .topbar .search { flex: 1; }
 .fullscreen-btn { order: 2; margin-left: auto; color: var(--text); }
+/* Artist names wrap to two lines inside their tile, then trail off. */
+.artist-tile .album-tile-title {
+  width: 100%;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.25;
+}

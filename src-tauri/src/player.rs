@@ -70,6 +70,8 @@ struct PState {
     resume: bool,
     /// Even out loudness between songs.
     level_on: bool,
+    /// Save measured tempos into the music files.
+    save_tempo: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -95,6 +97,8 @@ pub struct PlayerState {
     pub scanning: bool,
     /// Loudness levelling is on.
     pub level: bool,
+    /// Measured tempos are saved into the music files.
+    pub save_tempo: bool,
 }
 
 pub struct Player {
@@ -104,7 +108,8 @@ pub struct Player {
     app: AppHandle,
 }
 
-/// A song's saved beat analysis, if it's current.
+/// A song's saved beat analysis, if it's current (used by the mix tests).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn cached_analysis(db: &Db, id: i64) -> Option<crate::analysis::Analysis> {
     db.analysis(id, crate::analysis::VERSION).and_then(|j| serde_json::from_str(&j).ok())
 }
@@ -112,15 +117,15 @@ pub(crate) fn cached_analysis(db: &Db, id: i64) -> Option<crate::analysis::Analy
 /// Auto-DJ's tempo match: of `cands`, the song closest in tempo to `base`,
 /// with the gap in BPM. Songs already measured are tried first; then up to 8
 /// more are measured with `fresh`, unless one within 1 BPM has turned up.
-pub(crate) fn choose_match(
-    base: &crate::analysis::Analysis,
+pub(crate) fn choose_match<T: crate::mix::HasTempo>(
+    base: &T,
     cands: &[i64],
-    cached: impl Fn(i64) -> Option<crate::analysis::Analysis>,
-    fresh: impl Fn(i64) -> Option<crate::analysis::Analysis>,
+    cached: impl Fn(i64) -> Option<T>,
+    fresh: impl Fn(i64) -> Option<T>,
 ) -> Option<(f64, i64)> {
     let good = 1.0; // BPM
     let mut best: Option<(f64, i64)> = None;
-    let consider = |id: i64, a: &crate::analysis::Analysis, best: &mut Option<(f64, i64)>| {
+    let consider = |id: i64, a: &T, best: &mut Option<(f64, i64)>| {
         if let Some(g) = crate::mix::bpm_gap(base, a) {
             if best.is_none_or(|(bg, _)| g < bg) {
                 *best = Some((g, id));
@@ -154,6 +159,7 @@ impl Player {
         let auto_dj = db.setting("auto_dj").map(|v| v != "0").unwrap_or(true);
         let mix_on = db.setting("dj_mix").is_some_and(|v| v == "1");
         let level_on = db.setting("level").map(|v| v != "0").unwrap_or(true);
+        let save_tempo = db.setting("save_tempo").map(|v| v != "0").unwrap_or(true);
         let mix_style = MixStyle::parse(&db.setting("dj_mix_style").unwrap_or_default());
         let mix_bpm = db
             .setting("dj_mix_bpm")
@@ -205,6 +211,7 @@ impl Player {
                     mix_style: Some(mix_style),
                     mix_bpm,
                     level_on,
+                    save_tempo,
                     ..Default::default()
                 }),
                 db: db.clone(),
@@ -229,10 +236,82 @@ impl Player {
         }
         let w = Arc::downgrade(&player);
         std::thread::Builder::new()
+            .name("tempo-save".into())
+            .spawn(move || Self::tempo_save(w))
+            .ok();
+        let w = Arc::downgrade(&player);
+        std::thread::Builder::new()
             .name("loudness".into())
             .spawn(move || Self::level_scan(w))
             .ok();
         player
+    }
+
+    /// Save measured tempos into the music files (see tempo_tag.rs), so
+    /// other JukeBox copies and DJ apps needn't measure them. Only while
+    /// nothing is playing and no library scan is running (a file that must
+    /// grow is copied whole, which a party on Wi-Fi can do without), and
+    /// never a song that's playing or queued.
+    fn tempo_save(w: Weak<Self>) {
+        let mut later: HashSet<i64> = HashSet::new();
+        let v = crate::analysis::VERSION;
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let Some(p) = w.upgrade() else { return };
+            let Some(e) = &p.engine else { return };
+            let busy = |p: &Player| {
+                let st = p.lock();
+                !st.save_tempo || st.scanning || (!e.paused() && e.status().current.is_some())
+            };
+            if busy(&p) {
+                continue;
+            }
+            let skip: Vec<i64> = later.iter().copied().collect();
+            let todo = p.db.tempos_to_save(&skip, 20);
+            for (id, path, tempo) in todo {
+                if busy(&p) {
+                    break;
+                }
+                let in_use = {
+                    let s = e.status();
+                    let st = p.lock();
+                    s.current == Some(id) || s.upcoming.contains(&id) || st.queue.iter().any(|q| q.id == id)
+                };
+                if in_use || !crate::tempo_tag::writable(&path) {
+                    later.insert(id);
+                    continue;
+                }
+                let standard = crate::mix::sort_bpm(&tempo).map(|_| crate::tempo_tag::dj_bpm(tempo.bpm));
+                let file = std::path::Path::new(&path);
+                match crate::tempo_tag::write(file, tempo.bpm, tempo.confidence, v, standard) {
+                    Ok(stamp) => {
+                        let (mtime, size) = stamp.or_else(|| crate::library::file_stamp(file)).unwrap_or((0, 0));
+                        p.db.saved_tempo(id, &crate::tempo_tag::format(tempo.bpm, tempo.confidence, v), v as i64, mtime, size);
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        // A check that failed won't pass next time; a file
+                        // that's busy or offline might.
+                        let lasting = ["survive", "read tags", "write tags", "re-read", "read back", "audio would", "pictures would", "format"]
+                            .iter()
+                            .any(|k| msg.contains(k));
+                        log::info!("tempo not saved to {path}: {msg}");
+                        if lasting {
+                            p.db.saved_tempo_failed(id, v as i64);
+                        } else {
+                            later.insert(id);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+
+    /// Saving tempos into music files on or off.
+    pub fn set_save_tempo(&self, on: bool) {
+        self.lock().save_tempo = on;
+        self.db.set_setting("save_tempo", if on { "1" } else { "0" });
     }
 
     /// Loudness levelling: give the engine the gain of the song playing and
@@ -334,6 +413,9 @@ impl Player {
     }
 
     fn track_ref(&self, id: i64) -> Option<TrackRef> {
+        // A copy that's hidden now (its NAS went offline, or a better copy
+        // turned up) plays as the copy that's listed.
+        let id = self.db.listed_copy(id);
         let (path, _, _) = self.db.track_file(id).ok()??;
         Some(TrackRef {
             id,
@@ -374,6 +456,12 @@ impl Player {
         self.db.random_track(genre.as_deref(), &avoid).ok().flatten()
     }
 
+    /// A song's tempo: saved (from an analysis or the file), else measured now.
+    fn tempo_of(&self, id: i64) -> Option<crate::mix::Tempo> {
+        use crate::mix::HasTempo;
+        self.db.tempo(id).or_else(|| self.analysis_of(id).map(|a| a.tempo()))
+    }
+
     /// A song's beat grid: cached, else analysed now (under a second).
     fn analysis_of(&self, id: i64) -> Option<crate::analysis::Analysis> {
         use crate::analysis;
@@ -394,8 +482,8 @@ impl Player {
     fn pick_matching(&self, after: i64, genre: Option<String>, avoid: Vec<i64>, max_bpm: f64) -> Option<i64> {
         let cands = self.db.random_tracks(genre.as_deref(), &avoid, 40).ok()?;
         let first = *cands.first()?;
-        let Some(base) = self.analysis_of(after) else { return Some(first) };
-        let best = choose_match(&base, &cands, |id| cached_analysis(&self.db, id), |id| self.analysis_of(id));
+        let Some(base) = self.tempo_of(after) else { return Some(first) };
+        let best = choose_match(&base, &cands, |id| self.db.tempo(id), |id| self.tempo_of(id));
         Some(best.filter(|(g, _)| *g <= max_bpm).map(|(_, id)| id).unwrap_or(first))
     }
 
@@ -543,7 +631,7 @@ impl Player {
                         if p.lock().shuffle_gen != round {
                             return;
                         }
-                        let bpm = p.analysis_of(id).as_ref().and_then(crate::mix::sort_bpm);
+                        let bpm = p.tempo_of(id).as_ref().and_then(crate::mix::sort_bpm);
                         found.lock().unwrap().push((id, bpm));
                     });
                 }
@@ -645,6 +733,7 @@ impl Player {
             tempo_left: st.tempo_left,
             scanning: st.scanning,
             level: st.level_on,
+            save_tempo: st.save_tempo,
         }
     }
 

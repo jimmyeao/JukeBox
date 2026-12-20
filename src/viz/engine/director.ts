@@ -1,7 +1,7 @@
 // Plans a song's show from its analysis (src-tauri/src/analysis.rs): one look
 // per section, changing on the downbeat where the section starts (a hard cut
-// into a drop, a crossfade elsewhere), plus a change every 32 bars in long
-// sections. Also turns the beat grid into beat and bar phases for the shaders.
+// into a drop, a crossfade elsewhere), and a new look every EVERY bars within
+// a section. Also turns the beat grid into beat and bar phases for the shaders.
 import { rng, type Music } from "./core";
 import type { Preset } from "./presets";
 
@@ -21,6 +21,9 @@ export type Cue = {
   preset: Preset;
   energy: number;
 };
+
+/** Bars between changes of look within a section. */
+const EVERY = 4;
 
 const tierOf = (e: number): 0 | 1 | 2 => (e < 0.3 ? 0 : e < 0.62 ? 1 : 2);
 
@@ -51,17 +54,19 @@ export function plan(a: Analysis | null, duration: number, seed: number, presets
     const secs = a.sections.filter((s, i, all) => i === 0 || s.start - all[i - 1].start >= barLen * 3.5);
     secs.forEach((s, i) => {
       marks.push({ at: s.start, energy: s.energy });
-      // Long sections: a change every 32 bars, on the bar line.
+      // Within a section: a change every EVERY bars, on the bar line (none
+      // just before the next section, which brings its own).
       const end = secs[i + 1]?.start ?? duration;
       const first = lastAtOrBefore(bars, s.start + 0.01);
-      for (let b = first + 32; b < bars.length && bars[b] < end - barLen * 8; b += 32) {
+      for (let b = first + EVERY; b < bars.length && bars[b] < end - barLen * 2; b += EVERY) {
         marks.push({ at: bars[b], energy: s.energy });
       }
     });
   } else if (bars.length >= 16) {
-    for (let b = 0; b < bars.length; b += 16) marks.push({ at: bars[b], energy: 0.5 });
+    for (let b = 0; b < bars.length; b += EVERY) marks.push({ at: bars[b], energy: 0.5 });
   } else {
-    for (let t = 0; t < Math.max(duration, 1); t += 30) marks.push({ at: t, energy: 0.5 });
+    // No beat grid: about as often as 4 bars at 120 BPM.
+    for (let t = 0; t < Math.max(duration, 1); t += 8) marks.push({ at: t, energy: 0.5 });
   }
   if (marks.length === 0 || marks[0].at > 0.5) marks.unshift({ at: 0, energy: marks[0]?.energy ?? 0.5 });
   marks[0].at = 0;
