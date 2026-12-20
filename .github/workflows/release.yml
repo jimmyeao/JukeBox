@@ -79,7 +79,10 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: JukeBox ${{ github.ref_name }}
           releaseBody: See the commits since the last release for what changed.
-          releaseDraft: false
+          # A draft until every platform is built (publish job below): the
+          # updater reads the latest *published* release's latest.json, and a
+          # half-built one lists only the platforms done so far.
+          releaseDraft: true
           prerelease: false
           # latest.json, which the in-app updater reads
           includeUpdaterJson: true
@@ -147,3 +150,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "${{ github.ref_name }}" "$PKG_PATH" --clobber
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${{ github.ref_name }}" --repo "${{ github.repository }}" --draft=false --latest
