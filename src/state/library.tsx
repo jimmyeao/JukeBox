@@ -1,11 +1,17 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, on, type Album, type Playlist, type ScanStatus, type Source, type Track } from "../lib/api";
 
+/** Fewer songs than this is a single or an EP, not an album. */
+export const MIN_ALBUM_TRACKS = 4;
+
 export type Genre = { name: string; count: number; colors: [string, string] };
 
 type Lib = {
   ready: boolean;
   albums: Album[];
+  /** Albums with enough songs to be an album (singles and EPs left out:
+   *  their songs are still under Songs and the artist). */
+  fullAlbums: Album[];
   tracks: Track[];
   sources: Source[];
   playlists: Playlist[];
@@ -97,9 +103,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       // Biggest first; "Unknown genre" always last.
       .sort((a, b) => Number(a[0] === UNKNOWN) - Number(b[0] === UNKNOWN) || b[1] - a[1])
       .map(([name, count]) => ({ name, count, colors: hashColors(name) }));
+    const fullAlbums = albums.filter((a) => (byAlbum.get(a.id)?.length ?? 0) >= MIN_ALBUM_TRACKS);
     return {
       ready,
       albums,
+      fullAlbums,
       tracks,
       sources,
       playlists,

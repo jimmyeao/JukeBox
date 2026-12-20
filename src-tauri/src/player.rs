@@ -281,9 +281,9 @@ impl Player {
                     later.insert(id);
                     continue;
                 }
-                let sure = crate::mix::sort_bpm(&tempo).is_some();
+                let standard = crate::mix::sort_bpm(&tempo).map(|_| crate::tempo_tag::dj_bpm(tempo.bpm));
                 let file = std::path::Path::new(&path);
-                match crate::tempo_tag::write(file, tempo.bpm, tempo.confidence, v, sure) {
+                match crate::tempo_tag::write(file, tempo.bpm, tempo.confidence, v, standard) {
                     Ok(stamp) => {
                         let (mtime, size) = stamp.or_else(|| crate::library::file_stamp(file)).unwrap_or((0, 0));
                         p.db.saved_tempo(id, &crate::tempo_tag::format(tempo.bpm, tempo.confidence, v), v as i64, mtime, size);

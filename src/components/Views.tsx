@@ -18,8 +18,8 @@ import { useRun, useToast } from "./Toast";
 
 export type Route =
   | { view: "browse" }
-  | { view: "albums" }
-  | { view: "artists" }
+  | { view: "albums"; q?: string }
+  | { view: "artists"; q?: string }
   | { view: "genres" }
   | { view: "folders"; path?: string }
   | { view: "songs" }
@@ -232,7 +232,7 @@ function NewArrivals({ albums, nav }: { albums: Album[]; nav: Nav }) {
 
 function Browse({ nav }: { nav: Nav }) {
   const lib = useLibrary();
-  const newest = useMemo(() => [...lib.albums].sort((a, b) => b.addedAt - a.addedAt || b.id - a.id), [lib.albums]);
+  const newest = useMemo(() => [...lib.fullAlbums].sort((a, b) => b.addedAt - a.addedAt || b.id - a.id), [lib.fullAlbums]);
   const picks = useMemo(() => {
     const played = lib.tracks.filter((t) => t.playCount > 0).sort((a, b) => b.playCount - a.playCount);
     return played.length >= 5
@@ -727,11 +727,21 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
     case "spotify-playlist":
       return <SpotifyPlaylistView playlist={route.playlist} onBack={() => nav({ view: "spotify" })} />;
     case "albums": {
-      const sorted = [...lib.albums].sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
+      const words = fold(route.q ?? "").split(/\s+/).filter(Boolean);
+      const sorted = lib.fullAlbums
+        .filter((a) => {
+          const hay = fold(`${a.title} ${a.artist}`);
+          return words.every((w) => hay.includes(w));
+        })
+        .sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
       return (
         <>
           <h1 className="page-title">Albums</h1>
-          <Progressive items={sorted} page={60} className="album-grid" render={(a) => <AlbumTile key={a.id} album={a} nav={nav} />} />
+          {sorted.length ? (
+            <Progressive key={route.q ?? ""} items={sorted} page={60} className="album-grid" render={(a) => <AlbumTile key={a.id} album={a} nav={nav} />} />
+          ) : (
+            <p className="empty">{words.length ? "No albums match. Try another word, or clear the search to see them all." : "No albums yet. Songs from singles and EPs are under Songs."}</p>
+          )}
         </>
       );
     }
@@ -755,15 +765,28 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
       return <TrackPage title={route.name} list={list} actions={<ShuffleButton tracks={list} />} />;
     }
     case "artists": {
-      const artists = new Map<string, Album>();
-      for (const a of [...lib.albums].sort((x, y) => (y.art ? 1 : 0) - (x.art ? 1 : 0))) {
-        if (!artists.has(a.artist)) artists.set(a.artist, a);
+      // Every artist with a song, pictured by one of their releases (one with art if any).
+      const artists = new Map<string, Album | undefined>();
+      for (const t of lib.tracks) {
+        if (!t.artist) continue;
+        const have = artists.get(t.artist);
+        if (have?.art) continue;
+        const al = lib.album(t.albumId);
+        if (!have || al?.art) artists.set(t.artist, al ?? have);
       }
-      const names = [...artists.keys()].sort((a, b) => a.localeCompare(b));
+      const words = fold(route.q ?? "").split(/\s+/).filter(Boolean);
+      const names = [...artists.keys()]
+        .filter((n) => {
+          const hay = fold(n);
+          return words.every((w) => hay.includes(w));
+        })
+        .sort((a, b) => a.localeCompare(b));
       return (
         <>
           <h1 className="page-title">Artists</h1>
+          {!names.length && <p className="empty">No artists match. Try another word, or clear the search to see them all.</p>}
           <Progressive
+            key={route.q ?? ""}
             items={names}
             page={60}
             className="artist-grid"
@@ -780,8 +803,9 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
       );
     }
     case "artist": {
-      const albums = lib.albums.filter((a) => a.artist === route.name).sort((a, b) => (b.year ?? 0) - (a.year ?? 0));
-      const albumIds = new Set(albums.map((a) => a.id));
+      const mine = lib.albums.filter((a) => a.artist === route.name);
+      const albumIds = new Set(mine.map((a) => a.id));
+      const albums = lib.fullAlbums.filter((a) => a.artist === route.name).sort((a, b) => (b.year ?? 0) - (a.year ?? 0));
       const list = lib.tracks.filter((t) => t.artist === route.name || albumIds.has(t.albumId));
       return (
         <>
@@ -815,7 +839,7 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
         const hay = fold(fields.join(" "));
         return words.every((w) => hay.includes(w));
       };
-      const albums = lib.albums.filter((a) => matches([a.title, a.artist]));
+      const albums = lib.fullAlbums.filter((a) => matches([a.title, a.artist]));
       const list = lib.tracks.filter((t) => {
         const al = lib.album(t.albumId);
         return matches([t.title, t.artist, al?.title ?? "", al?.artist ?? "", t.genre]);
