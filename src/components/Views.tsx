@@ -765,37 +765,26 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
       return <TrackPage title={route.name} list={list} actions={<ShuffleButton tracks={list} />} />;
     }
     case "artists": {
-      // Every artist with a song, pictured by one of their releases (one with art if any).
-      const artists = new Map<string, Album | undefined>();
-      for (const t of lib.tracks) {
-        if (!t.artist) continue;
-        const have = artists.get(t.artist);
-        if (have?.art) continue;
-        const al = lib.album(t.albumId);
-        if (!have || al?.art) artists.set(t.artist, al ?? have);
-      }
       const words = fold(route.q ?? "").split(/\s+/).filter(Boolean);
-      const names = [...artists.keys()]
-        .filter((n) => {
-          const hay = fold(n);
-          return words.every((w) => hay.includes(w));
-        })
-        .sort((a, b) => a.localeCompare(b));
+      const shown = lib.artists.filter((a) => {
+        const hay = fold(a.name);
+        return words.every((w) => hay.includes(w));
+      });
       return (
         <>
           <h1 className="page-title">Artists</h1>
-          {!names.length && <p className="empty">No artists match. Try another word, or clear the search to see them all.</p>}
+          {!shown.length && <p className="empty">No artists match. Try another word, or clear the search to see them all.</p>}
           <Progressive
             key={route.q ?? ""}
-            items={names}
+            items={shown}
             page={60}
             className="artist-grid"
-            render={(name) => (
-              <button key={name} className="artist-tile" onClick={() => nav({ view: "artist", name })}>
+            render={(a) => (
+              <button key={a.name} className="artist-tile" onClick={() => nav({ view: "artist", name: a.name })}>
                 <span className="artist-disc">
-                  <Cover album={artists.get(name)} radius={999} />
+                  <Cover album={a.cover} radius={999} />
                 </span>
-                <span className="album-tile-title">{name}</span>
+                <span className="album-tile-title">{a.name}</span>
               </button>
             )}
           />
@@ -803,10 +792,10 @@ export function View({ route, nav }: { route: Route; nav: Nav }) {
       );
     }
     case "artist": {
-      const mine = lib.albums.filter((a) => a.artist === route.name);
-      const albumIds = new Set(mine.map((a) => a.id));
+      // Their albums, and every song they're credited on (collaborations and guest spots too).
       const albums = lib.fullAlbums.filter((a) => a.artist === route.name).sort((a, b) => (b.year ?? 0) - (a.year ?? 0));
-      const list = lib.tracks.filter((t) => t.artist === route.name || albumIds.has(t.albumId));
+      const albumIds = new Set(albums.map((a) => a.id));
+      const list = lib.tracks.filter((t) => lib.creditsOf(t).includes(route.name) || albumIds.has(t.albumId));
       return (
         <>
           <h1 className="page-title">{route.name}</h1>

@@ -1,5 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, on, type Album, type Playlist, type ScanStatus, type Source, type Track } from "../lib/api";
+import { credits, knownArtists } from "../lib/credits";
+
+/** An artist on the Artists page: collaborations and guest spots filed under
+ *  the main artist. */
+export type Artist = { name: string; cover?: Album; songs: number };
 
 /** Fewer songs than this is a single or an EP, not an album. */
 export const MIN_ALBUM_TRACKS = 4;
@@ -12,6 +17,10 @@ type Lib = {
   /** Albums with enough songs to be an album (singles and EPs left out:
    *  their songs are still under Songs and the artist). */
   fullAlbums: Album[];
+  /** Main artists, A to Z. */
+  artists: Artist[];
+  /** Everyone credited on a song, main artist first. */
+  creditsOf: (t: Track) => string[];
   tracks: Track[];
   sources: Source[];
   playlists: Playlist[];
@@ -104,10 +113,40 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       .sort((a, b) => Number(a[0] === UNKNOWN) - Number(b[0] === UNKNOWN) || b[1] - a[1])
       .map(([name, count]) => ({ name, count, colors: hashColors(name) }));
     const fullAlbums = albums.filter((a) => (byAlbum.get(a.id)?.length ?? 0) >= MIN_ALBUM_TRACKS);
+
+    const known = knownArtists(tracks.map((t) => t.artist));
+    const creditMemo = new Map<string, string[]>();
+    const creditsOf = (t: Track) => {
+      let c = creditMemo.get(t.artist);
+      if (!c) creditMemo.set(t.artist, (c = t.artist ? credits(t.artist, known) : []));
+      return c;
+    };
+    // Pictured by their own release with art, the biggest; a compilation only
+    // if there's nothing else.
+    const best = new Map<string, { cover?: Album; score: number; songs: number }>();
+    for (const t of tracks) {
+      const main = creditsOf(t)[0];
+      if (!main) continue;
+      const al = albumMap.get(t.albumId);
+      const own = al ? credits(al.artist, known)[0] === main : false;
+      const score = al?.art ? (own ? 1_000_000 : 0) + (byAlbum.get(al.id)?.length ?? 0) + 1 : 0;
+      const b = best.get(main) ?? best.set(main, { score: -1, songs: 0 }).get(main)!;
+      b.songs++;
+      if (score > b.score) {
+        b.score = score;
+        b.cover = al;
+      }
+    }
+    const artists: Artist[] = [...best.entries()]
+      .map(([name, b]) => ({ name, cover: b.cover, songs: b.songs }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
     return {
       ready,
       albums,
       fullAlbums,
+      artists,
+      creditsOf,
       tracks,
       sources,
       playlists,
