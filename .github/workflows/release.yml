@@ -1,62 +1,99 @@
-# Builds and publishes a release when a vX.Y.Z tag is pushed.
-# Start one with: node scripts/release.mjs X.Y.Z
-#
-# Repository secrets needed:
-#   TAURI_SIGNING_PRIVATE_KEY           contents of the updater private key
-#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password
+# Keep the release private until the final MSI and updater metadata are verified.
 name: release
 
 on:
   push:
-    tags: ["v*.*.*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - os: windows-latest
-            rust_targets: ""
-            args: ""
-          - os: macos-latest
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            args: --target universal-apple-darwin
-    runs-on: ${{ matrix.os }}
+  windows:
+    if: &owner_tag >-
+      github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted &&
+      github.repository == 'jimmyeao/JukeBox' && github.repository_id == '1500975484' &&
+      !github.event.repository.fork && github.actor == 'jimmyeao' &&
+      github.triggering_actor == 'jimmyeao' && github.event.sender.id == 5197831
+    runs-on: windows-latest
+    outputs:
+      payload_id: ${{ steps.payload.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-
+      - &version
+        name: Check tag against the application version
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          test "$GITHUB_REF_NAME" = "v$version"
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_targets }}
-
-      - uses: swatinem/rust-cache@v2
+      - &cache
+        uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-
       - run: npm ci
-
-      - name: Fetch Beat This! models
+      - &models
         shell: bash
         run: bash scripts/fetch-models.sh
-
       - uses: ./.github/actions/audio-fixtures
       - run: npm test
-      - name: Test
-        working-directory: src-tauri
-        run: cargo test --lib --locked
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+
+      # Let Tauri set the MSI bundle type in the EXE. Discard the temporary
+      # installer and never create updater metadata for its unsigned bytes.
+      - name: Build unsigned Windows application
+        shell: bash
+        run: |
+          printf '%s\n' '{"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/unsigned.json"
+          npm run tauri -- build --ci --bundles msi --config "$RUNNER_TEMP/unsigned.json"
+          test -s src-tauri/target/release/jukebox.exe
+          test -s src-tauri/icons/icon.ico
+          test -s installer/windows/jukebox.wxs
+
+      - name: Queue only the WiX inputs
+        id: payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: certum-jukebox-inputs
+          if-no-files-found: error
+          path: |
+            installer/windows/jukebox.wxs
+            src-tauri/target/release/jukebox.exe
+            src-tauri/icons/icon.ico
+            src-tauri/models/beat_this.onnx
+            src-tauri/models/mel_spectrogram.onnx
+
+  macos:
+    if: *owner_tag
+    runs-on: macos-latest
+    steps:
+      - *checkout
+      - *node
+      - *version
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - *cache
+      - run: npm ci
+      - *models
+      - uses: ./.github/actions/audio-fixtures
+      - run: npm test
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
 
       - name: Prepare Apple notarization key
-        if: matrix.os == 'macos-latest'
         env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
@@ -66,33 +103,18 @@ jobs:
           chmod 600 "private_keys/AuthKey_${APPLE_API_KEY}.p8"
           echo "APPLE_API_KEY_PATH=$PWD/private_keys/AuthKey_${APPLE_API_KEY}.p8" >> "$GITHUB_ENV"
 
-      - name: Build, sign, notarize and publish
-        uses: tauri-apps/tauri-action@v0
+      - name: Build, sign and notarize the app and sign its updater archive
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_CERTIFICATE: ${{ matrix.os == 'macos-latest' && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ matrix.os == 'macos-latest' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_SIGNING_IDENTITY: ${{ matrix.os == 'macos-latest' && secrets.APPLE_SIGNING_IDENTITY || '' }}
-          APPLE_API_KEY: ${{ matrix.os == 'macos-latest' && secrets.APPLE_API_KEY || '' }}
-          APPLE_API_ISSUER: ${{ matrix.os == 'macos-latest' && secrets.APPLE_API_ISSUER || '' }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: JukeBox ${{ github.ref_name }}
-          releaseBody: See the commits since the last release for what changed.
-          # A draft until every platform is built (publish job below): the
-          # updater reads the latest *published* release's latest.json, and a
-          # half-built one lists only the platforms done so far.
-          releaseDraft: true
-          prerelease: false
-          # latest.json, which the in-app updater reads
-          includeUpdaterJson: true
-          args: ${{ matrix.args }}
-
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: npm run tauri -- build --ci --target universal-apple-darwin --bundles app
 
       - name: Build, sign and notarize installer package
-        if: matrix.os == 'macos-latest'
         env:
           APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
           APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
@@ -106,6 +128,8 @@ jobs:
             APP="src-tauri/target/release/bundle/macos/JukeBox.app"
           fi
           test -d "$APP"
+          codesign --verify --deep --strict "$APP"
+          xcrun stapler validate "$APP"
 
           security create-keychain -p "" build.keychain
           security default-keychain -s build.keychain
@@ -145,19 +169,52 @@ jobs:
             --wait
           xcrun stapler staple "$PKG"
           xcrun stapler validate "$PKG"
-          echo "PKG_PATH=$PKG" >> "$GITHUB_ENV"
 
-      - name: Upload installer package
-        if: matrix.os == 'macos-latest'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.ref_name }}" "$PKG_PATH" --clobber
+          archive="$APP.tar.gz"
+          mkdir mac-assets
+          cp "$PKG" mac-assets/
+          cp "$archive" mac-assets/JukeBox_universal.app.tar.gz
+          cp "$archive.sig" mac-assets/JukeBox_universal.app.tar.gz.sig
 
-  publish:
-    needs: build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jukebox-macos
+          path: mac-assets/
+          if-no-files-found: error
+
+  draft:
+    if: *owner_tag
+    needs: [windows, macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Publish the release
+      - uses: actions/download-artifact@v4
+        with:
+          name: jukebox-macos
+          path: mac-assets
+      - name: Create a single draft for Windows signing
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${{ github.ref_name }}" --repo "${{ github.repository }}" --draft=false --latest
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.windows.outputs.payload_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          tag=$GITHUB_REF_NAME
+          V=${tag#v}
+          pkg="mac-assets/JukeBox_${V}_universal.pkg"
+          app=mac-assets/JukeBox_universal.app.tar.gz
+          for asset in "$pkg" "$app" "$app.sig"; do test -s "$asset"; done
+
+          # Include drafts in the check. Never clobber or silently retarget one.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[].tag_name' > tags
+          if grep -Fxq "$tag" tags; then
+            echo "::error::Release already exists for $tag. Inspect the existing release."
+            exit 1
+          fi
+          notes='See the commits since the last release for what changed.'
+          marker="<!-- certum-v2:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$ARTIFACT_ID -->"
+          gh release create "$tag" "$pkg" "$app" "$app.sig" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "JukeBox $tag" --notes "$notes"$'\n\n'"$marker"

@@ -116,7 +116,7 @@ deliver file notifications.
 
 ## Releasing
 
-Releases are one command, from a clean, up-to-date `master`:
+Start an approved release from a clean, up-to-date `master`. The second command pushes a tag.
 
 ```sh
 node scripts/release.mjs 0.2.0 --dry-run   # check first
@@ -125,8 +125,36 @@ node scripts/release.mjs 0.2.0
 
 The script bumps the version in `package.json`, `src-tauri/Cargo.toml` and
 `src-tauri/tauri.conf.json`, runs the tests, commits, tags `v0.2.0` and pushes.
-`.github/workflows/release.yml` then builds the MSI, signs the update files
-and publishes a GitHub release with the `latest.json` the in-app updater reads.
+Only an owner push of an exact `vX.Y.Z` tag in this repository queues signing.
+The release workflow builds both platforms and creates one **draft** with the
+notarized Mac package, universal updater archive and its signature. It never
+publishes. Leave the draft and its hidden queue marker intact.
+
+### Windows release signing
+
+The hosted Windows job lets Tauri set the MSI bundle type in `jukebox.exe`.
+It discards the temporary MSI and uploads only the EXE, application icon,
+two ONNX models and `installer/windows/jukebox.wxs`. The reviewed WiX recipe
+keeps the existing upgrade code, install location and passive updater launch
+properties. Changes to the recipe, resources or workflow need a fresh review
+before the signing queue will accept them.
+
+On an approved draft the Windows signer timestamps the EXE, verifies it,
+builds the x64 MSI, checks its embedded files, and signs and verifies the MSI.
+Retry the same draft after a disconnect. Never substitute an unsigned installer
+or overwrite an existing asset.
+
+**Publication is disabled pending the updater handoff.** The existing Tauri
+key holder must sign the final Authenticode-signed MSI with
+`tauri signer sign --app-version X.Y.Z JukeBox_X.Y.Z_x64_en-US.msi` for the
+tagged version. A signature made earlier is invalid. Only after verifying
+that detached `.msi.sig` and the macOS archive signature can the queue stage
+a combined `latest.json` with both Windows and all four macOS platform entries.
+Keep the draft private until a separately approved release process validates
+all six assets and upgrade behavior. Installed apps continue reading the last
+published feed.
+
+### Tauri updater keys
 
 One-time setup:
 
@@ -147,7 +175,7 @@ installer locally without the signing key:
 npx tauri build --bundles msi --config '{"bundle":{"createUpdaterArtifacts":false}}'
 ```
 
-The MSI isn't code-signed yet, so Windows SmartScreen warns on first install.
+The local development MSI is unsigned and must stay out of releases.
 
 ### macOS signing and notarization
 
@@ -172,10 +200,7 @@ Apple ID password:
   `Developer ID Installer: Name (TEAMID)`.
 
 `APPLE_TEAM_ID` is retained for compatibility with the older Apple-ID
-notarization flow, but is not needed by the API-key flow. The matrix jobs are
-serialised because `tauri-action@v0`
-reads, merges and rewrites the shared updater manifest (`latest.json`); running
-them concurrently can lose one platform's entry. Signed and notarized release
+notarization flow, but is not needed by the API-key flow. Signed and notarized release
 builds keep a stable code-signing identity, so macOS Keychain should not
 reprompt for Spotify/Plex tokens on every update the way ad-hoc development
 builds do.

@@ -170,8 +170,7 @@ Original plan:
    analysis (next).
 6b2. **Playlists**: *(done; see §8d)*
 6c. **Visuals settings**: hide or favourite looks, change rate, captions.
-7. **Packaging**: MSI, updater *(done)*, code signing (Azure Trusted Signing;
-   later).
+7. **Packaging**: MSI, updater *(done)*, Certum signing in the draft queue.
 8. **Sources wave 2 (promised to the user; don't drop)**: Plex, Jellyfin and
    Subsonic/Navidrome (the user's own servers: streamed through our engine, so
    gapless, mixing and visuals all work), internet radio, then Spotify
@@ -221,12 +220,13 @@ this first implementation.
   passive mode. Logic is in Rust (`updates.rs`): a quiet check 30 s after start, then every 6 h. Installing is
   host-only and refused during a party, because it restarts the app. Without a pubkey and endpoint the build reports
   "doesn't check for updates" instead of failing.
-- **Release:** `node scripts/release.mjs X.Y.Z` bumps, tests, tags and pushes. `release.yml` runs tauri-action on
-  Windows and macOS: it builds both, signs the update files, signs and notarizes the macOS app and
-  installer package, and publishes a release with `latest.json`.
+- **Release:** `node scripts/release.mjs X.Y.Z` bumps, tests, tags and pushes. `release.yml` stages a draft
+  with the signed and notarized macOS artifacts. The Windows queue signs `jukebox.exe` and rebuilds
+  the MSI from the reviewed WiX recipe before signing the installer. The existing Tauri key must
+  sign that final MSI with the tagged version before the combined update feed can be generated.
+  Publication stays disabled pending approval and a verified updater handoff.
 - **Media keys:** `media.rs` uses souvlaki on the main window's HWND (SMTC), so media keys, the volume flyout and the
   lock screen control JukeBox. It's subject to the party lock.
-- **Not done:** Authenticode code signing (SmartScreen warns on first install; needs a certificate decision).
 
 ## 8c. Music videos and visuals (as built)
 
