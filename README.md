@@ -5,6 +5,8 @@ on a touchscreen or with a mouse. Guests browse and queue songs, at the
 screen or from their phones, while the host keeps skip, volume and settings
 behind a PIN.
 
+☕ [Buy me a coffee](https://buymeacoffee.com/jimmyeao)
+
 - **Library:** local folders and network shares (UNC). Reads tags, cover art
   and embedded or `.lrc` lyrics, and rescans incrementally. Single-file cue
   sheets (`.cue`) turn long mixes into individual tracks at their cue indexes.
