@@ -25,16 +25,37 @@ jobs:
       MSI: JukeBox_0.7.6_x64_en-US.msi
       SHA256: 32ea481ef8ab5edaef1b00218021833287fa6199ebaf4e5127815a414c0675a6
     steps:
-      - name: Verify the tag, fixed asset ID and exact Certum-signed bytes
+      - name: Verify the release tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           repo=repos/jimmyeao/JukeBox
           test "$(gh api "$repo/git/ref/tags/v0.7.6" --jq .object.sha)" = 5b0f34ac28aaca366470a479e1a48f0c72492fd5
-          # Draft metadata is validated on the owner's PC before dispatch and upload.
-          # Only the specific MSI asset from draft 491349785 can pass both checks.
-          gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/916286660" > "$MSI"
+      # GitHub denies draft downloads to read-only workflow tokens. The owner
+      # checks draft 491349785 and provides a temporary link to asset 916286660.
+      - name: Fetch the approved MSI and verify its digest
+        env:
+          MSI_URL: ${{ secrets.JUKEBOX_DRAFT_076_ASSET_916286660_50817213714 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, shutil, urllib.request, urllib.parse
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          url = os.environ.pop('MSI_URL')
+          parts = urllib.parse.urlsplit(url)
+          if (parts.scheme != 'https' or parts.netloc != 'release-assets.githubusercontent.com'
+                  or not parts.path.startswith('/github-production-release-asset/1500975484/')):
+              raise SystemExit('Unexpected asset URL')
+          try:
+              client = urllib.request.build_opener(NoRedirect)
+              with client.open(url, timeout=120) as src, open(os.environ['MSI'], 'xb') as dst:
+                  shutil.copyfileobj(src, dst)
+          except Exception:
+              raise SystemExit('Draft asset download failed')
+          PY
           echo "$SHA256  $MSI" | sha256sum --check -
 
       - name: Verify the native Tauri CLI against the tagged npm lockfile integrity
