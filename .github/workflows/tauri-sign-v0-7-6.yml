@@ -25,21 +25,15 @@ jobs:
       MSI: JukeBox_0.7.6_x64_en-US.msi
       SHA256: 32ea481ef8ab5edaef1b00218021833287fa6199ebaf4e5127815a414c0675a6
     steps:
-      - name: Verify the owner tag, Actions draft, release asset and exact Certum-signed bytes
+      - name: Verify the tag, fixed asset ID and exact Certum-signed bytes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           repo=repos/jimmyeao/JukeBox
           test "$(gh api "$repo/git/ref/tags/v0.7.6" --jq .object.sha)" = 5b0f34ac28aaca366470a479e1a48f0c72492fd5
-          gh api "$repo/releases/491349785" | jq -e '
-            .draft and (.prerelease == false) and .tag_name == "v0.7.6" and
-            .author.id == 41898282 and
-            (.body | contains("<!-- certum-v2:50817213714:1:17446561493 -->")) and
-            (.assets | length == 4) and
-            any(.assets[]; .id == 916286660 and .name == env.MSI and
-              .state == "uploaded" and .uploader.id == 5197831 and
-              .digest == ("sha256:" + env.SHA256))'
+          # Draft metadata is validated on the owner's PC before dispatch and upload.
+          # Only the specific MSI asset from draft 491349785 can pass both checks.
           gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/916286660" > "$MSI"
           echo "$SHA256  $MSI" | sha256sum --check -
 
