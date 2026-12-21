@@ -1,0 +1,75 @@
+name: Verify and sign the v0.7.6 MSI for the Tauri updater
+
+# One immutable, owner-approved MSI only. No inputs or release write access.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jukebox-updater-v0.7.6
+  cancel-in-progress: false
+
+jobs:
+  signature:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' &&
+      github.run_attempt == 1 && !github.event.repository.fork &&
+      github.repository == 'jimmyeao/JukeBox' && github.repository_id == '1500975484' &&
+      github.actor == 'jimmyeao' && github.actor_id == '5197831' &&
+      github.triggering_actor == 'jimmyeao' && github.event.sender.id == 5197831
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MSI: JukeBox_0.7.6_x64_en-US.msi
+      SHA256: 32ea481ef8ab5edaef1b00218021833287fa6199ebaf4e5127815a414c0675a6
+    steps:
+      - name: Verify the owner tag, Actions draft, release asset and exact Certum-signed bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=repos/jimmyeao/JukeBox
+          test "$(gh api "$repo/git/ref/tags/v0.7.6" --jq .object.sha)" = 5b0f34ac28aaca366470a479e1a48f0c72492fd5
+          gh api "$repo/releases/491349785" | jq -e '
+            .draft and (.prerelease == false) and .tag_name == "v0.7.6" and
+            .author.id == 41898282 and
+            (.body | contains("<!-- certum-v2:50817213714:1:17446561493 -->")) and
+            (.assets | length == 4) and
+            any(.assets[]; .id == 916286660 and .name == env.MSI and
+              .state == "uploaded" and .uploader.id == 5197831 and
+              .digest == ("sha256:" + env.SHA256))'
+          gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/916286660" > "$MSI"
+          echo "$SHA256  $MSI" | sha256sum --check -
+
+      - name: Verify the native Tauri CLI against the tagged npm lockfile integrity
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 'https://registry.npmjs.org/@tauri-apps/cli-linux-x64-gnu/-/cli-linux-x64-gnu-2.13.1.tgz' -o cli.tgz
+          test "$(openssl dgst -sha512 -binary cli.tgz | openssl base64 -A)" = 'zwjFjOipdz2X6W9H77yCQGPVPrHy7qQheYKzVXXXoQR39IWsSqylgjgIZ+atq/HOoaEMyn5OxnhggHgjB7NgUg=='
+          tar -xOzf cli.tgz package/cli.linux-x64-gnu.node > cli.node
+
+      - name: Bind the existing updater signature to version 0.7.6
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          echo "$SHA256  $MSI" | sha256sum --check -
+          node <<'NODE' > /dev/null 2>&1
+          require('./cli.node').run(
+            ['signer', 'sign', '--app-version', '0.7.6', process.env.MSI],
+            'tauri', (err, ok) => { if (err || ok === false) process.exit(1) }
+          )
+          NODE
+          test -s "$MSI.sig"
+          test "$(stat -c %s "$MSI.sig")" -lt 8192
+          echo "$SHA256  $MSI" | sha256sum --check -
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jukebox-0.7.6-updater-signature
+          path: JukeBox_0.7.6_x64_en-US.msi.sig
+          if-no-files-found: error
+          retention-days: 3
