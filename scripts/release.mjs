@@ -3,7 +3,7 @@
 //
 // Bumps the version in package.json, src-tauri/Cargo.toml and
 // src-tauri/tauri.conf.json, runs the tests, commits, tags vX.Y.Z and
-// pushes. The release workflow then builds, signs and publishes it.
+// pushes. The release workflow builds a draft for signing and review.
 // Run it from a clean, up-to-date master.
 import { execSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -44,4 +44,4 @@ sh(`git commit -m "Release v${version}"`);
 sh(`git tag v${version}`);
 sh("git push origin master");
 sh(`git push origin v${version}`);
-console.log(`Pushed v${version}. The release workflow builds and publishes it.`);
+console.log(`Pushed v${version}. The release workflow prepares a draft. Publication is disabled.`);
