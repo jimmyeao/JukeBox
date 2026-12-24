@@ -3,7 +3,7 @@
 // Not part of the app build (only index.html is an entry).
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { mockIPC } from "@tauri-apps/api/mocks";
+import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import type { Album, Playlist, PlayerState, Track } from "../lib/api";
 
@@ -62,6 +62,13 @@ const player: PlayerState = {
       scanning: false,
       level: true,
       saveTempo: false,
+  outputs: true,
+  output: null,
+  outputError: null,
+  more: 0,
+  adding: [],
+  mixed: false,
+  external: [],
 };
 
 const spotifyOn = new URLSearchParams(location.search).get("spotify") !== "0";
@@ -94,6 +101,7 @@ const name = (n: string) => {
   return n.trim();
 };
 
+mockWindows("main");
 mockIPC(
   (cmd, a: any) => {
     switch (cmd) {
@@ -114,6 +122,22 @@ mockIPC(
       case "player_enqueue":
         player.queue = a.next ? [...a.ids, ...player.queue] : [...player.queue, ...a.ids];
         player.queuedBy = player.queue.map(() => null);
+        return playerChanged();
+      case "ma_status":
+        return { connected: true, url: "http://homeassistant.local:8095", spotify: true };
+      case "ma_players":
+        return [
+          { id: "echo", name: "Kitchen Echo", group: false },
+          { id: "sonos", name: "Lounge Sonos", group: false },
+        ];
+      case "output_select":
+        player.output = a.device;
+        playerChanged();
+        return 0;
+      case "output_spotify":
+        player.external = [{ id: -5, title: "Spotify song", artist: "ABBA", album: "Arrival", image: null, duration: 200, url: "https://open.spotify.com/", uri: "spotify:track:1", spotify: true }];
+        player.queue.push(-5);
+        player.queuedBy.push(null);
         return playerChanged();
       case "player_mix":
         player.mix = a.on;
@@ -197,10 +221,21 @@ mockIPC(
           { id: "phone", name: "Jamie's phone", kind: "Smartphone", active: false },
         ];
       case "spotify_play":
-        spPlayback = { playing: true, device: "Living room PC", track: spTrack(a.uris[0] ? "Picked song" : "Playlist song", 3), position: 0 };
+        spPlayback = { playing: true, device: "Living room PC", track: spTrack(a.uris[0] ? "Picked song" : "Playlist song", 3), position: 0, volume: 0.5 };
         return null;
+      case "spotify_transfer":
+        if (spPlayback) spPlayback.device = a.device === "phone" ? "Jamie's phone" : "Living room PC";
+        return !!spPlayback?.playing;
       case "spotify_control":
         if (spPlayback) spPlayback.playing = a.action !== "pause";
+        return null;
+      case "spotify_queue":
+        return spPlayback ? [spTrack("Next song", 4), spTrack("Song after", 5)] : [];
+      case "spotify_seek":
+        if (spPlayback) spPlayback.position = a.position;
+        return null;
+      case "spotify_volume":
+        if (spPlayback) spPlayback.volume = a.volume;
         return null;
       case "spotify_playback":
         return spPlayback;

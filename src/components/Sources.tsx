@@ -5,6 +5,7 @@ import { api, on, type LookupStatus } from "../lib/api";
 import { useLibrary, useScan } from "../state/library";
 import { PlexSetup } from "./Plex";
 import { SpotifySetup } from "./Spotify";
+import { MusicAssistantSetup } from "./Output";
 import { useUpdates } from "../state/updates";
 import { useParty } from "../state/party";
 import { useRun, useToast } from "./Toast";
@@ -255,6 +256,7 @@ export function Sources() {
       </div>
       <PlexSetup />
       <SpotifySetup />
+      <MusicAssistantSetup />
       {lib.sources.length > 0 && <MissingDetails />}
       <AboutUpdates />
     </>

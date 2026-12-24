@@ -9,6 +9,7 @@ import { useLocked } from "../state/party";
 import { useIdle, VideoStage } from "../viz/VideoStage";
 import { SaveQueue } from "./Playlists";
 import { useSpotify } from "../state/spotify";
+import { OutputMenu } from "./Output";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { usePlaybackClock } from "../viz/clock";
 
@@ -107,16 +108,21 @@ function Seek() {
 
 function Volume() {
   const { s, run } = usePlayer();
+  const sp = useSpotify();
   const [local, setLocal] = useState<number | null>(null);
-  const v = local ?? s.volume;
+  // Spotify on another device: the slider is that device's volume.
+  const other = sp.elsewhere ? sp.active : null;
+  const fixed = !!other && other.volume == null;
+  const v = other ? other.volume ?? 1 : local ?? s.volume;
   const Icon = v === 0 ? VolumeX : v < 0.5 ? Volume1 : Volume2;
   const set = (x: number) => {
+    if (other) return sp.setVolume(x);
     setLocal(x);
     run(api.volume(x));
   };
   return (
     <div className="volume">
-      <button className="icon-btn" aria-label={v === 0 ? "Unmute" : "Mute"} onClick={() => set(v === 0 ? 0.7 : 0)}>
+      <button className="icon-btn" aria-label={v === 0 ? "Unmute" : "Mute"} disabled={fixed} onClick={() => set(v === 0 ? 0.7 : 0)}>
         <Icon size={22} />
       </button>
       <input
@@ -124,6 +130,8 @@ function Volume() {
         min={0}
         max={100}
         value={Math.round(v * 100)}
+        disabled={fixed}
+        title={fixed ? "Set the volume on the device itself" : undefined}
         style={{ "--pct": `${v * 100}%` } as CSSProperties}
         aria-label="Volume"
         onChange={(e) => set(Number(e.target.value) / 100)}
@@ -173,8 +181,14 @@ function useTransportKeys() {
   }, []);
 }
 
+/** Cover of a song that isn't in the library. */
+function ExtArt({ src, size, radius }: { src: string | null; size: number; radius: number }) {
+  if (!src) return <Cover size={size} radius={radius} />;
+  return <img className="sp-art" src={src} alt="" width={size} height={size} style={{ borderRadius: radius }} />;
+}
+
 export function PlayerBar() {
-  const { s, current, setNowPlaying } = usePlayer();
+  const { s, current, external, setNowPlaying } = usePlayer();
   const { album } = useLibrary();
   const sp = useSpotify();
   const st = sp.active?.track;
@@ -195,15 +209,20 @@ export function PlayerBar() {
           <span className="track-text">
             <span className="track-title">{st.name}</span>
             <span className="track-sub">{st.artists}</span>
-            <span className="from-spotify">From Spotify</span>
+            <span className="from-spotify">From Spotify{sp.elsewhere && sp.active?.device ? `, on ${sp.active.device}` : ""}</span>
           </span>
         </button>
       ) : current ? (
         <button className="np-mini" onClick={() => setNowPlaying(true)} aria-label="Open Now Playing">
-          <Cover album={album(current.albumId)} size={64} radius={10} />
+          {external ? <ExtArt src={external.image} size={64} radius={10} /> : <Cover album={album(current.albumId)} size={64} radius={10} />}
           <span className="track-text">
             <span className="track-title">{current.title}</span>
             <span className="track-sub">{current.artist}</span>
+            {(external?.spotify || s.output) && (
+              <span className="from-spotify">
+                {external?.spotify ? `From Spotify${s.output ? `, on ${s.output.name}` : ""}` : `On ${s.output!.name}`}
+              </span>
+            )}
           </span>
         </button>
       ) : (
@@ -211,12 +230,17 @@ export function PlayerBar() {
           <span className="track-text">
             <span className="track-title">{s.audioOk ? "Nothing playing" : "No sound output"}</span>
             <span className="track-sub">
-              {s.audioOk ? "Tap a song to start the party" : "Connect speakers or headphones, then restart JukeBox"}
+              {s.output ? `Tap a song to play it on ${s.output.name}` : s.audioOk ? "Tap a song to start the party" : "Connect speakers or headphones, then restart JukeBox"}
             </span>
           </span>
         </div>
       )}
       <div className="player-center">
+        {s.outputError && (
+          <span className="scan-hold" role="status">
+            {s.outputError}
+          </span>
+        )}
         {s.scanning && (
           <span className="scan-hold" role="status">
             Updating your library. Music plays when it's done.
@@ -248,6 +272,7 @@ function BarRight() {
   return (
     <div className="bar-right">
       {party.active && <RelockButton />}
+      <OutputMenu />
       <Volume />
     </div>
   );
@@ -270,13 +295,40 @@ function RelockButton() {
 }
 
 export function QueueRail() {
-  const { s, current, queue, run } = usePlayer();
+  const { s, current, queue, ext, run } = usePlayer();
   const { album } = useLibrary();
   const { party, locked } = useParty();
+  const sp = useSpotify();
   return (
     <aside className="queue-rail" aria-label="Up next">
-      <h2>Up next</h2>
-      {queue.length === 0 && (
+      <h2>{sp.active ? "Up next on Spotify" : s.output ? `Up next on ${s.output.name}` : "Up next"}</h2>
+      {sp.active && (
+        <>
+          {sp.upNext.length === 0 && <p className="empty">Nothing is queued on Spotify. Tap any Spotify song to add it.</p>}
+          <ol className="queue-list">
+            {sp.upNext.map((t, i) => (
+              <li key={`${t.uri}-${i}`} className="queue-item">
+                {t.image ? (
+                  <img className="sp-art" src={t.image} alt="" width={44} height={44} style={{ borderRadius: 8 }} />
+                ) : (
+                  <Cover size={44} radius={8} />
+                )}
+                <span className="track-text">
+                  <span className="track-title">{t.name}</span>
+                  <span className="track-sub">{t.artists}</span>
+                </span>
+                {t.url && (
+                  <button className="icon-btn small" aria-label={`Open ${t.name} in Spotify`} title="Open in Spotify" onClick={() => void openUrl(t.url!)}>
+                    <ExternalLink size={16} />
+                  </button>
+                )}
+              </li>
+            ))}
+          </ol>
+          {queue.length > 0 && <h2 className="queue-own">JukeBox queue</h2>}
+        </>
+      )}
+      {!sp.active && queue.length === 0 && (
         <p className="empty">
           {s.autoDj
             ? `The queue is empty. Tap any song to add it, or Auto-DJ will pick more ${current?.genre ?? "music"}.`
@@ -286,13 +338,20 @@ export function QueueRail() {
       <ol className="queue-list">
         {queue.map(({ index, track: t, by }) => (
           <li key={`${t.id}-${index}`} className="queue-item">
-            <Cover album={album(t.albumId)} size={44} radius={8} />
+            {t.id < 0 ? <ExtArt src={ext(t.id)?.image ?? null} size={44} radius={8} /> : <Cover album={album(t.albumId)} size={44} radius={8} />}
             <span className="track-text">
               <span className="track-title">{t.title}</span>
               <span className="track-sub">{t.artist}</span>
               {by && <span className="queued-by">for {by}</span>}
             </span>
-            {locked ? null : index < s.locked ? (
+            {ext(t.id)?.url && (
+              <button className="icon-btn small" aria-label={`Open ${t.title} in Spotify`} title="Open in Spotify" onClick={() => void openUrl(ext(t.id)!.url!)}>
+                <ExternalLink size={16} />
+              </button>
+            )}
+            {s.adding.includes(index) ? (
+              <span className="starting">Adding…</span>
+            ) : locked ? null : index < s.locked ? (
               <span className="starting">Starting</span>
             ) : (
               <button className="icon-btn small" aria-label={`Remove ${t.title}`} onClick={() => run(api.remove(index))}>
@@ -302,7 +361,13 @@ export function QueueRail() {
           </li>
         ))}
       </ol>
-      <SaveQueue ids={[...(current ? [current.id] : []), ...queue.map((q) => q.track.id)]} />
+      {s.more > 0 && <p className="empty">and {s.more.toLocaleString()} more</p>}
+      {s.output && !locked && queue.length > 0 && (
+        <button className="btn btn-ghost" onClick={() => run(api.clearOutput())}>
+          <X size={18} /> Clear queue
+        </button>
+      )}
+      {(!sp.active || queue.length > 0) && <SaveQueue ids={[...(current ? [current.id] : []), ...queue.map((q) => q.track.id)].filter((id) => id > 0)} />}
       {party.active && (
         <div className="rail-qr">
           <PartyQr size={150} />
@@ -318,7 +383,8 @@ export function QueueRail() {
         </span>
       </label>
       )}
-      {!locked && (
+      {/* These work on sound JukeBox makes itself, not on another device's. */}
+      {!locked && !s.output && (
         <>
           <label className="toggle">
             <input type="checkbox" checked={s.level} onChange={(e) => run(api.level(e.target.checked))} />
@@ -434,15 +500,17 @@ const INSTRUMENTAL = /\b(instrumental|karaoke|backing track)\b|\(inst\.?\)/i;
 export const SPOTIFY_VISUALS = "jb-sp-visuals";
 
 /**
- * Now Playing for a Spotify song playing in JukeBox: cover, title, controls
+ * Now Playing for a Spotify song: cover, title, controls
  * and a link back to Spotify. Visuals only if the host turned on "Visuals for
  * Spotify songs" (they react to everything the computer plays; see loopback.rs).
  */
 function SpotifyNowPlayingView({ track: t, onClose }: { track: SpTrack; onClose: () => void }) {
   const sp = useSpotify();
+  const { s } = usePlayer();
   const locked = useLocked();
   const toast = useToast();
-  const allowed = localStorage.getItem(SPOTIFY_VISUALS) === "on";
+  // Visuals hear this computer, not another device.
+  const allowed = localStorage.getItem(SPOTIFY_VISUALS) === "on" && !sp.elsewhere && !s.output;
   const [visualsOn, setVisualsOn] = useState(() => localStorage.getItem("jb-visuals") !== "off");
   const [vizFailed, setVizFailed] = useState(false);
   const [nudge, setNudge] = useState(0);
@@ -564,7 +632,7 @@ function SpotifyNowPlayingView({ track: t, onClose }: { track: SpTrack; onClose:
 }
 
 export function NowPlaying() {
-  const { s, current, queue, nowPlayingOpen, setNowPlaying } = usePlayer();
+  const { s, current, external, queue, nowPlayingOpen, setNowPlaying } = usePlayer();
   const sp = useSpotify();
   const { album } = useLibrary();
   const [lyrics, setLyrics] = useState<Lyrics | null>(null);
@@ -579,7 +647,7 @@ export function NowPlaying() {
   const id = current?.id;
   useEffect(() => {
     setLyrics(null);
-    if (id == null || !current || INSTRUMENTAL.test(current.title)) return;
+    if (id == null || id < 0 || !current || INSTRUMENTAL.test(current.title)) return;
     let live = true;
     // With online lyrics on, songs without their own lyrics may still get timed ones.
     const want = current.hasLyrics ? Promise.resolve(true) : api.lyricsOnline();
@@ -620,7 +688,7 @@ export function NowPlaying() {
   const [vizFailed, setVizFailed] = useState(false);
   const [nudge, setNudge] = useState(0);
   const clock = usePlaybackClock();
-  const mode: "video" | "visuals" | "classic" = !current
+  const mode: "video" | "visuals" | "classic" = !current || s.output // visuals and videos follow sound made here
     ? "classic"
     : current.isVideo && videoFailed !== current.id
       ? "video"
@@ -642,6 +710,19 @@ export function NowPlaying() {
 
   if (!nowPlayingOpen) return null;
   if (sp.active?.track) return <SpotifyNowPlayingView track={sp.active.track} onClose={() => setNowPlaying(false)} />;
+  if (external) {
+    const track: SpTrack = {
+      uri: String(external.id),
+      name: external.title,
+      artists: external.artist,
+      album: external.album,
+      image: external.image,
+      duration: external.duration,
+      url: external.url,
+      explicit: false,
+    };
+    return <SpotifyNowPlayingView track={track} onClose={() => setNowPlaying(false)} />;
+  }
   const al = current ? album(current.albumId) : undefined;
   const next = queue[0]?.track;
 
@@ -652,7 +733,7 @@ export function NowPlaying() {
           <RefreshCw size={20} /> Next scene
         </button>
       )}
-      {current && !current.isVideo && !locked && (
+      {current && !current.isVideo && !s.output && !locked && (
         <button
           className={`lyrics-btn${visualsOn ? " on" : ""}`}
           aria-pressed={visualsOn}

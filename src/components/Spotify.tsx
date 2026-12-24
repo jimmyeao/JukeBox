@@ -8,6 +8,8 @@ import { api, errText, fmt, type SpPlaylist, type SpTrack } from "../lib/api";
 import { IN_APP, useSpotify } from "../state/spotify";
 import { useLocked } from "../state/party";
 import { MenuButton, NameForm } from "./Menu";
+import { OutputChips } from "./Output";
+import { usePlayer } from "../state/player";
 import { SPOTIFY_VISUALS } from "./Player";
 import { useRun, useToast } from "./Toast";
 
@@ -88,10 +90,17 @@ export function AddToSpotifyPlaylist({ uris, label, big = false }: { uris: strin
 
 export function SpotifyTrackRow({ track: t, onPlay }: { track: SpTrack; onPlay: () => void }) {
   const sp = useSpotify();
+  const run = useRun();
+  const toast = useToast();
   const playing = sp.playback?.track?.uri === t.uri;
+  // As with JukeBox's own songs, a tap adds just this song to what's on; if
+  // nothing is, it plays.
+  const queues = sp.queues;
+  const tap = () =>
+    queues ? run(sp.addToQueue(t).then(() => toast(`Added “${t.name}” to the queue`))) : onPlay();
   return (
     <div className={`track-row sp-row${playing ? " is-current" : ""}`}>
-      <button className="track-main" onClick={onPlay} aria-label={`Play ${t.name} on Spotify`}>
+      <button className="track-main" onClick={tap} aria-label={queues ? `Add ${t.name} to the queue` : `Play ${t.name} on Spotify`}>
         <Art src={t.image} size={48} />
         <span className="track-text">
           <span className="track-title">
@@ -107,7 +116,7 @@ export function SpotifyTrackRow({ track: t, onPlay }: { track: SpTrack; onPlay: 
       <button className="icon-btn" title="Open in Spotify" aria-label={`Open ${t.name} in Spotify`} onClick={() => open(t.url)}>
         <ExternalLink size={20} />
       </button>
-      <button className="icon-btn" title="Play on Spotify" aria-label={`Play ${t.name} on Spotify`} onClick={onPlay}>
+      <button className="icon-btn" title="Play now on Spotify" aria-label={`Play ${t.name} on Spotify`} onClick={onPlay}>
         <Play size={20} />
       </button>
     </div>
@@ -169,7 +178,7 @@ export function SpotifyResults({ q }: { q: string }) {
       {!error && !busy && items.length === 0 && <p className="empty">No songs on Spotify match.</p>}
       <div className="track-list">
         {items.map((t, i) => (
-          <SpotifyTrackRow key={`${t.uri}-${i}`} track={t} onPlay={() => run(sp.play({ uris: [t.uri] }))} />
+          <SpotifyTrackRow key={`${t.uri}-${i}`} track={t} onPlay={() => run(sp.play({ uris: [t.uri], track: t }))} />
         ))}
       </div>
       {next != null && (
@@ -184,6 +193,7 @@ export function SpotifyResults({ q }: { q: string }) {
 /** Which Spotify Connect device plays: this computer, a phone, a speaker. */
 function DevicePicker() {
   const sp = useSpotify();
+  const run = useRun();
   const [devices, setDevices] = useState<Awaited<ReturnType<typeof api.spotify.devices>> | null>(null);
   const load = () => api.spotify.devices().then(setDevices).catch(() => setDevices([]));
   useEffect(() => void load(), []);
@@ -194,15 +204,18 @@ function DevicePicker() {
         <button
           className={`chip${sp.device === null || sp.device === IN_APP ? " on" : ""}`}
           aria-pressed={sp.device === null || sp.device === IN_APP}
-          onClick={() => sp.setDevice(IN_APP)}
+          onClick={() => run(sp.setDevice(IN_APP))}
         >
           This JukeBox
         </button>
       )}
       {devices?.filter((d) => d.id !== sp.inApp.deviceId).map((d) => {
-        const on = d.id === sp.device;
+        const id = d.id;
+        // Without an id, Spotify doesn't let other apps control the device.
+        if (!id) return null;
+        const on = id === sp.device;
         return (
-          <button key={d.id ?? d.name} className={`chip${on ? " on" : ""}`} aria-pressed={on} onClick={() => sp.setDevice(d.id)}>
+          <button key={id} className={`chip${on ? " on" : ""}`} aria-pressed={on} onClick={() => run(sp.setDevice(id))}>
             {d.name}
           </button>
         );
@@ -216,6 +229,7 @@ function DevicePicker() {
 
 export function SpotifyView({ onOpen }: { onOpen: (p: SpPlaylist) => void }) {
   const sp = useSpotify();
+  const { s } = usePlayer();
   const locked = useLocked();
   const toast = useToast();
   const [error, setError] = useState<string | null>(null);
@@ -232,11 +246,12 @@ export function SpotifyView({ onOpen }: { onOpen: (p: SpPlaylist) => void }) {
         Spotify songs play here in JukeBox, or on another of your Spotify devices if you pick one. Search finds Spotify
         songs too, and you can save them to your Spotify playlists.
       </p>
-      {!locked && <DevicePicker />}
+      {!locked && (s.outputs ? <OutputChips /> : <DevicePicker />)}
       {sp.status?.needsReconnect && (
         <p className="form-error">To play Spotify songs inside JukeBox, disconnect Spotify in Music sources and connect again.</p>
       )}
-      {sp.inApp.error && <p className="form-error">{sp.inApp.error}</p>}
+      {/* A song that failed in JukeBox doesn't matter while another device plays. */}
+      {sp.inApp.error && !s.output && (!sp.inApp.ready || sp.device === null || sp.device === IN_APP) && <p className="form-error">{sp.inApp.error}</p>}
       <section className="section">
         <div className="section-head">
           <h2>Your Spotify playlists</h2>
@@ -323,7 +338,7 @@ export function SpotifyPlaylistView({ playlist: p, onBack }: { playlist: SpPlayl
       {error && <p className="form-error">{error}</p>}
       <div className="track-list">
         {items.map((t, i) => (
-          <SpotifyTrackRow key={`${t.uri}-${i}`} track={t} onPlay={() => run(sp.play({ context: p.uri, position: i }))} />
+          <SpotifyTrackRow key={`${t.uri}-${i}`} track={t} onPlay={() => run(sp.play({ uris: [t.uri], track: t }))} />
         ))}
       </div>
       {next != null && next > 0 && (
@@ -342,9 +357,9 @@ export function SpotifyNowPlaying() {
   const locked = useLocked();
   const pb = sp.playback;
   const inApp = pb?.device === "JukeBox";
-  // Playing in JukeBox: the player bar shows it. This card is for when
-  // Spotify plays on another device (a phone, a speaker).
-  if (!pb?.track || !pb.playing || inApp) return null;
+  // The player bar shows Spotify unless JukeBox's own song has it. This card is
+  // for that case, while Spotify plays on another device (a phone, a speaker).
+  if (!pb?.track || !pb.playing || inApp || sp.active) return null;
   const t = pb.track;
   const act = (a: "pause" | "resume" | "next") => run(sp.control(a));
   return (

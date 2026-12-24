@@ -15,7 +15,10 @@ impl Player {
             let Some(e) = &p.engine else { return };
             let busy = |p: &Player| {
                 let st = p.lock();
-                !st.save_tempo || st.scanning || (!e.paused() && e.status().current.is_some())
+                !st.save_tempo
+                    || st.scanning
+                    || p.out.playing()
+                    || (!e.paused() && e.status().current.is_some())
             };
             if busy(&p) {
                 continue;

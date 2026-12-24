@@ -599,6 +599,7 @@ pub async fn spotify_play(
     position: Option<u64>,
 ) -> Result<(), String> {
     party.require_host()?;
+    p.ext_forget();
     sp(&s, move |s| {
         s.play(
             device.as_deref(),
@@ -611,6 +612,36 @@ pub async fn spotify_play(
         p.toggle()?;
     }
     Ok(())
+}
+/// Plays one song of JukeBox's own queue in the page's Spotify player.
+#[tauri::command]
+pub async fn spotify_job_play(s: Sp<'_>, device: String, uri: String) -> Result<(), String> {
+    sp(&s, move |s| s.play(Some(&device), vec![uri], None)).await
+}
+#[tauri::command]
+pub fn spotify_job_ready(p: Pl) {
+    p.ext_ready();
+}
+#[tauri::command]
+pub fn spotify_job_report(p: Pl, report: crate::player::SpotifyReport) {
+    p.ext_report(report);
+}
+/// Moves Spotify's music to another device. JukeBox's own playback pauses if
+/// Spotify is playing there, as in `spotify_play`.
+#[tauri::command]
+pub async fn spotify_transfer(
+    s: Sp<'_>,
+    p: Pl<'_>,
+    party: Pa<'_>,
+    device: String,
+    playing: bool,
+) -> Result<bool, String> {
+    party.require_host()?;
+    let playing = sp(&s, move |s| s.transfer(&device, playing)).await?;
+    if playing && p.state().playing {
+        p.toggle()?;
+    }
+    Ok(playing)
 }
 #[tauri::command]
 pub async fn spotify_control(s: Sp<'_>, party: Pa<'_>, action: String) -> Result<(), String> {
@@ -625,8 +656,122 @@ pub async fn spotify_control(s: Sp<'_>, party: Pa<'_>, action: String) -> Result
     .await
 }
 #[tauri::command]
+pub async fn spotify_seek(s: Sp<'_>, party: Pa<'_>, position: f64) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, move |s| s.seek(position)).await
+}
+#[tauri::command]
+pub async fn spotify_volume(s: Sp<'_>, party: Pa<'_>, volume: f64) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, move |s| s.volume(volume)).await
+}
+#[tauri::command]
+pub async fn spotify_queue(s: Sp<'_>) -> Result<Vec<SpTrack>, String> {
+    sp(&s, |s| s.queue()).await
+}
+#[tauri::command]
+pub async fn spotify_queue_add(s: Sp<'_>, party: Pa<'_>, uri: String) -> Result<(), String> {
+    party.require_host()?;
+    sp(&s, move |s| s.queue_add(&uri)).await
+}
+#[tauri::command]
 pub async fn spotify_playback(s: Sp<'_>) -> Result<Option<SpPlayback>, String> {
     sp(&s, |s| s.playback()).await
+}
+
+// ---------- Music Assistant and choosing the device ----------
+
+async fn pl<T: Send + 'static>(
+    p: &Arc<Player>,
+    f: impl FnOnce(&Arc<Player>) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let p = p.clone();
+    tauri::async_runtime::spawn_blocking(move || f(&p))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub fn ma_status(p: Pl) -> crate::ma::MaStatus {
+    p.ma().status()
+}
+/// The address of a Music Assistant server on this network, if one answers.
+#[tauri::command]
+pub async fn ma_find(p: Pl<'_>) -> Result<Option<String>, String> {
+    pl(&p, |p| Ok(p.ma().find())).await
+}
+#[tauri::command]
+pub async fn ma_connect(
+    p: Pl<'_>,
+    party: Pa<'_>,
+    url: String,
+    token: String,
+) -> Result<crate::ma::MaStatus, String> {
+    party.require_host()?;
+    pl(&p, move |p| {
+        p.ma().connect(&url, &token).map_err(err)?;
+        Ok(p.ma().status())
+    })
+    .await
+}
+#[tauri::command]
+pub async fn ma_disconnect(p: Pl<'_>, party: Pa<'_>) -> Result<(), String> {
+    party.require_host()?;
+    pl(&p, |p| {
+        p.ma_disconnect();
+        Ok(())
+    })
+    .await
+}
+#[tauri::command]
+pub async fn ma_players(p: Pl<'_>) -> Result<Vec<crate::ma::MaPlayer>, String> {
+    pl(&p, |p| p.ma().players().map_err(err)).await
+}
+#[tauri::command]
+pub fn ma_spotify(p: Pl, party: Pa, on: bool) -> Result<(), String> {
+    party.require_host()?;
+    p.ma().allow_spotify(on);
+    Ok(())
+}
+/// Moves the music to a Music Assistant player, or back here (None).
+/// Returns how many queued songs couldn't move.
+#[tauri::command]
+pub async fn output_select(
+    p: Pl<'_>,
+    party: Pa<'_>,
+    device: Option<crate::player::Device>,
+) -> Result<usize, String> {
+    party.require_host()?;
+    pl(&p, move |p| p.select_output(device)).await
+}
+/// What to show for a Spotify song while it's being added.
+#[derive(serde::Deserialize)]
+pub struct ShowSong {
+    uri: String,
+    name: String,
+    artists: String,
+    image: Option<String>,
+    duration: f64,
+}
+#[tauri::command]
+pub async fn output_spotify(
+    p: Pl<'_>,
+    party: Pa<'_>,
+    uris: Vec<String>,
+    playlist: Option<String>,
+    add: bool,
+    show: Option<ShowSong>,
+) -> Result<(), String> {
+    party.require_host()?;
+    let show =
+        show.map(|s| crate::ma::spotify_song(&s.uri, &s.name, &s.artists, s.image, s.duration));
+    pl(&p, move |p| p.out_spotify(uris, playlist, add, show)).await
+}
+
+/// Empties the selected device's queue; the playing song carries on.
+#[tauri::command]
+pub fn output_clear(p: Pl, party: Pa) -> Result<(), String> {
+    party.require_host()?;
+    p.out_clear()
 }
 
 // ---------- Plex ----------

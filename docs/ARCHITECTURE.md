@@ -296,8 +296,11 @@ queues: Policy III.5–7), and its data is fetched live and kept in memory only
   without Spotify's written approval, so JukeBox must stay free. JukeBox's
   volume slider drives it; local music and Spotify pause each other.
 - Or play on another Spotify Connect device (phone, speaker);
-  JukeBox's own playback pauses first. Premium needed. A small card above the
-  player bar shows what Spotify plays, with pause, next and a link back.
+  JukeBox's own playback pauses first. Premium needed. The player bar controls it
+  (pause, skip, seek, volume), and picking a device moves the music there. If
+  JukeBox's own song has the bar, a small card shows what Spotify plays.
+- Queue: while Spotify is on, "Up next" shows Spotify's own queue, kept apart
+  from JukeBox's. Tapping a Spotify song adds to it; the Web API can't remove.
 - Playlists: browse yours, play from any song, create, and add songs (only to
   playlists you own: Spotify's rule). Uses `/playlists/{id}/items` (2026 API).
 - Every Spotify song links back to Spotify (Policy II.4.2). Host-only.
@@ -312,6 +315,40 @@ queues: Policy III.5–7), and its data is fetched live and kept in memory only
   that Spotify could switch off the user's developer app.
 - Not built: Spotify songs in JukeBox playlists or the queue, crossfades on
   Spotify audio, playing Spotify in a business.
+
+## 8f. Music Assistant (as built)
+
+- `ma.rs` (client), `castsrv.rs` (song streaming), `player/output.rs` (device
+  selection). Written against server 2.11 (API schema 133), over `POST /api`
+  with a long-lived token kept in the OS credential store; state is polled
+  every second while a device is selected.
+- One queue, one device. With "This JukeBox" selected the engine plays our own
+  queue. With another device selected, Music Assistant owns the queue, and
+  every `Player` command (UI, media keys, phones, Auto-DJ) goes there.
+  Choosing a device moves the song and queue across.
+- Library songs are sent as Music Assistant tracks with our own tags and cover
+  and a URL on `castsrv` (ports 47810-47819, under a random path). Plex songs
+  are relayed, so its token never leaves this computer; cue-sheet songs are
+  decoded to WAV. This computer must stay on.
+- Songs that aren't ours (Spotify, played by Music Assistant's own source) are
+  `PlayerState.external`, with negative ids.
+- The same setting lets JukeBox's own queue hold Spotify songs
+  (`player/external.rs`): the engine runs dry at one, the page plays it in the
+  Web Playback SDK and reports its end, and the engine carries on. So a queue
+  moves between this JukeBox and devices whole.
+- Spotify songs go to Music Assistant with full details; given only a link it
+  looks them up, which took up to 37 s.
+- Spotify songs in that shared queue: opt-in, off by default, because of
+  Policy III.5-7 (mixed queues). The setting says so.
+- Music Assistant's Autoplay is switched off on the selected device's queue, and
+  on again when JukeBox leaves it: Auto-DJ does that job, near the end of the
+  last song, so an emptied queue stays empty until then.
+- DJ mixing, levelling, visuals and music videos need sound made here, so they
+  are off while another device plays.
+- Spotify's own (Connect) speakers stay on offer beside Music Assistant's; they
+  play Spotify only, in Spotify's queue. Without Music Assistant they are the
+  only other speakers.
+- Echo speakers need Music Assistant's Alexa provider (its own custom skill).
 
 ## 9. Open questions
 - Does a "product" include venue use? If so, streaming services are out for

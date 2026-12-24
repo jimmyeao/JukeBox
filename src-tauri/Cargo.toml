@@ -41,9 +41,10 @@ log = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 tauri-plugin-dialog = "2"
 axum = "0.7"
-tokio = { version = "1", features = ["net", "time"] }
+tokio = { version = "1", features = ["fs", "net", "sync", "time"] }
 local-ip-address = "0.6"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+futures-util = { version = "0.3", default-features = false }
 ureq = { version = "2", features = ["json"] }
 souvlaki = "0.9.3"
 tauri-plugin-process = "2"

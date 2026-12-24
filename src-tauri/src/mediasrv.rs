@@ -25,7 +25,7 @@ fn mime(path: &str) -> &'static str {
 }
 
 /// "bytes=START-[END]" -> (start, inclusive end), clamped to the file.
-fn parse_range(h: &str, len: u64) -> Option<(u64, u64)> {
+pub(crate) fn parse_range(h: &str, len: u64) -> Option<(u64, u64)> {
     let spec = h.strip_prefix("bytes=")?.split(',').next()?.trim();
     let (a, b) = spec.split_once('-')?;
     let (start, end) = if a.is_empty() {

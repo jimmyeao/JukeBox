@@ -2,7 +2,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-import type { Source, FolderListing, Playlist, ScanStatus, LookupStatus, PartyState, PlayerState, UpdateStatus, PlexStatus, PlexLibrary, SpotifyStatus, SpTrack, SpPlaylist, SpDevice, SpPlayback, Page, Snapshot } from "./bindings";
+import type { Source, FolderListing, Playlist, ScanStatus, LookupStatus, PartyState, PlayerState, Device, SpotifyJob, MaPlayer, MaStatus, UpdateStatus, PlexStatus, PlexLibrary, SpotifyStatus, SpTrack, SpPlaylist, SpDevice, SpPlayback, Page, Snapshot } from "./bindings";
 export type * from "./bindings";
 
 export const api = {
@@ -58,6 +58,26 @@ export const api = {
   playlistExport: (id: number, path: string) => invoke<void>("playlist_export", { id, path }),
   playlistImport: (path: string) => invoke<[number, number]>("playlist_import", { path }),
 
+  /** Moves the music to a device (null: this JukeBox); resolves to how many songs couldn't move. */
+  selectOutput: (device: Device | null) => invoke<number>("output_select", { device }),
+  /** Spotify songs in the one queue, here or on the selected device. A whole playlist only works on a device. */
+  outputSpotify: (uris: string[], playlist: string | null, add: boolean, show: SpTrack | null = null) =>
+    invoke<void>("output_spotify", { uris, playlist, add, show }),
+  /** For songs JukeBox's own queue hands to the page's Spotify player. */
+  spotifyJobPlay: (device: string, uri: string) => invoke<void>("spotify_job_play", { device, uri }),
+  /** The page's Spotify player is up (again). */
+  spotifyJobReady: () => invoke<void>("spotify_job_ready"),
+  spotifyJobReport: (report: { token: number; playing: boolean; position: number; ended: boolean; error: string | null }) =>
+    invoke<void>("spotify_job_report", { report }),
+  clearOutput: () => invoke<void>("output_clear"),
+  ma: {
+    status: () => invoke<MaStatus>("ma_status"),
+    find: () => invoke<string | null>("ma_find"),
+    connect: (url: string, token: string) => invoke<MaStatus>("ma_connect", { url, token }),
+    disconnect: () => invoke<void>("ma_disconnect"),
+    players: () => invoke<MaPlayer[]>("ma_players"),
+    spotify: (on: boolean) => invoke<void>("ma_spotify", { on }),
+  },
   plex: {
     status: () => invoke<PlexStatus>("plex_status"),
     /** Opens Plex's sign-in page; resolves once the user approves JukeBox. */
@@ -85,7 +105,14 @@ export const api = {
         context: opts.context ?? null,
         position: opts.position ?? null,
       }),
+    /** Moves what Spotify has on to another device; true if it's playing there. */
+    transfer: (device: string, playing: boolean) => invoke<boolean>("spotify_transfer", { device, playing }),
     control: (action: "pause" | "resume" | "next" | "previous") => invoke<void>("spotify_control", { action }),
+    seek: (position: number) => invoke<void>("spotify_seek", { position }),
+    volume: (volume: number) => invoke<void>("spotify_volume", { volume }),
+    /** Spotify's own queue: what it plays next. */
+    queue: () => invoke<SpTrack[]>("spotify_queue"),
+    queueAdd: (uri: string) => invoke<void>("spotify_queue_add", { uri }),
     playback: () => invoke<SpPlayback | null>("spotify_playback"),
   },
 
@@ -105,6 +132,8 @@ export const on = {
     listen<[number | null, number]>("player://position", (e) => f(...e.payload)),
   playerError: (f: (e: { trackId: number; message: string }) => void) =>
     listen<{ trackId: number; message: string }>("player://error", (e) => f(e.payload)),
+  spotifyJob: (f: (job: SpotifyJob) => void) => listen<SpotifyJob>("spotify://job", (e) => f(e.payload)),
+  outputError: (f: (message: string) => void) => listen<string>("output://error", (e) => f(e.payload)),
   libraryChanged: (f: () => void) => listen("library://changed", () => f()),
   scan: (f: (s: ScanStatus) => void) => listen<ScanStatus>("library://scan", (e) => f(e.payload)),
   update: (f: (s: UpdateStatus) => void) => listen<UpdateStatus>("update://status", (e) => f(e.payload)),

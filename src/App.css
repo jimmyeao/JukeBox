@@ -358,6 +358,7 @@ h1, h2, p { margin: 0; }
 }
 .queue-rail h2 { margin: 0 0 14px 6px; }
 .queue-rail .empty { margin: 0 6px; }
+.queue-rail .queue-own { margin-top: 24px; }
 .queue-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; counter-reset: q; }
 .queue-item {
   display: flex;
@@ -1005,6 +1006,8 @@ input[type="range"]::-webkit-slider-thumb {
 .pl-menu-note { padding: 8px 14px; color: var(--muted); }
 
 .sp-devices { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: -8px; }
+.sp-speakers { display: flex; flex-direction: column; gap: 10px; }
+.sp-speakers .sp-devices { margin-top: 0; }
 .sp-devices .chip { display: inline-flex; align-items: center; }
 
 .sp-steps { margin: 0 0 20px; padding-left: 22px; max-width: 70ch; display: flex; flex-direction: column; gap: 10px; }
