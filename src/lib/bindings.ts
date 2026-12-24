@@ -56,7 +56,56 @@ level: boolean,
 /**
  * Measured tempos are saved into the music files.
  */
-saveTempo: boolean, };
+saveTempo: boolean,
+/**
+ * Music Assistant is connected, so other devices can be chosen.
+ */
+outputs: boolean,
+/**
+ * The device playing instead of this JukeBox.
+ */
+output: Device | null,
+/**
+ * Why that device can't be reached, if it can't.
+ */
+outputError: string | null,
+/**
+ * Places in `queue` of songs that device is still being given.
+ */
+adding: Array<number>,
+/**
+ * Songs waiting on that device beyond the ones in `queue`.
+ */
+more: number,
+/**
+ * Spotify songs may share the queue with the library's.
+ */
+mixed: boolean,
+/**
+ * Queued songs that aren't in the library: their ids are negative.
+ */
+external: Array<ExtTrack>, };
+export type Device = { id: string, name: string, };
+export type SpotifyJob = {
+/**
+ * play, pause, resume, seek, stop, or forget (leave it playing).
+ */
+action: string, token: number, uri: string, position: number, };
+export type ExtTrack = { id: number, title: string, artist: string, album: string, image: string | null, duration: number,
+/**
+ * Link to the song on its own service.
+ */
+url: string | null,
+/**
+ * "spotify:track:…": JukeBox can play it itself.
+ */
+uri: string | null, spotify: boolean, };
+export type MaStatus = { connected: boolean, url: string | null,
+/**
+ * The host allows Spotify songs in the shared queue.
+ */
+spotify: boolean, };
+export type MaPlayer = { id: string, name: string, group: boolean, };
 export type UpdateStatus = {
 /**
  * This build has a signing key and a release feed.
@@ -84,7 +133,11 @@ export type SpTrack = { uri: string, name: string, artists: string, album: strin
 url: string | null, explicit: boolean, };
 export type SpPlaylist = { id: string, uri: string, name: string, image: string | null, total: number, ownerId: string, url: string | null, };
 export type SpDevice = { id: string | null, name: string, kind: string, active: boolean, };
-export type SpPlayback = { playing: boolean, device: string | null, track: SpTrack | null, position: number, };
+export type SpPlayback = { playing: boolean, device: string | null, track: SpTrack | null, position: number,
+/**
+ * 0 to 1; None when the device doesn't let other apps set its volume.
+ */
+volume: number | null, };
 export type Page<T> = { items: Array<T>, total: number, next: number | null, };
 export type MixStyle = "blend" | "filter";
 export type Snapshot = { albums: Array<Album>, tracks: Array<Track>, };

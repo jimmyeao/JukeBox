@@ -12,7 +12,7 @@ const events = vi.hoisted(() => ({
   refresh: () => {},
 }));
 const track = { id: 7, title: "First", artist: "Band", genre: "Pop", albumId: 1 };
-const initial = { current: 7, queue: [7], queuedBy: ["Sam"], playing: true, position: 1 };
+const initial = { current: 7, queue: [7], queuedBy: ["Sam"], playing: true, position: 1, external: [] };
 const snapshot = vi.fn(async (_after?: number) => ({ albums: [], tracks: [track] }));
 
 vi.mock("../src/lib/api", () => ({
@@ -30,6 +30,7 @@ vi.mock("../src/lib/api", () => ({
     libraryChanged: async (f: typeof events.refresh) => { events.refresh = f; return () => {}; },
     playlists: async () => () => {},
     playerError: async () => () => {},
+    outputError: async () => () => {},
   },
 }));
 

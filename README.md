@@ -16,6 +16,9 @@ behind a PIN.
   QR code, with per-guest limits.
 - **Videos and visuals:** local music videos, plus a three.js visualiser whose
   scene changes follow the song's beats, bars and musical phrases.
+- **Music Assistant:** play on the speakers it knows (Echo, Sonos, Chromecast,
+  AirPlay and more). The queue moves to the speaker you choose, and Spotify
+  songs can share it with your own if you turn that on.
 - **Spotify and Plex:** browse Spotify, control Spotify Connect devices (or play
   in the app where supported), and build one library from local folders and
   Plex servers.

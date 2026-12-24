@@ -1,5 +1,6 @@
 mod analysis;
 mod art;
+mod castsrv;
 mod commands;
 mod cue;
 mod db;
@@ -9,6 +10,7 @@ mod logfile;
 mod loopback;
 mod loudness;
 mod lyrics_online;
+mod ma;
 mod media;
 mod mediasrv;
 mod metadata;
@@ -186,6 +188,15 @@ pub fn run() {
             commands::player_shuffle,
             commands::viz_enable,
             commands::viz_system_audio,
+            commands::ma_status,
+            commands::ma_find,
+            commands::ma_connect,
+            commands::ma_disconnect,
+            commands::ma_players,
+            commands::ma_spotify,
+            commands::output_select,
+            commands::output_spotify,
+            commands::output_clear,
             commands::plex_status,
             commands::plex_connect,
             commands::plex_disconnect,
@@ -226,7 +237,15 @@ pub fn run() {
             commands::spotify_playlist_add,
             commands::spotify_devices,
             commands::spotify_play,
+            commands::spotify_job_play,
+            commands::spotify_job_ready,
+            commands::spotify_job_report,
+            commands::spotify_transfer,
             commands::spotify_control,
+            commands::spotify_seek,
+            commands::spotify_volume,
+            commands::spotify_queue,
+            commands::spotify_queue_add,
             commands::spotify_playback,
         ])
         .build(tauri::generate_context!())

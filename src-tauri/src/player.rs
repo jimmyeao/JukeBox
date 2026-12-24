@@ -12,15 +12,24 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
+mod external;
+mod output;
 mod workers;
 pub use crate::queue::Guest;
 use crate::queue::{self, QItem};
+#[cfg(test)]
+pub use external::SpotifyJob;
+pub use external::SpotifyReport;
+pub use output::Device;
 
 #[derive(Default)]
 struct PState {
     current: Option<i64>,
     queue: VecDeque<QItem>,
     history: Vec<i64>,
+    /// The Spotify song playing now, and what we know of the queued ones.
+    ext: Option<external::Ext>,
+    songs: std::collections::HashMap<i64, crate::ma::ExtTrack>,
     /// Last track handed to the engine (Auto-DJ follows its genre).
     tail: Option<i64>,
     skip_history_once: bool,
@@ -77,9 +86,42 @@ pub struct PlayerState {
     pub level: bool,
     /// Measured tempos are saved into the music files.
     pub save_tempo: bool,
+    /// Music Assistant is connected, so other devices can be chosen.
+    pub outputs: bool,
+    /// The device playing instead of this JukeBox.
+    pub output: Option<Device>,
+    /// Why that device can't be reached, if it can't.
+    pub output_error: Option<String>,
+    /// Places in `queue` of songs that device is still being given.
+    pub adding: Vec<usize>,
+    /// Songs waiting on that device beyond the ones in `queue`.
+    pub more: usize,
+    /// Spotify songs may share the queue with the library's.
+    pub mixed: bool,
+    /// Queued songs that aren't in the library: their ids are negative.
+    pub external: Vec<crate::ma::ExtTrack>,
+}
+
+impl PlayerState {
+    /// Details of a song in this state, from the library or elsewhere.
+    pub fn track_info(&self, db: &Db, id: i64) -> Option<crate::db::TrackInfo> {
+        if id > 0 {
+            return db.track_info(id);
+        }
+        let t = self.external.iter().find(|t| t.id == id)?;
+        Some(crate::db::TrackInfo {
+            id,
+            title: t.title.clone(),
+            artist: t.artist.clone(),
+            album: t.album.clone(),
+            art: None,
+            duration: t.duration,
+        })
+    }
 }
 
 pub struct Player {
+    out: output::Output,
     engine: Option<Engine>,
     st: Mutex<PState>,
     db: Arc<Db>,
@@ -144,6 +186,7 @@ impl Player {
             .setting("dj_mix_bpm")
             .and_then(|v| v.parse().ok())
             .unwrap_or(crate::mix::DEFAULT_MAX_BPM as u32);
+        let (out, [jobs, adds]) = output::Output::new(Arc::new(crate::ma::Ma::new(db.clone())));
         let player = Arc::new_cyclic(|weak: &Weak<Player>| {
             let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
             let hooks = Hooks {
@@ -182,6 +225,7 @@ impl Player {
                 }
             };
             Player {
+                out,
                 engine,
                 st: Mutex::new(PState {
                     volume,
@@ -197,6 +241,17 @@ impl Player {
                 app: app.clone(),
             }
         });
+        player.restore_output();
+        let w = Arc::downgrade(&player);
+        std::thread::Builder::new()
+            .name("output".into())
+            .spawn(move || Self::output_loop(w, jobs))
+            .ok();
+        let w = Arc::downgrade(&player);
+        std::thread::Builder::new()
+            .name("output-adds".into())
+            .spawn(move || Self::adds_loop(w, adds))
+            .ok();
         let w = Arc::downgrade(&player);
         std::thread::spawn(move || {
             let mut previous = None;
@@ -246,7 +301,12 @@ impl Player {
 
     fn provide_next(&self) -> Option<TrackRef> {
         let mut st = self.lock();
-        let track = queue::next_available(&mut st.queue, |q| self.resolve(q)).or_else(|| {
+        // (A Spotify song next: the engine runs dry and ext_tick takes over.)
+        let track = queue::next_available(&mut st.queue, |q| self.resolve(q));
+        if track.is_none() && !st.queue.is_empty() {
+            return None;
+        }
+        let track = track.or_else(|| {
             if st.auto_dj {
                 self.track_ref(self.auto_pick(&st)?)
             } else {
@@ -448,7 +508,8 @@ impl Player {
     ) -> Result<(), String> {
         fastrand::shuffle(&mut ids);
         let limit = limit.unwrap_or(usize::MAX);
-        if !self.lock().mix_on {
+        // Another device doesn't mix, so BPM order has no point there.
+        if !self.lock().mix_on || self.out.active() {
             ids.truncate(limit);
             return self.play_now(ids);
         }
@@ -536,40 +597,10 @@ impl Player {
 
     /// Track the audible track, keep history and play counts, broadcast state.
     fn tick(self: &Arc<Self>, previous: &mut Option<PlayerState>) {
-        let Some(e) = &self.engine else { return };
-        let status = e.status();
-        {
-            let mut st = self.lock();
-            if status.current != st.current {
-                if let Some(prev) = st.current
-                    && !st.skip_history_once
-                {
-                    st.history.push(prev);
-                    if st.history.len() > 200 {
-                        st.history.remove(0);
-                    }
-                }
-                st.skip_history_once = false;
-                st.current = status.current;
-                if let Some(id) = status.current {
-                    let _ = self.db.mark_played(id);
-                }
-            }
-        }
-        self.plan_mix(&status);
-        {
-            // Auto-DJ picks its next song ahead (mixing does this itself) so
-            // its loudness can be measured before it plays.
-            let mut st = self.lock();
-            if !st.mix_on
-                && st.auto_dj
-                && st.level_on
-                && st.queue.is_empty()
-                && status.current.is_some()
-                && let Some(id) = self.auto_pick(&st)
-            {
-                st.queue.push_back(QItem::plain(id));
-            }
+        if !self.out.active() {
+            let Some(e) = &self.engine else { return };
+            self.tick_engine(&e.status());
+            self.ext_tick();
         }
         let state = self.state();
         if let Some(last) = previous {
@@ -589,6 +620,42 @@ impl Player {
         }
     }
 
+    fn tick_engine(self: &Arc<Self>, status: &Status) {
+        {
+            let mut st = self.lock();
+            if status.current != st.current {
+                if let Some(prev) = st.current
+                    && !st.skip_history_once
+                {
+                    st.history.push(prev);
+                    if st.history.len() > 200 {
+                        st.history.remove(0);
+                    }
+                }
+                st.skip_history_once = false;
+                st.current = status.current;
+                if let Some(id) = status.current {
+                    let _ = self.db.mark_played(id);
+                }
+            }
+        }
+        self.plan_mix(status);
+        {
+            // Auto-DJ picks its next song ahead (mixing does this itself) so
+            // its loudness can be measured before it plays.
+            let mut st = self.lock();
+            if !st.mix_on
+                && st.auto_dj
+                && st.level_on
+                && st.queue.is_empty()
+                && status.current.is_some()
+                && let Some(id) = self.auto_pick(&st)
+            {
+                st.queue.push_back(QItem::plain(id));
+            }
+        }
+    }
+
     pub fn state(&self) -> PlayerState {
         self.snapshot(None)
     }
@@ -599,7 +666,7 @@ impl Player {
         (state, owners)
     }
 
-    fn snapshot(&self, owners: Option<&mut Vec<Option<String>>>) -> PlayerState {
+    fn snapshot(&self, mut owners: Option<&mut Vec<Option<String>>>) -> PlayerState {
         let st = self.lock();
         let (status, paused, ok) = match &self.engine {
             Some(e) => (Some(e.status()), e.paused(), true),
@@ -611,12 +678,12 @@ impl Player {
             .unwrap_or_default();
         let locked = upcoming.len();
         let entries = upcoming.iter().chain(st.queue.iter());
-        if let Some(owners) = owners {
+        if let Some(owners) = owners.as_deref_mut() {
             owners.extend(entries.clone().map(|q| q.guest.clone()));
         }
         let listed = self.db.copy_resolver();
         let (queue, queued_by) = entries.map(|q| (listed(q.id), q.name.clone())).unzip();
-        PlayerState {
+        let mut state = PlayerState {
             current: status.as_ref().and_then(|s| s.current).map(listed),
             queue,
             queued_by,
@@ -633,7 +700,22 @@ impl Player {
             scanning: st.scanning,
             level: st.level_on,
             save_tempo: st.save_tempo,
+            outputs: false,
+            output: None,
+            output_error: None,
+            more: 0,
+            adding: Vec::new(),
+            mixed: self.out.ma.mixed(),
+            external: st.externals(),
+        };
+        if let Some(e) = &st.ext {
+            state.current = Some(e.track.id);
+            state.playing = e.playing;
+            state.position = e.position();
         }
+        drop(st);
+        self.output_state(&mut state, owners);
+        state
     }
 
     fn engine(&self) -> Result<&Engine, String> {
@@ -643,6 +725,9 @@ impl Player {
     }
 
     fn idle(&self) -> bool {
+        if self.lock().ext.is_some() {
+            return false;
+        }
         self.engine.as_ref().is_some_and(|e| {
             let s = e.status();
             s.current.is_none() && s.upcoming.is_empty()
@@ -653,6 +738,12 @@ impl Player {
 
     /// Play the first id now; the rest go to the front of the queue.
     pub fn play_now(&self, ids: Vec<i64>) -> Result<(), String> {
+        if self.out.active() {
+            if !ids.is_empty() {
+                self.out_play(ids);
+            }
+            return Ok(());
+        }
         let e = self.engine()?;
         let Some((&first, rest)) = ids.split_first() else {
             return Ok(());
@@ -667,12 +758,17 @@ impl Player {
             }
             st.tail = Some(first);
         }
+        self.ext_stop();
         let play = self.may_play();
         e.load(t, 0.0, play, false);
         Ok(())
     }
 
     pub fn enqueue(&self, ids: Vec<i64>, next: bool) -> Result<(), String> {
+        if self.out.active() {
+            self.out_enqueue(ids.into_iter().map(QItem::plain).collect(), next);
+            return Ok(());
+        }
         let e = self.engine()?;
         {
             let mut st = self.lock();
@@ -694,11 +790,14 @@ impl Player {
 
     /// A guest adds one song to the end of the queue, within the party rules.
     pub fn enqueue_guest(&self, id: i64, guest: Guest) -> Result<(), String> {
-        let e = self.engine()?;
         let id = self.db.listed_copy(id);
         if self.db.track_file(id).ok().flatten().is_none() {
             return Err("That song is no longer in the library.".into());
         }
+        if self.out.active() {
+            return self.out_enqueue_guest(id, guest);
+        }
+        let e = self.engine()?;
         {
             let mut st = self.lock();
             let status = e.status();
@@ -716,6 +815,9 @@ impl Player {
     }
 
     pub fn remove(&self, index: usize) -> Result<(), String> {
+        if self.out.active() {
+            return self.out_remove(index);
+        }
         let e = self.engine()?;
         let locked = e.status().upcoming.len();
         if index < locked {
@@ -726,6 +828,9 @@ impl Player {
     }
 
     pub fn move_item(&self, from: usize, to: usize) -> Result<(), String> {
+        if self.out.active() {
+            return self.out_move(from, to);
+        }
         let e = self.engine()?;
         let locked = e.status().upcoming.len();
         if from < locked || to < locked {
@@ -747,13 +852,41 @@ impl Player {
     }
 
     pub fn next(&self) -> Result<(), String> {
-        self.engine()?.next();
+        if self.out.active() {
+            self.out_skip(true);
+            return Ok(());
+        }
+        let e = self.engine()?;
+        if self.lock().ext.is_some() {
+            self.ext_advance();
+            return Ok(());
+        }
+        // Paused with only a Spotify song to go to: skipping plays it.
+        if self.idle() && self.lock().next_is_external() {
+            e.set_paused(!self.may_play());
+        }
+        e.next();
         Ok(())
     }
 
     pub fn prev(&self) -> Result<(), String> {
+        if self.out.active() {
+            self.out_skip(false);
+            return Ok(());
+        }
         let e = self.engine()?;
         let s = e.status();
+        let ext = self.lock().ext.as_ref().map(|x| x.position());
+        if let Some(pos) = ext {
+            if pos > 3.0 || self.lock().history.is_empty() {
+                self.ext_seek(0.0);
+                return Ok(());
+            }
+            if let Some((item, _, on)) = self.ext_stop() {
+                self.lock().queue.push_front(item);
+                e.set_paused(!on);
+            }
+        }
         let mut st = self.lock();
         if s.position > 3.0 || st.history.is_empty() {
             if let Some(cur) = s.current {
@@ -777,6 +910,12 @@ impl Player {
     }
 
     pub fn toggle(&self) -> Result<(), String> {
+        if self.out.active() {
+            return self.out_toggle();
+        }
+        if self.ext_toggle() {
+            return Ok(());
+        }
         let e = self.engine()?;
         {
             // While scanning, play/pause only says whether to play afterwards.
@@ -846,6 +985,13 @@ impl Player {
     }
 
     pub fn seek(&self, secs: f64) -> Result<(), String> {
+        if self.out.active() {
+            self.out_seek(secs);
+            return Ok(());
+        }
+        if self.ext_seek(secs) {
+            return Ok(());
+        }
         let e = self.engine()?;
         if let Some(t) = e.status().current.and_then(|id| self.track_ref(id)) {
             e.seek(t, secs);
@@ -855,6 +1001,10 @@ impl Player {
 
     pub fn set_volume(&self, v: f32) -> Result<(), String> {
         let v = v.clamp(0.0, 1.0);
+        if self.out.active() {
+            self.out_volume(v);
+            return Ok(());
+        }
         self.engine()?.set_volume(v);
         self.lock().volume = v;
         self.db.set_setting("volume", &format!("{v:.3}"));

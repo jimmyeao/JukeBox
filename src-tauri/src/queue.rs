@@ -32,7 +32,10 @@ pub fn next_available<T>(
     queue: &mut VecDeque<QItem>,
     mut resolve: impl FnMut(QItem) -> Option<T>,
 ) -> Option<T> {
-    while let Some(item) = queue.pop_front() {
+    // Stops at a song from elsewhere (a negative id): it isn't ours to play.
+    while queue.front().is_some_and(|q| q.id >= 0)
+        && let Some(item) = queue.pop_front()
+    {
         if let Some(track) = resolve(item) {
             return Some(track);
         }
@@ -72,6 +75,14 @@ pub fn add_guest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stops_at_a_song_from_elsewhere() {
+        let mut q: VecDeque<_> = [1, 2, -9, 3].map(QItem::plain).into();
+        let next = |q: &mut _| next_available(q, |i| (i.id != 1).then_some(i.id));
+        assert_eq!(next(&mut q), Some(2)); // 1 is gone from the library
+        assert_eq!(next(&mut q), None);
+        assert_eq!(q.front().map(|i| i.id), Some(-9));
+    }
     #[test]
     fn removed_song_does_not_stop_queue_and_buffered_request_still_counts() {
         let guest = || Guest {

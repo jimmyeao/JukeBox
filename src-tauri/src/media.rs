@@ -86,7 +86,7 @@ fn run(
         let s = player.state();
         if s.current != shown {
             shown = s.current;
-            let info = s.current.and_then(|id| db.track_info(id));
+            let info = s.current.and_then(|id| s.track_info(&db, id));
             let cover = info
                 .as_ref()
                 .and_then(|t| t.art.as_ref())

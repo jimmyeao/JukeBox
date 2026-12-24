@@ -165,7 +165,7 @@ struct RemoteState {
 async fn state(State(c): State<Ctx>, Query(q): Query<GuestQ>) -> Response {
     let (ps, owners) = c.player.remote_state();
     let me = q.guest.map(|g| format!("phone-{g}"));
-    let db = &c.lib.db;
+    let info = |id| ps.track_info(&c.lib.db, id);
     let queue = ps
         .queue
         .iter()
@@ -175,7 +175,7 @@ async fn state(State(c): State<Ctx>, Query(q): Query<GuestQ>) -> Response {
         .filter_map(|(i, (id, by))| {
             let mine = me.is_some() && owners.get(i).cloned().flatten() == me;
             Some(QueueEntry {
-                track: db.track_info(*id)?,
+                track: info(*id)?,
                 by: by.clone(),
                 mine,
             })
@@ -187,7 +187,7 @@ async fn state(State(c): State<Ctx>, Query(q): Query<GuestQ>) -> Response {
         mine: owners.iter().filter(|o| me.is_some() && **o == me).count(),
         playing: ps.playing,
         position: ps.position,
-        current: ps.current.and_then(|id| db.track_info(id)),
+        current: ps.current.and_then(info),
         queue,
     })
     .into_response()

@@ -85,6 +85,8 @@ pub struct SpPlayback {
     pub device: Option<String>,
     pub track: Option<SpTrack>,
     pub position: f64,
+    /// 0 to 1; None when the device doesn't let other apps set its volume.
+    pub volume: Option<f64>,
 }
 
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -455,11 +457,7 @@ impl Spotify {
                 Ok(r) if r.status() == 204 => return Ok(Value::Null),
                 Ok(r) => {
                     let text = r.into_string()?;
-                    return Ok(if text.trim().is_empty() {
-                        Value::Null
-                    } else {
-                        serde_json::from_str(&text)?
-                    });
+                    return parse_reply(method, &text);
                 }
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => continue,
                 Err(e) => bail!(describe(e)),
@@ -588,6 +586,46 @@ impl Spotify {
             .map(|_| ())
     }
 
+    /// Moves whatever Spotify has on to another Connect device, still playing
+    /// if it was. `playing`: the caller knows music was on, even if Spotify
+    /// reports a pause halfway through an earlier move. Returns whether music
+    /// should now be playing there; with nothing to move, does nothing.
+    pub fn transfer(&self, device: &str, playing: bool) -> Result<bool> {
+        let now = self.get("/me/player")?;
+        let Some(play) = transfer_play(&now, device, playing) else {
+            return Ok(now["is_playing"].as_bool().unwrap_or(false));
+        };
+        let body = json!({ "device_ids": [device], "play": play });
+        self.call("PUT", "/me/player", Some(body))?;
+        Ok(play)
+    }
+
+    pub fn seek(&self, secs: f64) -> Result<()> {
+        let ms = (secs.max(0.0) * 1000.0).round() as u64;
+        self.call("PUT", &format!("/me/player/seek?position_ms={ms}"), None)
+            .map(|_| ())
+    }
+
+    pub fn volume(&self, volume: f64) -> Result<()> {
+        let pc = (volume.clamp(0.0, 1.0) * 100.0).round() as u64;
+        self.call(
+            "PUT",
+            &format!("/me/player/volume?volume_percent={pc}"),
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// Spotify's own queue: what it plays next.
+    pub fn queue(&self) -> Result<Vec<SpTrack>> {
+        Ok(upcoming(&self.get("/me/player/queue")?))
+    }
+
+    pub fn queue_add(&self, uri: &str) -> Result<()> {
+        self.call("POST", &format!("/me/player/queue?uri={}", enc(uri)), None)
+            .map(|_| ())
+    }
+
     pub fn pause(&self) -> Result<()> {
         self.call("PUT", "/me/player/pause", None).map(|_| ())
     }
@@ -619,8 +657,52 @@ impl Spotify {
             device: v["device"]["name"].as_str().map(String::from),
             track: track(&v["item"]),
             position: v["progress_ms"].as_f64().unwrap_or(0.0) / 1000.0,
+            volume: v["device"]["volume_percent"]
+                .as_f64()
+                .filter(|_| v["device"]["supports_volume"].as_bool().unwrap_or(true))
+                .map(|p| p / 100.0),
         }))
     }
+}
+
+/// Reads a successful reply. Spotify answers some player commands (pause,
+/// next) with text that isn't JSON; the command still worked.
+fn parse_reply(method: &str, text: &str) -> Result<Value> {
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    match serde_json::from_str(text) {
+        Ok(v) => Ok(v),
+        Err(_) if method != "GET" => Ok(Value::Null),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The songs in a queue reply. With nothing queued, Spotify can repeat the
+/// current song instead of sending an empty list.
+fn upcoming(v: &Value) -> Vec<SpTrack> {
+    let songs: Vec<SpTrack> = v["queue"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(track)
+        .collect();
+    let current = v["currently_playing"]["uri"].as_str();
+    if songs.len() > 1 && songs.iter().all(|t| Some(t.uri.as_str()) == current) {
+        return Vec::new();
+    }
+    songs
+}
+
+/// The `play` flag for a transfer to `device`, or None if none is needed.
+fn transfer_play(now: &Value, device: &str, playing: bool) -> Option<bool> {
+    let is_playing = now["is_playing"].as_bool().unwrap_or(false);
+    let play = is_playing || playing;
+    let there = now["device"]["id"].as_str() == Some(device);
+    if (now.is_null() && !play) || (there && is_playing == play) {
+        return None;
+    }
+    Some(play)
 }
 
 /// Plain-language text for a Spotify API error.
@@ -679,6 +761,35 @@ mod tests {
             b64(&Sha256::digest(v.as_bytes())),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[test]
+    fn commands_accept_replies_that_are_not_json() {
+        assert!(parse_reply("PUT", "8f3kQz").unwrap().is_null());
+        assert!(parse_reply("POST", "AbC").unwrap().is_null());
+        assert_eq!(parse_reply("POST", r#"{"id":"x"}"#).unwrap()["id"], "x");
+        assert!(parse_reply("GET", "AbC").is_err());
+    }
+
+    #[test]
+    fn an_empty_queue_is_not_the_current_song_repeated() {
+        let t =
+            |id: &str| json!({ "uri": format!("spotify:track:{id}"), "name": id, "type": "track" });
+        let q = |ids: &[&str]| json!({ "currently_playing": t("a"), "queue": ids.iter().map(|i| t(i)).collect::<Vec<_>>() });
+        assert_eq!(upcoming(&q(&["a", "a", "a"])).len(), 0);
+        assert_eq!(upcoming(&q(&["b", "a"])).len(), 2);
+    }
+
+    #[test]
+    fn transfers_only_when_there_is_something_to_move() {
+        let at = |id: &str, playing: bool| json!({ "device": { "id": id }, "is_playing": playing });
+        assert_eq!(transfer_play(&Value::Null, "echo", false), None);
+        assert_eq!(transfer_play(&at("pc", true), "echo", false), Some(true));
+        assert_eq!(transfer_play(&at("pc", false), "echo", false), Some(false));
+        assert_eq!(transfer_play(&at("echo", true), "echo", true), None);
+        // Mid-move, Spotify can report nothing, or a pause: keep the music on.
+        assert_eq!(transfer_play(&Value::Null, "pc", true), Some(true));
+        assert_eq!(transfer_play(&at("pc", false), "pc", true), Some(true));
     }
 
     #[test]
